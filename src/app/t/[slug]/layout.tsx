@@ -12,7 +12,8 @@ import { SearchLauncher } from "@/components/search-launcher";
 import { ServiceWorker } from "@/components/service-worker";
 import { ThemeSwitcher } from "@/components/theme-switcher";
 import { ToastProvider } from "@/components/toast";
-import { Button, RoleBadge } from "@/components/ui";
+import { Button, RolePill } from "@/components/ui";
+import type { RoleSummary } from "@/lib/permissions";
 import { WorkspaceSwitcher } from "@/components/workspace-switcher";
 
 export async function generateMetadata({ params }: LayoutProps<"/t/[slug]">): Promise<Metadata> {
@@ -54,6 +55,7 @@ export default async function TenantLayout({ children, params }: LayoutProps<"/t
     name: m.tenant.name,
     role: m.role,
   }));
+  const permissionList = [...ctx.membership.permissions];
 
   return (
     <ToastProvider>
@@ -86,13 +88,13 @@ export default async function TenantLayout({ children, params }: LayoutProps<"/t
                 )
               )}
               <SearchLauncher tenantSlug={ctx.tenant.slug} />
-              <NavLinks basePath={ctx.basePath} role={ctx.membership.role} />
+              <NavLinks basePath={ctx.basePath} permissions={permissionList} />
 
               <div className="mt-auto hidden border-t border-slate-200 pt-4 md:block">
                 <UserBox
                   name={ctx.user.name}
                   email={ctx.user.email}
-                  role={ctx.membership.role}
+                  roles={ctx.membership.roles}
                   theme={theme}
                 />
               </div>
@@ -104,7 +106,7 @@ export default async function TenantLayout({ children, params }: LayoutProps<"/t
               <UserBox
                 name={ctx.user.name}
                 email={ctx.user.email}
-                role={ctx.membership.role}
+                roles={ctx.membership.roles}
                 theme={theme}
               />
             </div>
@@ -119,20 +121,29 @@ export default async function TenantLayout({ children, params }: LayoutProps<"/t
 function UserBox({
   name,
   email,
-  role,
+  roles,
   theme,
 }: {
   name: string;
   email: string;
-  role: "admin" | "supervisor" | "researcher";
+  roles: RoleSummary[];
   theme: Theme;
 }) {
+  const shownRoles = roles.slice(0, 2);
+  const extraCount = roles.length - shownRoles.length;
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 md:flex-col md:flex-nowrap md:items-stretch">
       <Link href="/account" className="-m-1.5 min-w-0 rounded-md p-1.5 hover:bg-slate-100" aria-label={`My account (${name})`}>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <span className="truncate text-sm font-medium text-slate-900">{name}</span>
-          <RoleBadge role={role} />
+          {shownRoles.map((r) => (
+            <RolePill key={r.id} name={r.name} color={r.color} />
+          ))}
+          {extraCount > 0 && (
+            <span className="rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+              +{extraCount}
+            </span>
+          )}
         </div>
         <div className="truncate text-xs text-slate-500">{email}</div>
       </Link>

@@ -5,7 +5,7 @@ import { submissions, venues } from "@/db/schema";
 import { contains } from "@/lib/search";
 import { VENUE_REVIEW_POLICY_LABELS } from "@/lib/review-synthesis";
 import { labelFor } from "@/lib/settings";
-import { requireTenantAccess } from "@/lib/tenant";
+import { hasTenantPermission, requireTenantAccess } from "@/lib/tenant";
 import { textParam, withParams } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
@@ -24,7 +24,7 @@ export default async function VenuesPage(props: PageProps<"/t/[slug]/venues">) {
   const settings = ctx.tenant;
   const type = settings.venueTypes.find((t) => t === searchParams.type);
   const q = textParam(searchParams.q);
-  const canManage = ctx.membership.role === "admin" || ctx.membership.role === "supervisor";
+  const canManage = hasTenantPermission(ctx, "manage_venues");
 
   const list = await db
     .select()

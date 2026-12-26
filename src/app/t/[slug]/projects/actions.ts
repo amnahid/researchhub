@@ -24,7 +24,7 @@ import {
   tenantMemberships,
   users,
 } from "@/db/schema";
-import { requireTenantAccess, requireTenantRole } from "@/lib/tenant";
+import { requireTenantAccess, requireTenantPermission } from "@/lib/tenant";
 import { logActivity } from "@/lib/activity";
 import { parseDateInput } from "@/lib/dates";
 import { getTenantProjectAccess, managedTenantGroups } from "@/lib/projects";
@@ -200,7 +200,7 @@ export async function updateProject(_prev: FormState, formData: FormData): Promi
 // ---------------- MOVE PROJECT TO ANOTHER GROUP (admin only) ----------------
 
 export async function moveProjectGroup(_prev: FormState, formData: FormData): Promise<FormState> {
-  const ctx = await requireTenantRole(String(formData.get("tenantSlug") ?? ""), "admin");
+  const ctx = await requireTenantPermission(String(formData.get("tenantSlug") ?? ""), "manage_groups");
   const projectId = String(formData.get("projectId") ?? "");
   const targetGroupId = String(formData.get("targetGroupId") ?? "");
 

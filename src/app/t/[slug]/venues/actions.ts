@@ -8,7 +8,7 @@ import { db } from "@/db";
 import { QUARTILES, VENUE_REVIEW_POLICIES, submissions, venues } from "@/db/schema";
 import { parseDateInput } from "@/lib/dates";
 import type { FormState } from "@/lib/form-state";
-import { requireTenantRole } from "@/lib/tenant";
+import { requireTenantPermission } from "@/lib/tenant";
 
 const VenueSchema = z.object({
   name: z.string().trim().min(2, "Name must be at least 2 characters").max(200),
@@ -70,7 +70,7 @@ function parseVenue(formData: FormData, allowedTypes: string[]) {
 
 export async function createVenue(_prev: FormState, formData: FormData): Promise<FormState> {
   const slug = String(formData.get("tenantSlug") ?? "");
-  const ctx = await requireTenantRole(slug, "admin", "supervisor");
+  const ctx = await requireTenantPermission(slug, "manage_venues");
   const parsed = parseVenue(formData, ctx.tenant.venueTypes);
   if (!parsed.ok) return parsed.state;
   await db.insert(venues).values({ tenantId: ctx.tenant.id, ...toRow(parsed.data) });
@@ -80,7 +80,7 @@ export async function createVenue(_prev: FormState, formData: FormData): Promise
 
 export async function updateVenue(_prev: FormState, formData: FormData): Promise<FormState> {
   const slug = String(formData.get("tenantSlug") ?? "");
-  const ctx = await requireTenantRole(slug, "admin", "supervisor");
+  const ctx = await requireTenantPermission(slug, "manage_venues");
   const id = String(formData.get("venueId") ?? "");
   const [existing] = await db
     .select({ id: venues.id, type: venues.type })
@@ -100,7 +100,7 @@ export async function updateVenue(_prev: FormState, formData: FormData): Promise
 
 export async function deleteVenue(formData: FormData) {
   const slug = String(formData.get("tenantSlug") ?? "");
-  const ctx = await requireTenantRole(slug, "admin", "supervisor");
+  const ctx = await requireTenantPermission(slug, "manage_venues");
   const id = String(formData.get("venueId") ?? "");
   const [used] = await db
     .select({ n: count() })

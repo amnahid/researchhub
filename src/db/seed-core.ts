@@ -18,6 +18,7 @@ import { templateFieldRows } from "../lib/extraction-templates";
 import { prismaChecklistRows } from "../lib/prisma";
 import { defaultQualityCriteriaRows, submissionPackageChecklistRows } from "../lib/review-synthesis";
 import { initialChecklistRows } from "../lib/review-templates";
+import { DEFAULT_ROLE_PRESETS } from "../lib/permissions";
 import { encryptTotpSecret } from "../lib/totp";
 
 export type SeedOptions = {
@@ -179,10 +180,13 @@ export async function seedDatabase(options: SeedOptions = {}) {
     await tx.delete(s.milestones);
     await tx.delete(s.projectMembers);
     await tx.delete(s.projects);
+    await tx.delete(s.groupPermissionOverrides);
     await tx.delete(s.groupInvites);
     await tx.delete(s.groupMembers);
     await tx.delete(s.researchGroups);
     await tx.delete(s.tenantInvites);
+    await tx.delete(s.tenantMemberRoles);
+    await tx.delete(s.tenantRoles);
     await tx.delete(s.tenantMemberships);
     await tx.delete(s.platformSettings);
     await tx.delete(s.tenants);
@@ -274,6 +278,31 @@ export async function seedDatabase(options: SeedOptions = {}) {
       { tenantId: bioTenantId, userId: bioSup.id, role: "supervisor", designation: bioSup.designation, department: bioDept },
       { tenantId: bioTenantId, userId: bioRes.id, role: "researcher", designation: bioRes.designation, department: bioDept },
       { tenantId: bioTenantId, userId: dual.id, role: "supervisor", designation: dual.designation, department: "Cross-Lab" },
+    ]);
+
+    // ---------- DISCORD-STYLE WORKSPACE ROLES ----------
+    await tx.insert(s.tenantRoles).values(
+      [tenantId, bioTenantId].flatMap((tid) =>
+        DEFAULT_ROLE_PRESETS.map((preset) => ({
+          id: `role-${tid}-${preset.systemKey}`,
+          tenantId: tid,
+          name: preset.name,
+          description: preset.description,
+          color: preset.color,
+          position: preset.position,
+          permissions: [...preset.permissions],
+          isDefault: preset.isDefault,
+          systemKey: preset.systemKey,
+        })),
+      ),
+    );
+    await tx.insert(s.tenantMemberRoles).values([
+      { tenantId, userId: admin.id, roleId: `role-${tenantId}-admin` },
+      { tenantId, userId: kamal.id, roleId: `role-${tenantId}-supervisor` },
+      { tenantId, userId: nusrat.id, roleId: `role-${tenantId}-supervisor` },
+      { tenantId: bioTenantId, userId: bioAdmin.id, roleId: `role-${bioTenantId}-admin` },
+      { tenantId: bioTenantId, userId: bioSup.id, roleId: `role-${bioTenantId}-supervisor` },
+      { tenantId: bioTenantId, userId: dual.id, roleId: `role-${bioTenantId}-supervisor` },
     ]);
 
     // ---------- GROUPS ----------

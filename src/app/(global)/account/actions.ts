@@ -11,10 +11,12 @@ import {
   DIGEST_FREQUENCIES,
   NOTIFY_KINDS,
   groupMembers,
+  groupPermissionOverrides,
   projects,
   pushSubscriptions,
   researchGroups,
   sessions,
+  tenantMemberRoles,
   tenantMemberships,
   tenants,
   users,
@@ -29,6 +31,7 @@ import { leakedPasswordError } from "@/lib/password-checks";
 import { NewPasswordSchema, checkPassword, hashPassword } from "@/lib/passwords";
 import { removeFromProjects } from "@/lib/projects";
 import { rateLimit } from "@/lib/rate-limit";
+import { getMemberRbac } from "@/lib/rbac";
 import { logSecurityEvent } from "@/lib/security-log";
 import { createSession } from "@/lib/session";
 import { countActiveTenantAdmins } from "@/lib/tenant-core";
@@ -215,7 +218,8 @@ export async function leaveWorkspaceAction(formData: FormData): Promise<FormStat
     .where(and(eq(tenantMemberships.tenantId, tenantId.data), eq(tenantMemberships.userId, user.id)));
   if (!membership) return { message: "You aren't a member of that workspace." };
 
-  if (membership.role === "admin" && !membership.disabled && (await countActiveTenantAdmins(tenantId.data)) <= 1) {
+  const rbac = await getMemberRbac(tenantId.data, user.id, membership.role);
+  if (rbac.permissions.has("administrator") && !membership.disabled && (await countActiveTenantAdmins(tenantId.data)) <= 1) {
     return { message: "You're the last active admin of this workspace. Promote another admin before leaving." };
   }
 
@@ -245,6 +249,18 @@ export async function leaveWorkspaceAction(formData: FormData): Promise<FormStat
         tenantProjects.map((p) => p.id),
       );
     }
+    await tx
+      .delete(tenantMemberRoles)
+      .where(and(eq(tenantMemberRoles.tenantId, tenantId.data), eq(tenantMemberRoles.userId, user.id)));
+    await tx
+      .delete(groupPermissionOverrides)
+      .where(
+        and(
+          eq(groupPermissionOverrides.tenantId, tenantId.data),
+          eq(groupPermissionOverrides.targetType, "member"),
+          eq(groupPermissionOverrides.targetId, user.id),
+        ),
+      );
     await tx
       .delete(tenantMemberships)
       .where(and(eq(tenantMemberships.tenantId, tenantId.data), eq(tenantMemberships.userId, user.id)));

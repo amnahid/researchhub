@@ -3,7 +3,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { securityEvents, SECURITY_EVENT_TYPES, users } from "@/db/schema";
 import { fullDateTime, relativeTime } from "@/lib/dates";
-import { requireTenantRole } from "@/lib/tenant";
+import { requireTenantPermission } from "@/lib/tenant";
 import { Card, EmptyState, PageHeader, cn } from "@/components/ui";
 
 export const metadata = { title: "Security log" };
@@ -47,6 +47,11 @@ const TYPE_LABEL: Record<(typeof SECURITY_EVENT_TYPES)[number], string> = {
   member_disabled: "Member disabled",
   member_enabled: "Member enabled",
   invite_cancelled: "Invite cancelled",
+  role_created: "Role created",
+  role_updated: "Role updated",
+  role_deleted: "Role deleted",
+  member_roles_updated: "Member roles",
+  group_overrides_updated: "Group permissions",
   super_admin_changed: "Super-admin changed",
   platform_settings_changed: "Platform settings",
 };
@@ -55,6 +60,11 @@ const TENANT_FILTER_TYPES: readonly (typeof SECURITY_EVENT_TYPES)[number][] = [
   "permission_denied",
   "rate_limited",
   "role_changed",
+  "role_created",
+  "role_updated",
+  "role_deleted",
+  "member_roles_updated",
+  "group_overrides_updated",
   "settings_changed",
   "member_invited",
   "member_updated",
@@ -74,7 +84,7 @@ const TYPE_STYLE: Partial<Record<(typeof SECURITY_EVENT_TYPES)[number], string>>
 
 export default async function SecurityLogPage({ params, searchParams }: PageProps<"/t/[slug]/admin/security">) {
   const { slug } = await params;
-  const ctx = await requireTenantRole(slug, "admin");
+  const ctx = await requireTenantPermission(slug, "view_security_log");
   const { type } = await searchParams;
   const filter = SECURITY_EVENT_TYPES.find((t) => t === type);
 

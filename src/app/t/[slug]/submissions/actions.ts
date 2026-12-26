@@ -15,7 +15,6 @@ import {
   groupMembers,
   manuscriptVersions,
   projects,
-  researchGroups,
   reviewDecisions,
   submissionAuthors,
   submissions,
@@ -23,8 +22,9 @@ import {
   users,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
-import { requireTenantAccess } from "@/lib/tenant";
+import { requireTenantAccess, toTenantScope } from "@/lib/tenant";
 import type { TenantContext } from "@/lib/tenant-core";
+import { getEffectiveGroupPermissions } from "@/lib/rbac";
 import type { FormState } from "@/lib/form-state";
 import { notify } from "@/lib/notify";
 import {
@@ -136,28 +136,13 @@ export async function createSubmission(_prev: FormState, formData: FormData): Pr
   const values = { ...readDetails(formData), groupId };
   const coAuthorIds = [...new Set(formData.getAll("coAuthorIds").map(String))].filter((id) => id !== ctx.user.id);
 
-  // Members of a group belonging to THIS tenant, or tenant admins for any group in this tenant, can start a paper in it
-  const isAdmin = ctx.membership.role === "admin";
-  const [allowedGroup] = isAdmin
-    ? await db
-        .select({ groupId: researchGroups.id })
-        .from(researchGroups)
-        .where(and(eq(researchGroups.id, groupId), eq(researchGroups.tenantId, ctx.tenant.id)))
-    : await db
-        .select({ groupId: groupMembers.groupId })
-        .from(groupMembers)
-        .innerJoin(researchGroups, eq(groupMembers.groupId, researchGroups.id))
-        .where(
-          and(
-            eq(groupMembers.groupId, groupId),
-            eq(groupMembers.userId, ctx.user.id),
-            eq(researchGroups.tenantId, ctx.tenant.id),
-          ),
-        );
+  // Members with create_submissions + view_group on a group in THIS tenant can start a paper in it
+  const resolved = await getEffectiveGroupPermissions(toTenantScope(ctx), groupId);
+  const allowedGroup = resolved.exists && resolved.permissions.has("view_group") && resolved.permissions.has("create_submissions");
   const parsed = DetailsSchema.safeParse(values);
   if (!parsed.success || !allowedGroup) {
     const errors: Record<string, string[] | undefined> = parsed.success ? {} : z.flattenError(parsed.error).fieldErrors;
-    if (!allowedGroup) errors.groupId = [isAdmin ? "Choose a group in this workspace" : "Choose one of your groups"];
+    if (!allowedGroup) errors.groupId = ["You don't have permission to create submissions in this group"];
     return { errors, values };
   }
   const d = parsed.data;

@@ -11,7 +11,6 @@ import "server-only";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { db, type DbOrTx } from "@/db";
 import {
-  groupMembers,
   libraryReferences,
   literatureReviews,
   projects,
@@ -22,6 +21,7 @@ import {
   submissions,
 } from "@/db/schema";
 import { viewableTenantGroupIds } from "./projects";
+import { getEffectiveGroupPermissions, getTenantGroupsWithPermission } from "./rbac";
 import type { ReviewPhase } from "./review-templates";
 import { contains } from "./search";
 import { toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
@@ -48,22 +48,21 @@ export async function getTenantReviewAccess(ctx: TenantContext | TenantScope, re
     );
   if (!row) return undefined;
 
-  const canManage = scope.role === "admin" || row.group.supervisorId === scope.userId;
-  const [groupMember] = canManage
-    ? [{ userId: scope.userId }]
-    : await db
-        .select({ userId: groupMembers.userId })
-        .from(groupMembers)
-        .where(and(eq(groupMembers.groupId, row.review.groupId), eq(groupMembers.userId, scope.userId)));
-
-  const canView = canManage || !!groupMember;
+  const resolved = await getEffectiveGroupPermissions(scope, row.review.groupId, {
+    supervisorId: row.group.supervisorId,
+  });
+  const canView = resolved.exists && resolved.permissions.has("view_group");
+  const canManage = canView && resolved.permissions.has("manage_reviews");
+  const canContribute = canView && (resolved.permissions.has("contribute_reviews") || canManage);
+  const canModerateComments = canView && (resolved.permissions.has("moderate_comments") || canManage);
   return {
     review: row.review,
     group: row.group,
     supervisorId: row.group.supervisorId,
     canView,
-    canContribute: canView,
+    canContribute,
     canManage,
+    canModerateComments,
   };
 }
 
@@ -131,13 +130,7 @@ export async function listViewableTenantReviews(
 // (admin → all tenant groups; supervisor/researcher → groups they lead or belong to)
 export async function reviewableTenantGroups(ctx: TenantContext | TenantScope) {
   const scope = toTenantScope(ctx);
-  const groupIds = await viewableTenantGroupIds(scope);
-  if (groupIds.length === 0) return [];
-  return db
-    .select({ id: researchGroups.id, name: researchGroups.name, supervisorId: researchGroups.supervisorId })
-    .from(researchGroups)
-    .where(and(eq(researchGroups.tenantId, scope.tenantId), inArray(researchGroups.id, groupIds)))
-    .orderBy(researchGroups.name);
+  return getTenantGroupsWithPermission(scope, "contribute_reviews");
 }
 
 // Verify a linked project belongs to the exact same tenant AND group

@@ -4,10 +4,10 @@
 // =============================================================
 
 import { toCsv } from "@/lib/csv";
-import { canManageTenantGroup, getTenantGroup } from "@/lib/groups";
+import { canManageTenantGroupWithOverrides, getTenantGroup } from "@/lib/groups";
 import { tenantMemberRowsForCsv, tenantSubmissionRowsForCsv, tenantTaskRowsForCsv } from "@/lib/reports";
 import { logSecurityEvent } from "@/lib/security-log";
-import { getTenantApiAccess } from "@/lib/tenant";
+import { getTenantApiAccess, hasTenantPermission } from "@/lib/tenant";
 
 const KINDS = ["tasks", "submissions", "members"] as const;
 
@@ -25,13 +25,13 @@ export async function GET(
   let groupIds: string[] | null;
   let name: string;
   if (scope === "all") {
-    if (ctx.membership.role !== "admin") return refuse(ctx.tenant.id, ctx.user);
+    if (!hasTenantPermission(ctx, "view_reports")) return refuse(ctx.tenant.id, ctx.user);
     groupIds = null;
     name = ctx.tenant.slug;
   } else {
     const group = await getTenantGroup(ctx.tenant.id, scope.slice(0, 100));
     if (!group) return Response.json({ error: "Not found" }, { status: 404 });
-    if (!canManageTenantGroup(ctx, group)) return refuse(ctx.tenant.id, ctx.user);
+    if (!(await canManageTenantGroupWithOverrides(ctx, group))) return refuse(ctx.tenant.id, ctx.user);
     groupIds = [group.id];
     name = group.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "group";
   }

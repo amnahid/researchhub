@@ -9,7 +9,7 @@ import Link from "next/link";
 import { and, count, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { PROJECT_STATUSES, projectMembers, projects, researchGroups, tasks } from "@/db/schema";
-import { requireTenantAccess } from "@/lib/tenant";
+import { hasTenantPermission, requireTenantAccess } from "@/lib/tenant";
 import { managedTenantGroups, viewableTenantGroupIds } from "@/lib/projects";
 import {
   Card,
@@ -102,7 +102,7 @@ export default async function ProjectsPage(props: PageProps<"/t/[slug]/projects"
       <PageHeader
         title="Projects"
         description={
-          ctx.membership.role === "admin"
+          hasTenantPermission(ctx, "view_all_groups")
             ? `All projects in ${ctx.tenant.name}.`
             : "Projects in the groups you belong to."
         }

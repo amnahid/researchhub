@@ -8,7 +8,7 @@ import Link from "next/link";
 import { and, count, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { reviewChecklists, reviewQuestions } from "@/db/schema";
-import { requireTenantAccess } from "@/lib/tenant";
+import { hasTenantPermission, requireTenantAccess } from "@/lib/tenant";
 import { listViewableTenantReviews, reviewableTenantGroups } from "@/lib/reviews";
 import { textParam, withParams } from "@/lib/url";
 import { SearchBox } from "@/components/search-box";
@@ -88,7 +88,7 @@ export default async function ReviewsPage(props: PageProps<"/t/[slug]/reviews">)
       <PageHeader
         title="Systematic reviews"
         description={
-          ctx.membership.role === "admin"
+          hasTenantPermission(ctx, "view_all_groups")
             ? `All systematic literature reviews in ${ctx.tenant.name}.`
             : "Literature reviews in the research groups you belong to."
         }

@@ -5,7 +5,7 @@
 // =============================================================
 
 import "server-only";
-import { and, asc, count, eq, gt, isNull, or } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { db, type DbOrTx } from "@/db";
 import {
@@ -21,7 +21,19 @@ import {
   type Tenant,
   type USER_ROLES,
 } from "@/db/schema";
+import {
+  hasAnyPermission,
+  legacyRoleToPermissions,
+  type PermissionKey,
+  type RoleSummary,
+} from "./permissions";
 import { getPlatformSettings, isTenantEnabledByPlatform, resolvePrimaryTenant } from "./platform-settings";
+import {
+  assignInvitedRole,
+  assignLegacyTierRoles,
+  countActiveAdminMembers,
+  ensureTenantStarterRoles,
+} from "./rbac";
 
 type Role = (typeof USER_ROLES)[number];
 
@@ -115,6 +127,10 @@ export type TenantScope = {
   role: Role;
   tenantSlug?: string;
   email?: string;
+  permissions?: ReadonlySet<PermissionKey>;
+  roleIds?: readonly string[];
+  defaultRoleId?: string | null;
+  highestPosition?: number;
 };
 
 export type TenantContextUser = {
@@ -133,6 +149,11 @@ export type TenantContext<U extends TenantContextUser = TenantContextUser> = {
     designation: string | null;
     department: string | null;
     joinedAt: Date;
+    roles: RoleSummary[];
+    assignedRoleIds: string[];
+    defaultRoleId: string | null;
+    permissions: Set<PermissionKey>;
+    highestPosition: number;
   };
   basePath: `/t/${string}`;
 };
@@ -145,9 +166,25 @@ export function toTenantScope(ctx: TenantContext | TenantScope): TenantScope {
       userId: ctx.user.id,
       role: ctx.membership.role,
       email: ctx.user.email,
+      permissions: ctx.membership.permissions,
+      roleIds: ctx.membership.assignedRoleIds,
+      defaultRoleId: ctx.membership.defaultRoleId,
+      highestPosition: ctx.membership.highestPosition,
     };
   }
   return ctx;
+}
+
+export function getScopePermissions(ctx: TenantContext | TenantScope): ReadonlySet<PermissionKey> {
+  if ("tenant" in ctx) return ctx.membership.permissions;
+  return ctx.permissions ?? legacyRoleToPermissions(ctx.role);
+}
+
+export function hasTenantPermission(
+  ctx: TenantContext | TenantScope,
+  ...anyOf: PermissionKey[]
+): boolean {
+  return hasAnyPermission(getScopePermissions(ctx), anyOf);
 }
 
 // ---------- Tenant & membership lookups ----------
@@ -258,19 +295,7 @@ export async function hasAnyActiveTenantAdminRole(userId: string, database: DbOr
 }
 
 export async function countActiveTenantAdmins(tenantId: string, database: DbOrTx = db): Promise<number> {
-  const [row] = await database
-    .select({ n: count() })
-    .from(tenantMemberships)
-    .innerJoin(users, eq(tenantMemberships.userId, users.id))
-    .where(
-      and(
-        eq(tenantMemberships.tenantId, tenantId),
-        eq(tenantMemberships.role, "admin"),
-        eq(tenantMemberships.disabled, false),
-        eq(users.disabled, false),
-      ),
-    );
-  return row.n;
+  return countActiveAdminMembers(tenantId, database);
 }
 
 // ---------- Self-serve tenant creation ----------
@@ -311,6 +336,8 @@ export async function createTenantWithAdmin(
       return { ok: false, reason: "slug_taken" };
     }
 
+    await ensureTenantStarterRoles(tenant.id, tx);
+
     await tx.insert(tenantMemberships).values({
       tenantId: tenant.id,
       userId: input.creatorId,
@@ -318,6 +345,8 @@ export async function createTenantWithAdmin(
       designation: input.designation ?? null,
       department: input.department ?? null,
     });
+
+    await assignLegacyTierRoles(tenant.id, input.creatorId, "admin", input.creatorId, tx);
 
     await tx.insert(activityLogs).values({
       tenantId: tenant.id,
@@ -335,7 +364,7 @@ export async function createTenantWithAdmin(
 
 export type RegistrationPolicyResult =
   | { allowed: false; reason: "suspended" | "invite_required" | "domain_not_allowed" }
-  | { allowed: true; role: Role; tenantInviteId?: string };
+  | { allowed: true; role: Role; roleId?: string | null; tenantInviteId?: string };
 
 export async function evaluateRegistrationPolicy(
   tenant: Tenant,
@@ -351,7 +380,7 @@ export async function evaluateRegistrationPolicy(
 
   const [[tenantInvite], [groupInvite]] = await Promise.all([
     database
-      .select({ id: tenantInvites.id, role: tenantInvites.role })
+      .select({ id: tenantInvites.id, role: tenantInvites.role, roleId: tenantInvites.roleId })
       .from(tenantInvites)
       .where(
         and(
@@ -371,7 +400,12 @@ export async function evaluateRegistrationPolicy(
 
   if (tenant.registrationMode === "invite") {
     if (tenantInvite) {
-      return { allowed: true, role: tenantInvite.role, tenantInviteId: tenantInvite.id };
+      return {
+        allowed: true,
+        role: tenantInvite.role,
+        ...(tenantInvite.roleId ? { roleId: tenantInvite.roleId } : {}),
+        tenantInviteId: tenantInvite.id,
+      };
     }
     if (groupInvite) {
       return { allowed: true, role: "researcher" };
@@ -385,7 +419,12 @@ export async function evaluateRegistrationPolicy(
     if (!allowed.includes(domain)) {
       // Explicit direct tenant invite or pending group invite still grants access
       if (tenantInvite) {
-        return { allowed: true, role: tenantInvite.role, tenantInviteId: tenantInvite.id };
+        return {
+          allowed: true,
+          role: tenantInvite.role,
+          ...(tenantInvite.roleId ? { roleId: tenantInvite.roleId } : {}),
+          tenantInviteId: tenantInvite.id,
+        };
       }
       if (groupInvite) {
         return { allowed: true, role: "researcher" };
@@ -397,6 +436,7 @@ export async function evaluateRegistrationPolicy(
   return {
     allowed: true,
     role: tenantInvite?.role ?? "researcher",
+    ...(tenantInvite?.roleId ? { roleId: tenantInvite.roleId } : {}),
     tenantInviteId: tenantInvite?.id,
   };
 }
@@ -416,6 +456,7 @@ export type JoinEligibility =
   | {
       allowed: true;
       role: Role;
+      roleId?: string | null;
       tenantInviteId?: string;
     };
 
@@ -491,6 +532,13 @@ export async function joinTenant(
         ),
       });
 
+    const finalRole = await assignInvitedRole(
+      tenant.id,
+      user.id,
+      { roleId: eligibility.roleId, legacyRole: eligibility.role },
+      tx,
+    );
+
     if (eligibility.tenantInviteId) {
       await tx.update(tenantInvites).set({ status: "accepted" }).where(eq(tenantInvites.id, eligibility.tenantInviteId));
     }
@@ -503,7 +551,7 @@ export async function joinTenant(
       entityId: tenant.id,
     });
 
-    return { ok: true, role: eligibility.role, tenantInviteId: eligibility.tenantInviteId };
+    return { ok: true, role: finalRole, tenantInviteId: eligibility.tenantInviteId };
   });
 }
 
@@ -589,8 +637,11 @@ export async function acceptGroupInviteWithTenant(
           department: profile?.department ?? null,
         })
         .onConflictDoNothing({ target: [tenantMemberships.tenantId, tenantMemberships.userId] });
-      if (opts.workspaceOffer) {
+      if (opts.workspaceOffer && offer) {
+        await assignInvitedRole(tenant.id, user.id, { roleId: offer.roleId, legacyRole: offer.role }, tx);
         await tx.update(tenantInvites).set({ status: "accepted" }).where(eq(tenantInvites.id, opts.workspaceOffer));
+      } else {
+        await ensureTenantStarterRoles(tenant.id, tx);
       }
       addedToTenant = true;
     }
@@ -664,6 +715,7 @@ export async function assignMembership(
         .insert(tenantMemberships)
         .values({ tenantId, userId, role, designation: user.designation, department: user.department });
     }
+    await assignLegacyTierRoles(tenantId, userId, role, null, tx);
     return null;
   });
 }

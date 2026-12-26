@@ -51,6 +51,11 @@ const TYPE_LABEL: Record<(typeof SECURITY_EVENT_TYPES)[number], string> = {
   member_disabled: "Member disabled",
   member_enabled: "Member enabled",
   invite_cancelled: "Invite cancelled",
+  role_created: "Role created",
+  role_updated: "Role updated",
+  role_deleted: "Role deleted",
+  member_roles_updated: "Member roles",
+  group_overrides_updated: "Group permissions",
   super_admin_changed: "Super-admin changed",
   platform_settings_changed: "Platform settings",
 };

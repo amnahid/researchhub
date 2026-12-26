@@ -111,6 +111,38 @@ export function RoleBadge({ role }: { role: keyof typeof ROLE_STYLES }) {
   );
 }
 
+// Discord-style custom role pill with colored dot and subtle tinted border/background.
+export function RolePill({
+  name,
+  color,
+  className,
+}: {
+  name: string;
+  color: string;
+  className?: string;
+}) {
+  const safeColor = /^#[0-9a-fA-F]{6}$/.test(color) ? color : "#6366f1";
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium text-slate-800 whitespace-nowrap",
+        className,
+      )}
+      style={{
+        borderColor: `${safeColor}55`,
+        backgroundColor: `${safeColor}14`,
+      }}
+    >
+      <span
+        aria-hidden
+        className="size-2 shrink-0 rounded-full"
+        style={{ backgroundColor: safeColor }}
+      />
+      <span>{name}</span>
+    </span>
+  );
+}
+
 export function PageHeader({
   title,
   description,

@@ -9,9 +9,10 @@
 // =============================================================
 
 import "server-only";
-import { and, eq, inArray, ne, or } from "drizzle-orm";
+import { and, eq, inArray, ne } from "drizzle-orm";
 import { db, type Tx } from "@/db";
 import { groupMembers, projectMembers, projects, researchGroups, tasks, tenantMemberships, users } from "@/db/schema";
+import { getEffectiveGroupPermissions, getTenantGroupsWithPermission } from "./rbac";
 import { toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
 
 export async function isProjectMember(userId: string, projectId: string) {
@@ -44,40 +45,13 @@ export async function removeFromProjects(tx: Tx, userId: string, projectIds: str
 
 export async function viewableTenantGroupIds(ctx: TenantContext | TenantScope): Promise<string[]> {
   const scope = toTenantScope(ctx);
-  if (scope.role === "admin") {
-    const rows = await db
-      .select({ id: researchGroups.id })
-      .from(researchGroups)
-      .where(eq(researchGroups.tenantId, scope.tenantId));
-    return rows.map((r) => r.id);
-  }
-  const memberOf = db
-    .select({ id: groupMembers.groupId })
-    .from(groupMembers)
-    .where(eq(groupMembers.userId, scope.userId));
-  const rows = await db
-    .select({ id: researchGroups.id })
-    .from(researchGroups)
-    .where(
-      and(
-        eq(researchGroups.tenantId, scope.tenantId),
-        or(eq(researchGroups.supervisorId, scope.userId), inArray(researchGroups.id, memberOf)),
-      ),
-    );
-  return rows.map((r) => r.id);
+  const groups = await getTenantGroupsWithPermission(scope, "view_group");
+  return groups.map((g) => g.id);
 }
 
 export async function managedTenantGroups(ctx: TenantContext | TenantScope) {
   const scope = toTenantScope(ctx);
-  return db
-    .select({ id: researchGroups.id, name: researchGroups.name, supervisorId: researchGroups.supervisorId })
-    .from(researchGroups)
-    .where(
-      scope.role === "admin"
-        ? eq(researchGroups.tenantId, scope.tenantId)
-        : and(eq(researchGroups.tenantId, scope.tenantId), eq(researchGroups.supervisorId, scope.userId)),
-    )
-    .orderBy(researchGroups.name);
+  return getTenantGroupsWithPermission(scope, "manage_projects");
 }
 
 export async function getTenantProjectAccess(ctx: TenantContext | TenantScope, projectId: string) {
@@ -95,24 +69,24 @@ export async function getTenantProjectAccess(ctx: TenantContext | TenantScope, p
     );
   if (!row) return undefined;
   const { project } = row;
-  const canManage = scope.role === "admin" || row.supervisorId === scope.userId;
-  const [[groupMember], [projectMember]] = await Promise.all([
-    canManage
-      ? Promise.resolve([{ userId: scope.userId }])
-      : db
-          .select({ userId: groupMembers.userId })
-          .from(groupMembers)
-          .where(and(eq(groupMembers.groupId, project.groupId), eq(groupMembers.userId, scope.userId))),
+  const [resolved, [projectMember]] = await Promise.all([
+    getEffectiveGroupPermissions(scope, project.groupId, { supervisorId: row.supervisorId }),
     db
       .select({ userId: projectMembers.userId })
       .from(projectMembers)
       .where(and(eq(projectMembers.projectId, project.id), eq(projectMembers.userId, scope.userId))),
   ]);
+  const canView = resolved.exists && resolved.permissions.has("view_group");
+  const canManage = canView && resolved.permissions.has("manage_projects");
+  const canManageTasks = canView && (resolved.permissions.has("manage_tasks") || canManage);
+  const canModerateComments = canView && (resolved.permissions.has("moderate_comments") || canManage);
   return {
     project,
     supervisorId: row.supervisorId,
-    canView: canManage || !!groupMember,
+    canView,
     canManage,
+    canManageTasks,
+    canModerateComments,
     isMember: !!projectMember,
   };
 }
@@ -123,12 +97,8 @@ export async function canManageTenantProject(
 ) {
   const scope = toTenantScope(ctx);
   if (project.tenantId !== undefined && project.tenantId !== scope.tenantId) return false;
-  const [g] = await db
-    .select({ supervisorId: researchGroups.supervisorId })
-    .from(researchGroups)
-    .where(and(eq(researchGroups.id, project.groupId), eq(researchGroups.tenantId, scope.tenantId)));
-  if (!g) return false;
-  return scope.role === "admin" || g.supervisorId === scope.userId;
+  const resolved = await getEffectiveGroupPermissions(scope, project.groupId);
+  return resolved.exists && resolved.permissions.has("view_group") && resolved.permissions.has("manage_projects");
 }
 
 export async function canViewTenantProject(
@@ -137,13 +107,8 @@ export async function canViewTenantProject(
 ) {
   const scope = toTenantScope(ctx);
   if (project.tenantId !== undefined && project.tenantId !== scope.tenantId) return false;
-  const [row] = await db
-    .select({ supervisorId: researchGroups.supervisorId, memberId: groupMembers.userId })
-    .from(researchGroups)
-    .leftJoin(groupMembers, and(eq(groupMembers.groupId, researchGroups.id), eq(groupMembers.userId, scope.userId)))
-    .where(and(eq(researchGroups.id, project.groupId), eq(researchGroups.tenantId, scope.tenantId)));
-  if (!row) return false;
-  return scope.role === "admin" || row.supervisorId === scope.userId || row.memberId === scope.userId;
+  const resolved = await getEffectiveGroupPermissions(scope, project.groupId);
+  return resolved.exists && resolved.permissions.has("view_group");
 }
 
 // Verify a user is an active tenant member AND belongs to (or supervises) the group

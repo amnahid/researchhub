@@ -4,7 +4,7 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { submissions, venues } from "@/db/schema";
 import { viewableTenantGroupIds } from "@/lib/projects";
-import { requireTenantAccess } from "@/lib/tenant";
+import { hasTenantPermission, requireTenantAccess } from "@/lib/tenant";
 import { Card, PageHeader, SubmissionStatusBadge, formatDate, secondaryLinkClass } from "@/components/ui";
 
 export const metadata = { title: "Venue details" };
@@ -40,7 +40,7 @@ export default async function VenueDetailPage({ params }: PageProps<"/t/[slug]/v
           .orderBy(desc(submissions.updatedAt))
       : [];
 
-  const canManage = ctx.membership.role === "admin" || ctx.membership.role === "supervisor";
+  const canManage = hasTenantPermission(ctx, "manage_venues");
   const safeWebsite =
     venue.url && /^https?:\/\//i.test(venue.url) ? venue.url : null;
 

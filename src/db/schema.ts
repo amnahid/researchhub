@@ -6,6 +6,7 @@
 
 import { relations } from "drizzle-orm";
 import { sqliteTable, text, integer, primaryKey, index, uniqueIndex } from "drizzle-orm/sqlite-core";
+import type { PermissionKey } from "@/lib/permissions";
 
 // ---------- Small helpers reused by every table ----------
 
@@ -26,6 +27,7 @@ const createdAt = () =>
 // and Drizzle + TypeScript make sure we only ever use these.
 
 export const USER_ROLES = ["admin", "supervisor", "researcher"] as const;
+export const GROUP_OVERRIDE_TARGET_TYPES = ["role", "member"] as const;
 export const GROUP_MEMBER_ROLES = ["lead", "member"] as const;
 export const INVITE_STATUSES = ["pending", "accepted", "declined"] as const;
 export const PROJECT_STATUSES = ["planning", "active", "on_hold", "completed"] as const;
@@ -281,6 +283,58 @@ export const tenantMemberships = sqliteTable(
   ],
 );
 
+// Custom Discord-style workspace roles (many-to-many with members, ordered by position)
+export const tenantRoles = sqliteTable(
+  "tenant_roles",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    description: text("description"),
+    color: text("color").notNull().default("#6366f1"),
+    position: integer("position").notNull().default(10),
+    permissions: text("permissions", { mode: "json" }).$type<PermissionKey[]>().notNull().default([]),
+    isDefault: integer("is_default", { mode: "boolean" }).notNull().default(false),
+    systemKey: text("system_key"), // "admin" | "supervisor" | "researcher" for starter presets (still editable!)
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("tenant_roles_tenant_name_idx").on(t.tenantId, t.name),
+    index("tenant_roles_tenant_pos_idx").on(t.tenantId, t.position),
+  ],
+);
+
+// Many-to-many: which custom roles each workspace member holds (@everyone is implicit)
+export const tenantMemberRoles = sqliteTable(
+  "tenant_member_roles",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    roleId: text("role_id")
+      .notNull()
+      .references(() => tenantRoles.id, { onDelete: "cascade" }),
+    assignedById: text("assigned_by_id").references(() => users.id, { onDelete: "set null" }),
+    assignedAt: integer("assigned_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenantId, t.userId, t.roleId] }),
+    index("tenant_member_roles_tenant_user_idx").on(t.tenantId, t.userId),
+    index("tenant_member_roles_role_idx").on(t.roleId),
+  ],
+);
+
 // Invitations sent by email to join a tenant directly
 export const tenantInvites = sqliteTable(
   "tenant_invites",
@@ -291,6 +345,7 @@ export const tenantInvites = sqliteTable(
       .references(() => tenants.id, { onDelete: "cascade" }),
     email: text("email").notNull(),
     role: text("role", { enum: USER_ROLES }).notNull().default("researcher"),
+    roleId: text("role_id").references(() => tenantRoles.id, { onDelete: "set null" }),
     invitedById: text("invited_by_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
@@ -382,6 +437,32 @@ export const groupMembers = sqliteTable(
   },
   // The user_id index makes "which groups am I in?" fast (it runs on most pages)
   (t) => [primaryKey({ columns: [t.groupId, t.userId] }), index("group_members_user_idx").on(t.userId)],
+);
+
+// Per-group Discord-style permission overrides (Allow / Inherit / Deny) for roles or members
+export const groupPermissionOverrides = sqliteTable(
+  "group_permission_overrides",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    groupId: text("group_id")
+      .notNull()
+      .references(() => researchGroups.id, { onDelete: "cascade" }),
+    targetType: text("target_type", { enum: GROUP_OVERRIDE_TARGET_TYPES }).notNull(),
+    targetId: text("target_id").notNull(), // tenant_roles.id when targetType='role', users.id when targetType='member'
+    allow: text("allow", { mode: "json" }).$type<PermissionKey[]>().notNull().default([]),
+    deny: text("deny", { mode: "json" }).$type<PermissionKey[]>().notNull().default([]),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("group_overrides_group_target_idx").on(t.groupId, t.targetType, t.targetId),
+    index("group_overrides_tenant_group_idx").on(t.tenantId, t.groupId),
+  ],
 );
 
 // Invitations sent by email to join a group
@@ -818,6 +899,11 @@ export const SECURITY_EVENT_TYPES = [
   "member_disabled",
   "member_enabled",
   "invite_cancelled",
+  "role_created",
+  "role_updated",
+  "role_deleted",
+  "member_roles_updated",
+  "group_overrides_updated",
   "super_admin_changed",
   "platform_settings_changed",
 ] as const;
@@ -1940,6 +2026,9 @@ export const reviewTargetVenuesRelations = relations(reviewTargetVenues, ({ one 
 
 // Handy TypeScript types, e.g. `User` = one row of the users table
 export type Tenant = typeof tenants.$inferSelect;
+export type TenantRole = typeof tenantRoles.$inferSelect;
+export type TenantMemberRole = typeof tenantMemberRoles.$inferSelect;
+export type GroupPermissionOverride = typeof groupPermissionOverrides.$inferSelect;
 export type TenantMembership = typeof tenantMemberships.$inferSelect;
 export type TenantInvite = typeof tenantInvites.$inferSelect;
 export type TenantStatus = (typeof TENANT_STATUSES)[number];

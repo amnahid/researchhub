@@ -5,10 +5,8 @@
 
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { and, eq } from "drizzle-orm";
-import { db } from "@/db";
-import { groupMembers, researchGroups } from "@/db/schema";
-import { requireTenantAccess } from "@/lib/tenant";
+import { getTenantGroupsWithPermission } from "@/lib/rbac";
+import { requireTenantAccess, toTenantScope } from "@/lib/tenant";
 import { Card, PageHeader, textLinkClass } from "@/components/ui";
 import { loadGroupChoices, loadVenueChoices } from "../load-choices";
 import { SubmissionForm } from "../submission-form";
@@ -18,23 +16,13 @@ export const metadata = { title: "New submission" };
 export default async function NewSubmissionPage(props: PageProps<"/t/[slug]/submissions/new">) {
   const { slug } = await props.params;
   const ctx = await requireTenantAccess(slug);
-  const allowedGroups =
-    ctx.membership.role === "admin"
-      ? await db
-          .select({ groupId: researchGroups.id })
-          .from(researchGroups)
-          .where(eq(researchGroups.tenantId, ctx.tenant.id))
-      : await db
-          .select({ groupId: groupMembers.groupId })
-          .from(groupMembers)
-          .innerJoin(researchGroups, eq(groupMembers.groupId, researchGroups.id))
-          .where(and(eq(groupMembers.userId, ctx.user.id), eq(researchGroups.tenantId, ctx.tenant.id)));
+  const allowedGroups = await getTenantGroupsWithPermission(toTenantScope(ctx), "create_submissions");
   if (allowedGroups.length === 0) redirect(`${ctx.basePath}/forbidden`);
 
   const [groups, venues] = await Promise.all([
     loadGroupChoices(
       ctx.tenant.id,
-      allowedGroups.map((m) => m.groupId),
+      allowedGroups.map((m) => m.id),
     ),
     loadVenueChoices(ctx.tenant.id),
   ]);

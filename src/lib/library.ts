@@ -6,19 +6,23 @@ import "server-only";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { libraryReferences } from "@/db/schema";
-import { canManageTenantGroup, canViewTenantGroup, getTenantGroup } from "./groups";
+import { getTenantGroup } from "./groups";
+import { getEffectiveGroupPermissions } from "./rbac";
 import { toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
 
 export async function getTenantLibraryAccess(ctx: TenantContext | TenantScope, groupId: string) {
   const scope = toTenantScope(ctx);
   const group = await getTenantGroup(scope.tenantId, groupId.slice(0, 100));
   if (!group) return null;
-  const canView = await canViewTenantGroup(scope, group.id);
+  const resolved = await getEffectiveGroupPermissions(scope, group.id, { supervisorId: group.supervisorId });
+  const canView = resolved.exists && resolved.permissions.has("view_group");
+  const canManage = canView && resolved.permissions.has("manage_library");
+  const canAdd = canView && (resolved.permissions.has("contribute_library") || canManage);
   return {
     group,
     canView,
-    canAdd: canView,
-    canManage: canView && canManageTenantGroup(scope, group),
+    canAdd,
+    canManage,
   };
 }
 

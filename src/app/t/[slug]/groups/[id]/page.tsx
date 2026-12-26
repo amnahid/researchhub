@@ -21,8 +21,14 @@ import {
   users,
 } from "@/db/schema";
 import { Timeline, type TimelineRow } from "@/components/timeline";
-import { requireTenantAccess } from "@/lib/tenant";
-import { canManageTenantGroup, canViewTenantGroup, getTenantGroup } from "@/lib/groups";
+import { hasTenantPermission, requireTenantAccess, toTenantScope } from "@/lib/tenant";
+import { getTenantGroup } from "@/lib/groups";
+import {
+  getEffectiveGroupPermissions,
+  listEligibleSupervisors,
+  listGroupOverridesWithTargets,
+  listTenantRoles,
+} from "@/lib/rbac";
 import { Button, Card, PageHeader, ProjectStatusBadge, ReviewPhaseBadge, SubmissionStatusBadge, formatDate } from "@/components/ui";
 import { ActivityFeed } from "@/components/activity-feed";
 import { ActionForm } from "@/components/action-form";
@@ -33,6 +39,7 @@ import { SubmitButton } from "@/components/submit-button";
 import { cancelInvite, deleteGroup, leaveGroup, removeMember, updateGroupMemberRole } from "./actions";
 import { AddMemberForm } from "./add-member-form";
 import { EditGroupForm } from "./edit-group-form";
+import { GroupPermissionsCard } from "./group-permissions-card";
 import { InviteForm } from "./invite-form";
 
 export const metadata = { title: "Research group" };
@@ -44,10 +51,17 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
   // Unknown id (or wrong tenant) → 404. Known in this tenant but not yours → /forbidden.
   const group = await getTenantGroup(ctx.tenant.id, id);
   if (!group) notFound();
-  if (!(await canViewTenantGroup(ctx, group.id))) redirect(`${ctx.basePath}/forbidden`);
 
-  const canManage = canManageTenantGroup(ctx, group);
-  const isAdmin = ctx.membership.role === "admin";
+  const effective = await getEffectiveGroupPermissions(toTenantScope(ctx), group.id, {
+    supervisorId: group.supervisorId,
+  });
+  if (!effective.permissions.has("view_group")) redirect(`${ctx.basePath}/forbidden`);
+
+  const canManage = effective.permissions.has("manage_group");
+  const canManageProjects = effective.permissions.has("manage_projects");
+  const canCreateSubmissions = effective.permissions.has("create_submissions");
+  const canContributeReviews = effective.permissions.has("contribute_reviews");
+  const canManageGroups = hasTenantPermission(ctx, "manage_groups");
 
   const [supervisor] = await db.select({ name: users.name }).from(users).where(eq(users.id, group.supervisorId));
 
@@ -142,7 +156,7 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
     .orderBy(desc(submissions.updatedAt));
 
   // Manager-only data: don't even load it for other users
-  const [pendingInvites, addableMembers] = canManage
+  const [pendingInvites, addableMembers, groupOverrides, workspaceRoles] = canManage
     ? await Promise.all([
         db
           .select({ id: groupInvites.id, email: groupInvites.email, createdAt: groupInvites.createdAt })
@@ -167,27 +181,15 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
             ),
           )
           .orderBy(asc(users.name)),
+        listGroupOverridesWithTargets(ctx.tenant.id, group.id),
+        listTenantRoles(ctx.tenant.id),
       ])
-    : [[], []];
+    : [[], [], [], []];
   const memberIds = new Set(members.map((m) => m.userId));
   const addableCandidates = addableMembers.filter((m) => !memberIds.has(m.id));
 
-  // Admin-only data: active supervisor choices in this tenant + whether deleting is allowed
-  const supervisors = isAdmin
-    ? await db
-        .select({ id: users.id, name: users.name })
-        .from(tenantMemberships)
-        .innerJoin(users, eq(tenantMemberships.userId, users.id))
-        .where(
-          and(
-            eq(tenantMemberships.tenantId, ctx.tenant.id),
-            eq(tenantMemberships.role, "supervisor"),
-            eq(tenantMemberships.disabled, false),
-            eq(users.disabled, false),
-          ),
-        )
-        .orderBy(asc(users.name))
-    : undefined;
+  // Eligible supervisor choices when user holds `manage_groups`
+  const supervisors = canManageGroups ? await listEligibleSupervisors(ctx.tenant.id) : undefined;
   const submissionCount = { n: groupSubmissions.length };
   const deleteBlockedReason =
     groupProjects.length > 0
@@ -312,7 +314,7 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
           <Card>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-semibold text-slate-900">Projects ({groupProjects.length})</h2>
-              {canManage && (
+              {canManageProjects && (
                 <Link
                   href={`${ctx.basePath}/projects/new?group=${group.id}`}
                   className="text-sm font-medium text-indigo-600 hover:text-indigo-700"
@@ -340,7 +342,7 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
           <Card>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-semibold text-slate-900">Submissions ({groupSubmissions.length})</h2>
-              {(isSelfMember || isAdmin) && (
+              {canCreateSubmissions && (
                 <Link
                   href={`${ctx.basePath}/submissions/new`}
                   className="text-sm font-medium text-indigo-600 hover:text-indigo-700"
@@ -368,12 +370,14 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
           <Card>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-semibold text-slate-900">Systematic reviews ({groupReviews.length})</h2>
-              <Link
-                href={`${ctx.basePath}/reviews/new?group=${group.id}`}
-                className="text-sm font-medium text-indigo-600 hover:text-indigo-700"
-              >
-                New review
-              </Link>
+              {canContributeReviews && (
+                <Link
+                  href={`${ctx.basePath}/reviews/new?group=${group.id}`}
+                  className="text-sm font-medium text-indigo-600 hover:text-indigo-700"
+                >
+                  New review
+                </Link>
+              )}
             </div>
             {groupReviews.length === 0 ? (
               <p className="mt-3 text-sm text-slate-500">No systematic reviews yet.</p>
@@ -449,7 +453,20 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
               </details>
             </Card>
 
-            {isAdmin && (
+            <GroupPermissionsCard
+              tenantSlug={ctx.tenant.slug}
+              groupId={group.id}
+              overrides={groupOverrides}
+              roles={workspaceRoles.map((r) => ({
+                id: r.id,
+                name: r.name,
+                color: r.color,
+                isDefault: r.isDefault,
+              }))}
+              members={addableMembers}
+            />
+
+            {canManageGroups && (
               <Card className="border-rose-200">
                 <h2 className="font-semibold text-slate-900">Delete group</h2>
                 {deleteBlockedReason ? (

@@ -11,6 +11,8 @@ import { cache } from "react";
 import { headers } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { gateError, getCurrentUser, requireUser, type CurrentUser, type RequireOptions, type Role } from "./auth";
+import { hasAnyPermission, type PermissionKey } from "./permissions";
+import { getMemberRbac } from "./rbac";
 import { denyAccess, logSecurityEvent } from "./security-log";
 import { getPlatformSettings, isTenantEnabledByPlatform, resolvePrimaryTenant } from "./platform-settings";
 import {
@@ -83,17 +85,43 @@ export async function requireTenantAccess(
     redirect(tenantPath(tenant.slug, "/suspended"));
   }
 
+  const rbac = await getMemberRbac(tenant.id, user.id, membership.role);
+
   return {
     tenant,
     user,
     membership: {
-      role: membership.role,
+      role: rbac.derivedRole,
       designation: membership.designation,
       department: membership.department,
       joinedAt: membership.joinedAt,
+      roles: rbac.displayRoles,
+      assignedRoleIds: rbac.assignedRoleIds,
+      defaultRoleId: rbac.defaultRole?.id ?? null,
+      permissions: rbac.permissions,
+      highestPosition: rbac.highestPosition,
     },
     basePath: `/t/${tenant.slug}`,
   };
+}
+
+export async function requireTenantPermission(
+  slug: string,
+  ...anyOf: PermissionKey[]
+): Promise<TenantContext<CurrentUser>> {
+  const ctx = await requireTenantAccess(slug);
+  if (!hasAnyPermission(ctx.membership.permissions, anyOf)) {
+    const path = (await headers()).get("x-pathname") ?? "an action";
+    await logSecurityEvent({
+      tenantId: ctx.tenant.id,
+      type: "permission_denied",
+      userId: ctx.user.id,
+      email: ctx.user.email,
+      detail: `${anyOf.join("/")} required in ${ctx.tenant.slug}: ${path}`,
+    });
+    redirect(tenantPath(ctx.tenant.slug, "/forbidden"));
+  }
+  return ctx;
 }
 
 export async function requireTenantRole(slug: string, ...allowed: Role[]): Promise<TenantContext<CurrentUser>> {
@@ -114,7 +142,7 @@ export async function requireTenantRole(slug: string, ...allowed: Role[]): Promi
 
 export async function getTenantApiAccess(
   slug: string,
-  opts?: { roles?: Role[] },
+  opts?: { roles?: Role[]; permissions?: PermissionKey[] },
 ): Promise<{ ok: true; ctx: TenantContext<CurrentUser> } | { ok: false; response: Response }> {
   const user = await getCurrentUser();
   if (!user) {
@@ -148,7 +176,20 @@ export async function getTenantApiAccess(
     return { ok: false, response: Response.json({ error: "Forbidden" }, { status: 403 }) };
   }
 
-  if (opts?.roles && !opts.roles.includes(membership.role)) {
+  const rbac = await getMemberRbac(tenant.id, user.id, membership.role);
+
+  if (opts?.permissions && !hasAnyPermission(rbac.permissions, opts.permissions)) {
+    await logSecurityEvent({
+      tenantId: tenant.id,
+      type: "permission_denied",
+      userId: user.id,
+      email: user.email,
+      detail: `API permission denied (${opts.permissions.join("/")} required) for tenant ${tenant.slug}`,
+    });
+    return { ok: false, response: Response.json({ error: "Forbidden" }, { status: 403 }) };
+  }
+
+  if (opts?.roles && !opts.roles.includes(rbac.derivedRole)) {
     await logSecurityEvent({
       tenantId: tenant.id,
       type: "permission_denied",
@@ -165,10 +206,15 @@ export async function getTenantApiAccess(
       tenant,
       user,
       membership: {
-        role: membership.role,
+        role: rbac.derivedRole,
         designation: membership.designation,
         department: membership.department,
         joinedAt: membership.joinedAt,
+        roles: rbac.displayRoles,
+        assignedRoleIds: rbac.assignedRoleIds,
+        defaultRoleId: rbac.defaultRole?.id ?? null,
+        permissions: rbac.permissions,
+        highestPosition: rbac.highestPosition,
       },
       basePath: `/t/${tenant.slug}`,
     },

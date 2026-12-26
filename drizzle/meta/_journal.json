@@ -127,6 +127,13 @@
       "when": 1798317034033,
       "tag": "0017_workspace_access",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1798323236245,
+      "tag": "0018_discord_rbac",
+      "breakpoints": true
     }
   ]
 }

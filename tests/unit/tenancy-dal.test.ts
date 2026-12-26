@@ -37,6 +37,8 @@ type LiveModule = typeof import("../../src/lib/live");
 type UploadsModule = typeof import("../../src/lib/uploads");
 type AttachmentsModule = typeof import("../../src/lib/attachments");
 type PlatformSettingsModule = typeof import("../../src/lib/platform-settings");
+type PermissionsModule = typeof import("../../src/lib/permissions");
+type RbacModule = typeof import("../../src/lib/rbac");
 
 let db: DbModule["db"];
 let s: SchemaModule;
@@ -56,6 +58,8 @@ let live: LiveModule;
 let uploads: UploadsModule;
 let attachments: AttachmentsModule;
 let ps: PlatformSettingsModule;
+let perms: PermissionsModule;
+let rbac: RbacModule;
 
 async function clearAllTables() {
   await db.delete(s.emailOutbox);
@@ -103,10 +107,13 @@ async function clearAllTables() {
   await db.delete(s.milestones);
   await db.delete(s.projectMembers);
   await db.delete(s.projects);
+  await db.delete(s.groupPermissionOverrides);
   await db.delete(s.groupInvites);
   await db.delete(s.groupMembers);
   await db.delete(s.researchGroups);
   await db.delete(s.tenantInvites);
+  await db.delete(s.tenantMemberRoles);
+  await db.delete(s.tenantRoles);
   await db.delete(s.tenantMemberships);
   await db.delete(s.platformSettings);
   await db.delete(s.tenants);
@@ -133,6 +140,8 @@ before(async () => {
   uploads = await import("../../src/lib/uploads");
   attachments = await import("../../src/lib/attachments");
   ps = await import("../../src/lib/platform-settings");
+  perms = await import("../../src/lib/permissions");
+  rbac = await import("../../src/lib/rbac");
 
   await migrate(db, { migrationsFolder: "drizzle" });
 });
@@ -1889,5 +1898,245 @@ describe("12. Batch 1 profile propagation (designation & department on join)", (
     const m2 = await tc.getTenantMembership("b1-t2", "b1-u2", db);
     assert.equal(m2?.designation, "PhD Fellow");
     assert.equal(m2?.department, "Bioinformatics");
+  });
+});
+
+describe("13. Discord-style RBAC engine, hierarchy, group overrides & migration 0018", () => {
+  it("resolves workspace multi-role unions, Discord group override precedence, and hierarchy anti-escalation", () => {
+    const everyone = { id: "r-everyone", permissions: ["create_submissions", "contribute_library"], position: 0 };
+    const reviewer = { id: "r-rev", permissions: ["manage_reviews"], position: 20 };
+    const curator = { id: "r-cur", permissions: ["manage_venues", "view_reports"], position: 40 };
+    const admin = { id: "r-admin", permissions: ["administrator"], position: 100 };
+
+    // 1. Multi-role union (@everyone ∪ assigned roles)
+    const multi = perms.resolveWorkspacePermissions({
+      defaultRole: everyone,
+      assignedRoles: [reviewer, curator],
+    });
+    assert.equal(multi.highestPosition, 40);
+    assert.equal(multi.permissions.has("create_submissions"), true);
+    assert.equal(multi.permissions.has("manage_reviews"), true);
+    assert.equal(multi.permissions.has("manage_venues"), true);
+    assert.equal(multi.permissions.has("administrator"), false);
+
+    // 2. Administrator grants every permission
+    const adminRes = perms.resolveWorkspacePermissions({
+      defaultRole: everyone,
+      assignedRoles: [admin],
+    });
+    for (const key of perms.PERMISSION_KEYS) {
+      assert.equal(adminRes.permissions.has(key), true);
+    }
+
+    // 3. Group overrides precedence:
+    //    @everyone deny → role deny/allow (Allow > Deny) → member deny/allow (beats roles)
+    const groupPerms = perms.resolveGroupPermissions({
+      workspacePermissions: multi.permissions,
+      defaultRoleId: "r-everyone",
+      assignedRoleIds: ["r-rev", "r-cur"],
+      userId: "u-1",
+      isGroupMember: false,
+      isGroupSupervisor: false,
+      overrides: [
+        { targetType: "role", targetId: "r-everyone", allow: [], deny: ["create_submissions"] },
+        { targetType: "role", targetId: "r-rev", allow: [], deny: ["view_group", "manage_projects"] },
+        // Role Allow beats Role Deny on the same permission!
+        { targetType: "role", targetId: "r-cur", allow: ["view_group", "manage_projects"], deny: [] },
+        // Member override beats all role overrides!
+        { targetType: "member", targetId: "u-1", allow: ["approve_submissions"], deny: ["manage_projects"] },
+      ],
+    });
+    assert.equal(groupPerms.has("create_submissions"), false); // denied by @everyone
+    assert.equal(groupPerms.has("view_group"), true); // role allow > role deny
+    assert.equal(groupPerms.has("manage_projects"), false); // member deny beats role allow
+    assert.equal(groupPerms.has("approve_submissions"), true); // member allow
+
+    // 4. Administrator is completely immune to @everyone & member denies
+    const adminGroupPerms = perms.resolveGroupPermissions({
+      workspacePermissions: adminRes.permissions,
+      defaultRoleId: "r-everyone",
+      assignedRoleIds: ["r-admin"],
+      userId: "u-admin",
+      isGroupMember: false,
+      isGroupSupervisor: false,
+      overrides: [
+        { targetType: "role", targetId: "r-everyone", allow: [], deny: ["view_group", "manage_group"] },
+        { targetType: "member", targetId: "u-admin", allow: [], deny: ["view_group", "manage_group"] },
+      ],
+    });
+    assert.equal(adminGroupPerms.has("view_group"), true);
+    assert.equal(adminGroupPerms.has("manage_group"), true);
+
+    // 5. Role hierarchy & anti-escalation guards
+    assert.equal(perms.canManageRolePosition({ isAdmin: false, highestPosition: 50, targetPosition: 49 }), true);
+    assert.equal(perms.canManageRolePosition({ isAdmin: false, highestPosition: 50, targetPosition: 50 }), false);
+    assert.equal(perms.canManageRolePosition({ isAdmin: false, highestPosition: 50, targetPosition: 100 }), false);
+    assert.equal(perms.canManageRolePosition({ isAdmin: true, highestPosition: 100, targetPosition: 100 }), true);
+    assert.equal(
+      perms.canManageTargetMember({ isAdmin: false, highestPosition: 60, targetHighestPosition: 50, targetIsAdmin: false }),
+      true,
+    );
+    assert.equal(
+      perms.canManageTargetMember({ isAdmin: false, highestPosition: 60, targetHighestPosition: 50, targetIsAdmin: true }),
+      false,
+    );
+    assert.equal(perms.canGrantPermissions(new Set(["manage_roles", "manage_venues"]), ["manage_venues"]), true);
+    assert.equal(perms.canGrantPermissions(new Set(["manage_roles", "manage_venues"]), ["administrator"]), false);
+    assert.equal(perms.canGrantPermissions(new Set(["manage_roles", "manage_venues"]), ["manage_groups"]), false);
+  });
+
+  it("enforces tenant-scoped custom roles, group overrides in DAL queries, and migration 0018 idempotent backfill", async () => {
+    await clearAllTables();
+    await db.insert(s.tenants).values([
+      { id: "rb-t1", slug: "rb-one", name: "RB One", status: "active" },
+      { id: "rb-t2", slug: "rb-two", name: "RB Two", status: "active" },
+    ]);
+    await db.insert(s.users).values([
+      { id: "rb-admin", name: "Admin", email: "a@rb.test", passwordHash: "h" },
+      { id: "rb-sup", name: "Sup", email: "s@rb.test", passwordHash: "h" },
+      { id: "rb-res", name: "Res", email: "r@rb.test", passwordHash: "h" },
+      { id: "rb-t2admin", name: "T2 Admin", email: "a2@rb.test", passwordHash: "h" },
+    ]);
+    await db.insert(s.tenantMemberships).values([
+      { tenantId: "rb-t1", userId: "rb-admin", role: "admin" },
+      { tenantId: "rb-t1", userId: "rb-sup", role: "supervisor" },
+      { tenantId: "rb-t1", userId: "rb-res", role: "researcher" },
+      { tenantId: "rb-t2", userId: "rb-t2admin", role: "admin" },
+    ]);
+    await rbac.ensureTenantStarterRoles("rb-t1");
+    await rbac.ensureTenantStarterRoles("rb-t2");
+    await rbac.assignLegacyTierRoles("rb-t1", "rb-admin", "admin");
+    await rbac.assignLegacyTierRoles("rb-t1", "rb-sup", "supervisor");
+    await rbac.assignLegacyTierRoles("rb-t2", "rb-t2admin", "admin");
+
+    await db.insert(s.researchGroups).values([
+      { id: "rb-g1", tenantId: "rb-t1", name: "Group A", supervisorId: "rb-sup" },
+      { id: "rb-g2", tenantId: "rb-t1", name: "Group B", supervisorId: "rb-sup" },
+      { id: "rb-g3", tenantId: "rb-t2", name: "Foreign Group", supervisorId: "rb-t2admin" },
+    ]);
+    // rb-res is a member of Group B only
+    await db.insert(s.groupMembers).values([
+      { groupId: "rb-g1", userId: "rb-sup", role: "lead" },
+      { groupId: "rb-g2", userId: "rb-sup", role: "lead" },
+      { groupId: "rb-g2", userId: "rb-res", role: "member" },
+    ]);
+
+    // Custom role "Observer" in rb-t1 assigned to rb-res
+    await db.insert(s.tenantRoles).values({
+      id: "rb-role-obs",
+      tenantId: "rb-t1",
+      name: "Observer",
+      color: "#0891b2",
+      position: 20,
+      permissions: ["manage_venues"],
+      isDefault: false,
+    });
+    await db.insert(s.tenantMemberRoles).values({
+      tenantId: "rb-t1",
+      userId: "rb-res",
+      roleId: "rb-role-obs",
+    });
+
+    // Role override grants view_group on Group A; Member override denies view_group on Group B
+    await db.insert(s.groupPermissionOverrides).values([
+      {
+        tenantId: "rb-t1",
+        groupId: "rb-g1",
+        targetType: "role",
+        targetId: "rb-role-obs",
+        allow: ["view_group", "manage_projects"],
+        deny: [],
+      },
+      {
+        tenantId: "rb-t1",
+        groupId: "rb-g2",
+        targetType: "member",
+        targetId: "rb-res",
+        allow: [],
+        deny: ["view_group"],
+      },
+    ]);
+
+    const resRbac = await rbac.getMemberRbac("rb-t1", "rb-res", "researcher");
+    assert.equal(resRbac.permissions.has("manage_venues"), true);
+    assert.equal(resRbac.permissions.has("administrator"), false);
+
+    const resScope = {
+      tenantId: "rb-t1",
+      tenantSlug: "rb-one",
+      userId: "rb-res",
+      role: "researcher" as const,
+      permissions: resRbac.permissions,
+      roleIds: resRbac.assignedRoleIds,
+      defaultRoleId: resRbac.defaultRole?.id ?? null,
+    };
+
+    const viewable = await rbac.getTenantGroupsWithPermission(resScope, "view_group");
+    assert.deepEqual(viewable.map((g) => g.id), ["rb-g1"]); // gained Group A, revoked Group B!
+
+    const manageableProjects = await rbac.getTenantGroupsWithPermission(resScope, "manage_projects");
+    assert.deepEqual(manageableProjects.map((g) => g.id), ["rb-g1"]);
+
+    // Cross-tenant admin cannot view rb-t1 groups even with administrator
+    const t2Scope = { tenantId: "rb-t2", tenantSlug: "rb-two", userId: "rb-t2admin", role: "admin" as const };
+    const t2Viewable = await rbac.getTenantGroupsWithPermission(t2Scope, "view_group");
+    assert.deepEqual(t2Viewable.map((g) => g.id), ["rb-g3"]);
+
+    // Active admin count reflects Discord administrator permission
+    assert.equal(await rbac.countActiveAdminMembers("rb-t1"), 1);
+
+    // Verify 0018_discord_rbac.sql backfill on a pre-0018 DB snapshot
+    const migFile = "test-mig-0018.db";
+    for (const suf of ["", "-wal", "-shm", "-journal"]) rmSync(`${migFile}${suf}`, { force: true });
+    const migClient = createClient({ url: `file:${migFile}`, timeout: 5000 });
+    try {
+      await migClient.execute("PRAGMA foreign_keys = ON;");
+      const sqlFiles = readdirSync("drizzle")
+        .filter((f) => f.endsWith(".sql"))
+        .sort();
+      const pre0018 = sqlFiles.filter((f) => f < "0018_");
+      const mig0018 = sqlFiles.find((f) => f.startsWith("0018_"));
+      assert.ok(mig0018, "Expected 0018_discord_rbac.sql migration");
+
+      const splitSql = (raw: string) =>
+        raw
+          .split("--> statement-breakpoint")
+          .map((chunk) => chunk.trim())
+          .filter(Boolean);
+
+      for (const f of pre0018) {
+        for (const stmt of splitSql(readFileSync(path.join("drizzle", f), "utf8"))) {
+          await migClient.execute(stmt);
+        }
+      }
+      // Insert legacy tenant + 3 memberships before 0018 runs
+      await migClient.execute(
+        "INSERT INTO tenants (id, slug, name, created_at, updated_at) VALUES ('leg-t1', 'legacy-lab', 'Legacy Lab', cast(unixepoch() as integer), cast(unixepoch() as integer))",
+      );
+      await migClient.execute(
+        "INSERT INTO users (id, name, email, password_hash, created_at) VALUES ('lu-a', 'A', 'a@leg.test', 'h', cast(unixepoch() as integer)), ('lu-s', 'S', 's@leg.test', 'h', cast(unixepoch() as integer)), ('lu-r', 'R', 'r@leg.test', 'h', cast(unixepoch() as integer))",
+      );
+      await migClient.execute(
+        "INSERT INTO tenant_memberships (tenant_id, user_id, role, joined_at) VALUES ('leg-t1', 'lu-a', 'admin', cast(unixepoch() as integer)), ('leg-t1', 'lu-s', 'supervisor', cast(unixepoch() as integer)), ('leg-t1', 'lu-r', 'researcher', cast(unixepoch() as integer))",
+      );
+
+      for (const stmt of splitSql(readFileSync(path.join("drizzle", mig0018), "utf8"))) {
+        await migClient.execute(stmt);
+      }
+
+      const rolesRes = await migClient.execute("SELECT id, system_key, is_default FROM tenant_roles WHERE tenant_id = 'leg-t1' ORDER BY position DESC");
+      assert.equal(rolesRes.rows.length, 3);
+      assert.deepEqual(
+        rolesRes.rows.map((r) => r.system_key),
+        ["admin", "supervisor", "researcher"],
+      );
+      const linksRes = await migClient.execute("SELECT user_id, role_id FROM tenant_member_roles WHERE tenant_id = 'leg-t1' ORDER BY user_id");
+      assert.equal(linksRes.rows.length, 2); // admin + supervisor mapped; researcher uses implicit @everyone
+      const fk = await migClient.execute("PRAGMA foreign_key_check;");
+      assert.equal(fk.rows.length, 0);
+    } finally {
+      migClient.close();
+      for (const suf of ["", "-wal", "-shm", "-journal"]) rmSync(`${migFile}${suf}`, { force: true });
+    }
   });
 });

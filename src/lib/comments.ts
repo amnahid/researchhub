@@ -71,7 +71,7 @@ export async function getTenantCommentTargetAccess(
     if (!access) return undefined;
     return {
       canView: access.canView,
-      canModerate: access.canManage,
+      canModerate: access.canModerateComments,
       label: task.title,
       link: prefix(`/tasks/${task.id}`),
       notifyUserIds: [task.assigneeId, task.createdById, access.supervisorId],
@@ -88,7 +88,7 @@ export async function getTenantCommentTargetAccess(
     const { review } = access;
     return {
       canView: access.canView,
-      canModerate: access.canManage,
+      canModerate: access.canModerateComments,
       label: review.title,
       link: prefix(`/reviews/${review.id}`),
       notifyUserIds: [review.createdById, access.supervisorId],
@@ -117,7 +117,7 @@ export async function getTenantCommentTargetAccess(
     const { review } = access;
     return {
       canView: access.canView,
-      canModerate: access.canManage,
+      canModerate: access.canModerateComments,
       label: `${study.paperCode}: ${study.title}`,
       link: prefix(`/reviews/${review.id}/studies?study=${study.id}`),
       notifyUserIds: [study.addedById, review.createdById, access.supervisorId],
@@ -133,7 +133,7 @@ export async function getTenantCommentTargetAccess(
   const { submission, group } = access;
   return {
     canView: access.canView,
-    canModerate: access.isManager,
+    canModerate: access.canModerateComments,
     label: submission.title,
     link: prefix(`/submissions/${submission.id}`),
     notifyUserIds: [...(await getAuthorIds(submission.id)), group.supervisorId],

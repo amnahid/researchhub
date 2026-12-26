@@ -114,9 +114,14 @@ async function AdminDashboard({ ctx }: { ctx: TenantContext }) {
             ]}
             centerLabel="members"
           />
-          <Link href={`${ctx.basePath}/admin/users`} className="mt-3 inline-block text-sm font-medium text-indigo-600 hover:text-indigo-700">
-            Manage members and roles →
-          </Link>
+          <div className="mt-3 flex flex-wrap gap-4 text-sm font-medium">
+            <Link href={`${ctx.basePath}/admin/users`} className="text-indigo-600 hover:text-indigo-700">
+              Manage members →
+            </Link>
+            <Link href={`${ctx.basePath}/admin/roles`} className="text-indigo-600 hover:text-indigo-700">
+              Custom roles →
+            </Link>
+          </div>
         </Card>
         <Card>
           <BarChart

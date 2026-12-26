@@ -10,7 +10,6 @@ import "server-only";
 import { and, desc, eq, inArray, max } from "drizzle-orm";
 import { db } from "@/db";
 import {
-  groupMembers,
   manuscriptVersions,
   researchGroups,
   reviewDecisions,
@@ -22,6 +21,7 @@ import {
 } from "@/db/schema";
 import { canViewTenantGroup } from "./groups";
 import type { PipelineState } from "./pipeline";
+import { getEffectiveGroupPermissions } from "./rbac";
 import { toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
 
 // The facts the pipeline rules need (see src/lib/pipeline.ts)
@@ -88,26 +88,23 @@ export async function getTenantSubmissionAccess(ctx: TenantContext | TenantScope
     );
   if (!row) return undefined;
   const { submission, group } = row;
-  const isManager = scope.role === "admin" || group.supervisorId === scope.userId;
-  const [[member], [author]] = await Promise.all([
-    isManager
-      ? Promise.resolve([{ userId: scope.userId }])
-      : db
-          .select({ userId: groupMembers.userId })
-          .from(groupMembers)
-          .where(and(eq(groupMembers.groupId, group.id), eq(groupMembers.userId, scope.userId))),
+  const [resolved, [author]] = await Promise.all([
+    getEffectiveGroupPermissions(scope, group.id, { supervisorId: group.supervisorId }),
     db
       .select({ userId: submissionAuthors.userId })
       .from(submissionAuthors)
       .where(and(eq(submissionAuthors.submissionId, submission.id), eq(submissionAuthors.userId, scope.userId))),
   ]);
-  const canView = isManager || !!member;
+  const canView = resolved.exists && resolved.permissions.has("view_group");
+  const isManager = canView && resolved.permissions.has("approve_submissions");
+  const canModerateComments = canView && (resolved.permissions.has("moderate_comments") || isManager);
   const isAuthor = !!author;
   return {
     submission,
     group,
     canView,
     isManager,
+    canModerateComments,
     isAuthor,
     canEdit: canView && (isAuthor || isManager),
   };

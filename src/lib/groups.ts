@@ -13,14 +13,16 @@ import { and, desc, eq, gt, isNull, or } from "drizzle-orm";
 import { db } from "@/db";
 import {
   groupInvites,
-  groupMembers,
   researchGroups,
   tenantInvites,
-  tenantMemberships,
   tenants,
   users,
 } from "@/db/schema";
-import { toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
+import {
+  getEffectiveGroupPermissions,
+  isEligibleSupervisor,
+} from "./rbac";
+import { hasTenantPermission, toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
 
 // =============================================================
 // MULTI-TENANT GROUP HELPERS
@@ -34,18 +36,23 @@ export function canManageTenantGroup(
 ) {
   const scope = toTenantScope(ctx);
   if (!group.tenantId || group.tenantId !== scope.tenantId) return false;
-  return scope.role === "admin" || group.supervisorId === scope.userId;
+  return hasTenantPermission(scope, "manage_groups") || group.supervisorId === scope.userId;
+}
+
+export async function canManageTenantGroupWithOverrides(
+  ctx: TenantContext | TenantScope,
+  group: { id: string; tenantId: string | null; supervisorId: string },
+) {
+  const scope = toTenantScope(ctx);
+  if (!group.tenantId || group.tenantId !== scope.tenantId) return false;
+  const resolved = await getEffectiveGroupPermissions(scope, group.id, { supervisorId: group.supervisorId });
+  return resolved.exists && resolved.permissions.has("view_group") && resolved.permissions.has("manage_group");
 }
 
 export async function canViewTenantGroup(ctx: TenantContext | TenantScope, groupId: string) {
   const scope = toTenantScope(ctx);
-  const [row] = await db
-    .select({ supervisorId: researchGroups.supervisorId, memberId: groupMembers.userId })
-    .from(researchGroups)
-    .leftJoin(groupMembers, and(eq(groupMembers.groupId, researchGroups.id), eq(groupMembers.userId, scope.userId)))
-    .where(and(eq(researchGroups.id, groupId), eq(researchGroups.tenantId, scope.tenantId)));
-  if (!row) return false;
-  return scope.role === "admin" || row.supervisorId === scope.userId || row.memberId === scope.userId;
+  const resolved = await getEffectiveGroupPermissions(scope, groupId);
+  return resolved.exists && resolved.permissions.has("view_group");
 }
 
 export async function getTenantGroup(tenantId: string, groupId: string) {
@@ -130,18 +137,5 @@ export async function getAllPendingInvitesForEmail(email: string) {
 }
 
 export async function isValidTenantSupervisor(tenantId: string, userId: string): Promise<boolean> {
-  const [row] = await db
-    .select({ userId: tenantMemberships.userId })
-    .from(tenantMemberships)
-    .innerJoin(users, eq(tenantMemberships.userId, users.id))
-    .where(
-      and(
-        eq(tenantMemberships.tenantId, tenantId),
-        eq(tenantMemberships.userId, userId),
-        eq(tenantMemberships.role, "supervisor"),
-        eq(tenantMemberships.disabled, false),
-        eq(users.disabled, false),
-      ),
-    );
-  return !!row;
+  return isEligibleSupervisor(tenantId, userId);
 }

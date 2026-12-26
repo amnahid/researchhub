@@ -14,22 +14,25 @@ import { db } from "@/db";
 import {
   groupInvites,
   groupMembers,
+  groupPermissionOverrides,
   literatureReviews,
   projects,
   researchGroups,
   submissions,
   tenantMemberships,
+  tenantRoles,
   users,
 } from "@/db/schema";
-import { requireTenantAccess, requireTenantRole } from "@/lib/tenant";
+import { hasTenantPermission, requireTenantAccess, requireTenantPermission } from "@/lib/tenant";
 import { getTenantMembership } from "@/lib/tenant-core";
-import { canManageTenantGroup, getTenantGroup, isValidTenantSupervisor } from "@/lib/groups";
+import { canManageTenantGroupWithOverrides, getTenantGroup, isValidTenantSupervisor } from "@/lib/groups";
+import { GROUP_OVERRIDABLE_PERMISSIONS, type GroupPermissionKey } from "@/lib/permissions";
 import { removeFromProjects } from "@/lib/projects";
 import { logActivity } from "@/lib/activity";
 import { notify } from "@/lib/notify";
 import type { FormState } from "@/lib/form-state";
 import { rateLimit } from "@/lib/rate-limit";
-import { denyAccess } from "@/lib/security-log";
+import { denyAccess, logSecurityEvent } from "@/lib/security-log";
 
 // Load the group named in the form inside the user's active tenant and
 // verify the user may manage it. Unknown group → 404. Not allowed → /forbidden.
@@ -39,7 +42,7 @@ async function loadManagedGroup(formData: FormData) {
   const groupId = String(formData.get("groupId") ?? "");
   const group = await getTenantGroup(ctx.tenant.id, groupId);
   if (!group) notFound();
-  if (!canManageTenantGroup(ctx, group)) return denyAccess(ctx.user, "manage group", ctx.tenant.id);
+  if (!(await canManageTenantGroupWithOverrides(ctx, group))) return denyAccess(ctx.user, "manage group", ctx.tenant.id);
   return { ctx, group };
 }
 
@@ -401,9 +404,9 @@ export async function updateGroup(_prev: FormState, formData: FormData): Promise
   }
   const { name, description } = parsed.data;
 
-  // Only tenant admins may change the supervisor.
+  // Only workspace members with `manage_groups` (or admins) may change the supervisor.
   const newSupervisorId =
-    ctx.membership.role === "admin" && parsed.data.supervisorId && parsed.data.supervisorId !== group.supervisorId
+    hasTenantPermission(ctx, "manage_groups") && parsed.data.supervisorId && parsed.data.supervisorId !== group.supervisorId
       ? parsed.data.supervisorId
       : null;
 
@@ -447,11 +450,137 @@ export async function updateGroup(_prev: FormState, formData: FormData): Promise
   return { success: "Group updated" };
 }
 
-// ---------------- DELETE GROUP (tenant admins only) ----------------
+// ---------------- PER-GROUP PERMISSION OVERRIDES (Discord-style) ----------------
+
+const OverrideTargetSchema = z.object({
+  targetType: z.enum(["role", "member"]),
+  targetId: z.string().min(1).max(100),
+});
+
+export async function saveGroupOverride(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, group } = await loadManagedGroup(formData);
+  const parsed = OverrideTargetSchema.safeParse({
+    targetType: formData.get("targetType"),
+    targetId: formData.get("targetId"),
+  });
+  if (!parsed.success) return { message: "Choose a valid role or workspace member." };
+  const { targetType, targetId } = parsed.data;
+
+  let targetLabel = targetId;
+  if (targetType === "role") {
+    const [role] = await db
+      .select({ id: tenantRoles.id, name: tenantRoles.name, isDefault: tenantRoles.isDefault })
+      .from(tenantRoles)
+      .where(and(eq(tenantRoles.tenantId, ctx.tenant.id), eq(tenantRoles.id, targetId)));
+    if (!role) return { message: "Role not found in this workspace." };
+    targetLabel = role.isDefault ? `${role.name} (@everyone)` : role.name;
+  } else {
+    const [member] = await db
+      .select({ userId: tenantMemberships.userId, name: users.name })
+      .from(tenantMemberships)
+      .innerJoin(users, eq(tenantMemberships.userId, users.id))
+      .where(and(eq(tenantMemberships.tenantId, ctx.tenant.id), eq(tenantMemberships.userId, targetId)));
+    if (!member) return { message: "Member not found in this workspace." };
+    targetLabel = member.name;
+  }
+
+  const allow: GroupPermissionKey[] = [];
+  const deny: GroupPermissionKey[] = [];
+  for (const key of GROUP_OVERRIDABLE_PERMISSIONS) {
+    const mode = String(formData.get(`perm:${key}`) ?? "inherit");
+    if (mode === "allow") allow.push(key);
+    else if (mode === "deny") deny.push(key);
+  }
+
+  if (allow.length === 0 && deny.length === 0) {
+    await db
+      .delete(groupPermissionOverrides)
+      .where(
+        and(
+          eq(groupPermissionOverrides.tenantId, ctx.tenant.id),
+          eq(groupPermissionOverrides.groupId, group.id),
+          eq(groupPermissionOverrides.targetType, targetType),
+          eq(groupPermissionOverrides.targetId, targetId),
+        ),
+      );
+  } else {
+    await db
+      .insert(groupPermissionOverrides)
+      .values({
+        tenantId: ctx.tenant.id,
+        groupId: group.id,
+        targetType,
+        targetId,
+        allow,
+        deny,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: [
+          groupPermissionOverrides.groupId,
+          groupPermissionOverrides.targetType,
+          groupPermissionOverrides.targetId,
+        ],
+        set: { allow, deny, updatedAt: new Date() },
+      });
+  }
+
+  await logSecurityEvent({
+    tenantId: ctx.tenant.id,
+    type: "group_overrides_updated",
+    userId: ctx.user.id,
+    detail: `Updated ${targetType} override for "${targetLabel}" on group "${group.name}" (+${allow.length} allow / -${deny.length} deny)`,
+  });
+
+  refreshGroupPages(ctx.basePath, group.id);
+  revalidatePath(`${ctx.basePath}/projects`, "layout");
+  revalidatePath(`${ctx.basePath}/submissions`, "layout");
+  revalidatePath(`${ctx.basePath}/reviews`, "layout");
+  return {
+    success:
+      allow.length === 0 && deny.length === 0
+        ? `Cleared permission override for ${targetLabel}`
+        : `Saved permission override for ${targetLabel}`,
+  };
+}
+
+export async function deleteGroupOverride(formData: FormData): Promise<FormState> {
+  const { ctx, group } = await loadManagedGroup(formData);
+  const overrideId = z.string().min(1).max(100).safeParse(formData.get("overrideId"));
+  if (!overrideId.success) return { message: "Invalid override." };
+
+  const [deleted] = await db
+    .delete(groupPermissionOverrides)
+    .where(
+      and(
+        eq(groupPermissionOverrides.id, overrideId.data),
+        eq(groupPermissionOverrides.tenantId, ctx.tenant.id),
+        eq(groupPermissionOverrides.groupId, group.id),
+      ),
+    )
+    .returning({ targetType: groupPermissionOverrides.targetType, targetId: groupPermissionOverrides.targetId });
+
+  if (deleted) {
+    await logSecurityEvent({
+      tenantId: ctx.tenant.id,
+      type: "group_overrides_updated",
+      userId: ctx.user.id,
+      detail: `Removed ${deleted.targetType} override (${deleted.targetId}) from group "${group.name}"`,
+    });
+  }
+
+  refreshGroupPages(ctx.basePath, group.id);
+  revalidatePath(`${ctx.basePath}/projects`, "layout");
+  revalidatePath(`${ctx.basePath}/submissions`, "layout");
+  revalidatePath(`${ctx.basePath}/reviews`, "layout");
+  return { success: deleted ? "Permission override removed" : "Override already removed" };
+}
+
+// ---------------- DELETE GROUP (manage_groups permission) ----------------
 
 export async function deleteGroup(formData: FormData) {
   const slug = String(formData.get("tenantSlug") ?? "");
-  const ctx = await requireTenantRole(slug, "admin");
+  const ctx = await requireTenantPermission(slug, "manage_groups");
   const group = await getTenantGroup(ctx.tenant.id, String(formData.get("groupId") ?? ""));
   if (!group) notFound();
 
@@ -472,6 +601,9 @@ export async function deleteGroup(formData: FormData) {
   if (p.n > 0 || s.n > 0 || r.n > 0) return;
 
   await db.transaction(async (tx) => {
+    await tx
+      .delete(groupPermissionOverrides)
+      .where(and(eq(groupPermissionOverrides.groupId, group.id), eq(groupPermissionOverrides.tenantId, ctx.tenant.id)));
     await tx
       .delete(groupInvites)
       .where(and(eq(groupInvites.groupId, group.id), eq(groupInvites.tenantId, ctx.tenant.id)));

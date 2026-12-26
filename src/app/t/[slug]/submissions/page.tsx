@@ -7,8 +7,9 @@ import Link from "next/link";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
 import { db } from "@/db";
-import { groupMembers, researchGroups, SUBMISSION_STATUSES, submissions, users, venues } from "@/db/schema";
-import { requireTenantAccess } from "@/lib/tenant";
+import { SUBMISSION_STATUSES, submissions, users, venues } from "@/db/schema";
+import { getTenantGroupsWithPermission } from "@/lib/rbac";
+import { requireTenantAccess, toTenantScope } from "@/lib/tenant";
 import { SUBMISSION_STATUS_LABEL } from "@/lib/pipeline";
 import { viewableTenantGroupIds } from "@/lib/projects";
 import { contains } from "@/lib/search";
@@ -56,20 +57,9 @@ export default async function SubmissionsPage(props: PageProps<"/t/[slug]/submis
         .orderBy(desc(submissions.updatedAt))
     : [];
 
-  // Anyone in a group inside this tenant, or a tenant admin when at least one group exists, can start a paper
-  const [allowedGroup] =
-    ctx.membership.role === "admin"
-      ? await db
-          .select({ g: researchGroups.id })
-          .from(researchGroups)
-          .where(eq(researchGroups.tenantId, ctx.tenant.id))
-          .limit(1)
-      : await db
-          .select({ g: groupMembers.groupId })
-          .from(groupMembers)
-          .innerJoin(researchGroups, eq(groupMembers.groupId, researchGroups.id))
-          .where(and(eq(groupMembers.userId, ctx.user.id), eq(researchGroups.tenantId, ctx.tenant.id)))
-          .limit(1);
+  // Anyone with create_submissions in at least one accessible group can start a paper
+  const creatableGroups = await getTenantGroupsWithPermission(toTenantScope(ctx), "create_submissions");
+  const allowedGroup = creatableGroups.length > 0;
 
   return (
     <>

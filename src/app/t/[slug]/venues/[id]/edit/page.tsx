@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { venues } from "@/db/schema";
 import { labelFor } from "@/lib/settings";
-import { requireTenantRole } from "@/lib/tenant";
+import { requireTenantPermission } from "@/lib/tenant";
 import { Card, PageHeader, textLinkClass } from "@/components/ui";
 import { VenueForm } from "../../venue-form";
 
@@ -12,7 +12,7 @@ export const metadata = { title: "Edit venue" };
 
 export default async function EditVenuePage(props: PageProps<"/t/[slug]/venues/[id]/edit">) {
   const { slug, id } = await props.params;
-  const ctx = await requireTenantRole(slug, "admin", "supervisor");
+  const ctx = await requireTenantPermission(slug, "manage_venues");
   const [venue] = await db
     .select()
     .from(venues)

@@ -7,7 +7,7 @@ import { notFound, redirect } from "next/navigation";
 import { and, asc, eq, ne } from "drizzle-orm";
 import { db } from "@/db";
 import { researchGroups } from "@/db/schema";
-import { requireTenantAccess } from "@/lib/tenant";
+import { hasTenantPermission, requireTenantAccess } from "@/lib/tenant";
 import { getTenantProjectAccess } from "@/lib/projects";
 import { Card, PageHeader, textLinkClass } from "@/components/ui";
 import { ProjectForm } from "../../project-form";
@@ -23,7 +23,7 @@ export default async function EditProjectPage(props: PageProps<"/t/[slug]/projec
   if (!access.canManage) redirect(`${ctx.basePath}/forbidden`);
   const { project } = access;
   const otherGroups =
-    ctx.membership.role === "admin"
+    hasTenantPermission(ctx, "manage_groups")
       ? await db
           .select({ id: researchGroups.id, name: researchGroups.name })
           .from(researchGroups)

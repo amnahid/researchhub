@@ -1,6 +1,6 @@
 import { appUrl } from "@/lib/config";
 import { tenantLogoUrl } from "@/lib/settings";
-import { getPlatformSettingsCached, requireTenantRole } from "@/lib/tenant";
+import { getPlatformSettingsCached, requireTenantPermission } from "@/lib/tenant";
 import { timezoneOptions } from "@/lib/timezones";
 import { CopyButton } from "@/components/copy-button";
 import { Card, PageHeader } from "@/components/ui";
@@ -10,7 +10,7 @@ export const metadata = { title: "Settings" };
 
 export default async function SettingsPage({ params }: PageProps<"/t/[slug]/admin/settings">) {
   const { slug } = await params;
-  const [ctx, platform] = await Promise.all([requireTenantRole(slug, "admin"), getPlatformSettingsCached()]);
+  const [ctx, platform] = await Promise.all([requireTenantPermission(slug, "manage_workspace"), getPlatformSettingsCached()]);
   const s = ctx.tenant;
   const joinPath = `/join/${s.slug}`;
   const fullJoinUrl = appUrl() ? `${appUrl()}${joinPath}` : joinPath;

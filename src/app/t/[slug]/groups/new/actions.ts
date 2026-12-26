@@ -9,7 +9,7 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { db } from "@/db";
 import { groupMembers, researchGroups } from "@/db/schema";
-import { requireTenantRole } from "@/lib/tenant";
+import { requireTenantPermission } from "@/lib/tenant";
 import { isValidTenantSupervisor } from "@/lib/groups";
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
@@ -22,7 +22,7 @@ const GroupSchema = z.object({
 
 export async function createGroup(_prev: FormState, formData: FormData): Promise<FormState> {
   const slug = String(formData.get("tenantSlug") ?? "");
-  const ctx = await requireTenantRole(slug, "admin");
+  const ctx = await requireTenantPermission(slug, "manage_groups");
 
   const values = {
     name: String(formData.get("name") ?? ""),

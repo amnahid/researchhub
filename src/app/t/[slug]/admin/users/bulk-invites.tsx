@@ -1,15 +1,29 @@
 "use client";
 import { useState, useTransition } from "react";
-import { USER_ROLES } from "@/db/schema";
 import { Button } from "@/components/ui";
 import { processInvites, type InviteRow } from "./actions";
+import type { InviteRoleOption } from "./invite-member-form";
 
-export function BulkInvites({ slug }: { slug: string }) {
+const DEFAULT_OPTIONS: InviteRoleOption[] = [
+  { value: "researcher", label: "researcher" },
+  { value: "supervisor", label: "supervisor" },
+  { value: "admin", label: "admin" },
+];
+
+export function BulkInvites({
+  slug,
+  roleOptions = DEFAULT_OPTIONS,
+}: {
+  slug: string;
+  roleOptions?: InviteRoleOption[];
+}) {
   const [text, setText] = useState("");
-  const [role, setRole] = useState("researcher");
+  const [role, setRole] = useState(roleOptions[0]?.value ?? "researcher");
   const [rows, setRows] = useState<InviteRow[]>([]);
   const [pending, start] = useTransition();
   const ready = rows.filter((r) => r.ready || r.retry);
+  const roleLabel = roleOptions.find((o) => o.value === role)?.label ?? role;
+
   function run(send: boolean) {
     start(async () => {
       const results = await processInvites(slug, send ? ready.map((r) => r.email).join("\n") : text, role, send);
@@ -44,8 +58,10 @@ export function BulkInvites({ slug }: { slug: string }) {
               setRows([]);
             }}
           >
-            {USER_ROLES.map((r) => (
-              <option key={r}>{r}</option>
+            {roleOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
             ))}
           </select>
           <Button variant="secondary" onClick={() => run(false)}>
@@ -53,7 +69,7 @@ export function BulkInvites({ slug }: { slug: string }) {
           </Button>
           {ready.length > 0 && (
             <Button onClick={() => run(true)}>
-              {ready[0].retry ? "Retry failed" : "Invite"} {ready.length} as {role}
+              {ready[0].retry ? "Retry failed" : "Invite"} {ready.length} as {roleLabel}
             </Button>
           )}
         </div>
@@ -63,7 +79,7 @@ export function BulkInvites({ slug }: { slug: string }) {
           ) : (
             rows.map((r, i) => (
               <li className="py-1" key={i}>
-                {r.email} · {role} · {r.status}
+                {r.email} · {roleLabel} · {r.status}
               </li>
             ))
           )}

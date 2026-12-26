@@ -10,7 +10,7 @@ import type { FormState } from "@/lib/form-state";
 import { rateLimit } from "@/lib/rate-limit";
 import { logSecurityEvent } from "@/lib/security-log";
 import { deleteFile, saveFile } from "@/lib/storage";
-import { requireTenantRole } from "@/lib/tenant";
+import { requireTenantPermission } from "@/lib/tenant";
 import { isValidTimezone } from "@/lib/timezones";
 import { tenantLogoPrefix } from "@/lib/uploads";
 
@@ -73,7 +73,7 @@ function imageType(bytes: Uint8Array): { type: string; ext: string } | null {
 
 export async function saveSettings(_prev: FormState, formData: FormData): Promise<FormState> {
   const slug = String(formData.get("tenantSlug") ?? "");
-  const ctx = await requireTenantRole(slug, "admin");
+  const ctx = await requireTenantPermission(slug, "manage_workspace");
   const values = {
     labName: String(formData.get("labName") ?? ""),
     labDescription: String(formData.get("labDescription") ?? ""),

@@ -1,5 +1,5 @@
 import { buildTenantReport, reportRange } from "@/lib/reports";
-import { requireTenantRole } from "@/lib/tenant";
+import { requireTenantPermission } from "@/lib/tenant";
 import { ReportView } from "@/components/report-view";
 import { PageHeader } from "@/components/ui";
 
@@ -7,7 +7,7 @@ export const metadata = { title: "Workspace report" };
 
 export default async function TenantReportPage({ params, searchParams }: PageProps<"/t/[slug]/admin/reports">) {
   const { slug } = await params;
-  const ctx = await requireTenantRole(slug, "admin");
+  const ctx = await requireTenantPermission(slug, "view_reports");
   const range = reportRange(await searchParams);
   const report = await buildTenantReport(ctx.tenant.id, null, range);
 

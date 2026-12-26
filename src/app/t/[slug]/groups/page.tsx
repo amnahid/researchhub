@@ -7,11 +7,12 @@
 // =============================================================
 
 import Link from "next/link";
-import { and, count, eq, inArray, or } from "drizzle-orm";
+import { and, count, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { groupMembers, projects, researchGroups, users } from "@/db/schema";
-import { requireTenantAccess } from "@/lib/tenant";
+import { hasTenantPermission, requireTenantAccess } from "@/lib/tenant";
 import { getTenantPendingGroupInvites } from "@/lib/groups";
+import { viewableTenantGroupIds } from "@/lib/projects";
 import { Card, PageHeader } from "@/components/ui";
 import { ActionForm } from "@/components/action-form";
 import { SubmitButton } from "@/components/submit-button";
@@ -23,31 +24,23 @@ export default async function GroupsPage(props: PageProps<"/t/[slug]/groups">) {
   const { slug } = await props.params;
   const ctx = await requireTenantAccess(slug);
 
-  // Ids of the groups this user is a member of inside this tenant
-  const myGroupIds = db
-    .select({ id: groupMembers.groupId })
-    .from(groupMembers)
-    .innerJoin(researchGroups, eq(groupMembers.groupId, researchGroups.id))
-    .where(and(eq(groupMembers.userId, ctx.user.id), eq(researchGroups.tenantId, ctx.tenant.id)));
+  const viewableIds = await viewableTenantGroupIds(ctx);
+  const canManageGroups = hasTenantPermission(ctx, "manage_groups");
+  const canViewAll = hasTenantPermission(ctx, "view_all_groups");
 
-  const groups = await db
-    .select({
-      id: researchGroups.id,
-      name: researchGroups.name,
-      description: researchGroups.description,
-      supervisorName: users.name,
-    })
-    .from(researchGroups)
-    .innerJoin(users, eq(researchGroups.supervisorId, users.id))
-    .where(
-      ctx.membership.role === "admin"
-        ? eq(researchGroups.tenantId, ctx.tenant.id)
-        : and(
-            eq(researchGroups.tenantId, ctx.tenant.id),
-            or(eq(researchGroups.supervisorId, ctx.user.id), inArray(researchGroups.id, myGroupIds)),
-          ),
-    )
-    .orderBy(researchGroups.name);
+  const groups = viewableIds.length
+    ? await db
+        .select({
+          id: researchGroups.id,
+          name: researchGroups.name,
+          description: researchGroups.description,
+          supervisorName: users.name,
+        })
+        .from(researchGroups)
+        .innerJoin(users, eq(researchGroups.supervisorId, users.id))
+        .where(and(eq(researchGroups.tenantId, ctx.tenant.id), inArray(researchGroups.id, viewableIds)))
+        .orderBy(researchGroups.name)
+    : [];
 
   // Count members and projects per group in two small queries,
   // then look them up by group id when drawing each card.
@@ -77,12 +70,12 @@ export default async function GroupsPage(props: PageProps<"/t/[slug]/groups">) {
       <PageHeader
         title="Research groups"
         description={
-          ctx.membership.role === "admin"
+          canViewAll
             ? `All research groups in ${ctx.tenant.name}.`
             : "Groups you lead or belong to."
         }
         actions={
-          ctx.membership.role === "admin" && (
+          canManageGroups && (
             <Link
               href={`${ctx.basePath}/groups/new`}
               className="inline-flex items-center rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"

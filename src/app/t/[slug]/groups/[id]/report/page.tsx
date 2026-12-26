@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { requireTenantAccess } from "@/lib/tenant";
-import { canManageTenantGroup, getTenantGroup } from "@/lib/groups";
+import { canManageTenantGroupWithOverrides, getTenantGroup } from "@/lib/groups";
 import { buildTenantReport, reportRange } from "@/lib/reports";
 import { denyAccess } from "@/lib/security-log";
 import { PageHeader } from "@/components/ui";
@@ -16,7 +16,7 @@ export default async function GroupReportPage(props: PageProps<"/t/[slug]/groups
   const ctx = await requireTenantAccess(slug);
   const group = await getTenantGroup(ctx.tenant.id, id);
   if (!group) notFound();
-  if (!canManageTenantGroup(ctx, group)) return denyAccess(ctx.user, "view group report", ctx.tenant.id);
+  if (!(await canManageTenantGroupWithOverrides(ctx, group))) return denyAccess(ctx.user, "view group report", ctx.tenant.id);
 
   const range = reportRange(await props.searchParams);
   const report = await buildTenantReport(ctx.tenant.id, [group.id], range);
