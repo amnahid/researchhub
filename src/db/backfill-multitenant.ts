@@ -236,6 +236,18 @@ export async function backfillMultiTenant(
     let membershipsCreated = 0;
     let superAdminsPromoted = 0;
 
+    // Keep this insert compatible with 0009 onward. Drizzle's current table
+    // insert also names optional columns that older databases do not have.
+    const insertMembership = (m: typeof s.tenantMemberships.$inferInsert) =>
+      tx.all<{ user_id: string }>(sql`
+        INSERT INTO tenant_memberships
+          (tenant_id, user_id, role, designation, department, disabled, calendar_token_hash, joined_at)
+        VALUES (${m.tenantId}, ${m.userId}, ${m.role ?? "researcher"}, ${m.designation ?? null},
+          ${m.department ?? null}, ${Number(!!m.disabled)}, ${m.calendarTokenHash ?? null},
+          ${Math.floor((m.joinedAt ?? new Date()).getTime() / 1000)})
+        ON CONFLICT (tenant_id, user_id) DO NOTHING RETURNING user_id
+      `);
+
     if (hasLegacyRole) {
       const legacyUsers = await tx.all<LegacyUserRow>(
         sql.raw(
@@ -246,20 +258,16 @@ export async function backfillMultiTenant(
       );
       for (const u of legacyUsers) {
         const role = VALID_ROLES.has(u.role) ? (u.role as (typeof s.USER_ROLES)[number]) : "researcher";
-        const inserted = await tx
-          .insert(s.tenantMemberships)
-          .values({
-            tenantId: tenant.id,
-            userId: u.id,
-            role,
-            designation: u.designation ?? null,
-            department: u.department ?? null,
-            disabled: Boolean(u.disabled),
-            calendarTokenHash: u.calendar_token_hash ?? null,
-            joinedAt: new Date(Number(u.created_at) * 1000),
-          })
-          .onConflictDoNothing({ target: [s.tenantMemberships.tenantId, s.tenantMemberships.userId] })
-          .returning({ userId: s.tenantMemberships.userId });
+        const inserted = await insertMembership({
+          tenantId: tenant.id,
+          userId: u.id,
+          role,
+          designation: u.designation ?? null,
+          department: u.department ?? null,
+          disabled: Boolean(u.disabled),
+          calendarTokenHash: u.calendar_token_hash ?? null,
+          joinedAt: new Date(Number(u.created_at) * 1000),
+        });
         membershipsCreated += inserted.length;
       }
 
@@ -287,19 +295,15 @@ export async function backfillMultiTenant(
 
       for (const u of allUsers) {
         if (usersWithMembership.has(u.id)) continue;
-        const inserted = await tx
-          .insert(s.tenantMemberships)
-          .values({
-            tenantId: tenant.id,
-            userId: u.id,
-            role: u.isSuperAdmin ? "admin" : "researcher",
-            designation: u.designation,
-            department: u.department,
-            disabled: u.disabled,
-            joinedAt: u.createdAt,
-          })
-          .onConflictDoNothing({ target: [s.tenantMemberships.tenantId, s.tenantMemberships.userId] })
-          .returning({ userId: s.tenantMemberships.userId });
+        const inserted = await insertMembership({
+          tenantId: tenant.id,
+          userId: u.id,
+          role: u.isSuperAdmin ? "admin" : "researcher",
+          designation: u.designation,
+          department: u.department,
+          disabled: u.disabled,
+          joinedAt: u.createdAt,
+        });
         membershipsCreated += inserted.length;
       }
     }

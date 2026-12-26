@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { logout } from "@/app/(auth)/actions";
 import { getCurrentUser } from "@/lib/auth";
 import { emailEnabled } from "@/lib/config";
@@ -35,6 +35,7 @@ export default async function JoinWorkspacePage({ params }: PageProps<"/join/[sl
   const { slug } = await params;
   const tenant = await getTenantBySlugCached(slug);
   if (!tenant) notFound();
+  if (tenant.slug !== slug) redirect(`/join/${tenant.slug}`);
 
   const [user, settings] = await Promise.all([getCurrentUser(), getPlatformSettingsCached()]);
   const enabledByPlatform = await isTenantEnabledByPlatform(tenant.id, settings);

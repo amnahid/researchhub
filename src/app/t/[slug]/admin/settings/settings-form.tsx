@@ -103,10 +103,10 @@ export function SettingsForm({ tenantSlug, timezones, settings }: Props) {
           <div className="space-y-2">
             {REGISTRATION_MODES.map((m) => (
               <label key={m} className="flex items-start gap-2 text-sm">
-                <input type="radio" name="registrationMode" value={m} checked={mode === m} onChange={() => setMode(m)} className="mt-0.5" />
+                <input type="radio" name="registrationMode" aria-label={MODE_TEXT[m].label} aria-describedby={`mode-help-${m}`} value={m} checked={mode === m} onChange={() => setMode(m)} className="mt-0.5" />
                 <span>
                   <span className="font-medium text-slate-900">{MODE_TEXT[m].label}</span>
-                  <span className="block text-slate-500">{MODE_TEXT[m].hint}</span>
+                  <span id={`mode-help-${m}`} className="block text-slate-500">{MODE_TEXT[m].hint}</span>
                 </span>
               </label>
             ))}

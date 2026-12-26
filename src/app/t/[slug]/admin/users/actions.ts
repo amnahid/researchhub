@@ -7,23 +7,15 @@
 import { revalidatePath } from "next/cache";
 import { and, count, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
-import { db } from "@/db";
-import {
-  groupMembers,
-  projects,
-  researchGroups,
-  tenantInvites,
-  tenantMemberships,
-  users,
-  USER_ROLES,
-} from "@/db/schema";
+import { db, type DbOrTx } from "@/db";
+import { groupMembers, projects, researchGroups, tenantInvites, tenantMemberships, users, USER_ROLES } from "@/db/schema";
 import { sendTenantInviteEmail } from "@/lib/account-emails";
 import { emailMode } from "@/lib/config";
 import type { FormState } from "@/lib/form-state";
 import { removeFromProjects } from "@/lib/projects";
 import { rateLimit } from "@/lib/rate-limit";
 import { logSecurityEvent } from "@/lib/security-log";
-import { countActiveTenantAdmins, requireTenantRole } from "@/lib/tenant";
+import { clearPendingOffer, assignMembership, countActiveTenantAdmins, requireTenantRole } from "@/lib/tenant";
 
 const UserIdSchema = z.string().min(1).max(100);
 const InviteSchema = z.object({
@@ -42,6 +34,7 @@ async function loadTenantMemberTarget(formData: FormData) {
       userId: tenantMemberships.userId,
       role: tenantMemberships.role,
       disabled: tenantMemberships.disabled,
+      accountDisabled: users.disabled,
       email: users.email,
       name: users.name,
     })
@@ -49,6 +42,74 @@ async function loadTenantMemberTarget(formData: FormData) {
     .innerJoin(users, eq(tenantMemberships.userId, users.id))
     .where(and(eq(tenantMemberships.tenantId, ctx.tenant.id), eq(tenantMemberships.userId, userId.data)));
   return target ? { ctx, target } : null;
+}
+
+async function invitationIssue(tx: DbOrTx, tenantId: string, email: string, replaceId?: string) {
+  const [member] = await tx
+    .select({ disabled: tenantMemberships.disabled, pendingRoleInviteId: tenantMemberships.pendingRoleInviteId })
+    .from(tenantMemberships)
+    .innerJoin(users, eq(users.id, tenantMemberships.userId))
+    .where(and(eq(tenantMemberships.tenantId, tenantId), eq(users.email, email)));
+  if (member && (member.disabled || !replaceId || member.pendingRoleInviteId !== replaceId))
+    return member.disabled
+      ? "This person is already in the workspace (currently disabled — re-enable them below)"
+      : "This person is already a member of this workspace";
+  const pending = await tx
+    .select()
+    .from(tenantInvites)
+    .where(and(eq(tenantInvites.tenantId, tenantId), eq(tenantInvites.email, email), eq(tenantInvites.status, "pending")));
+  if (pending.some((i) => i.id !== replaceId && (!i.expiresAt || i.expiresAt > new Date())))
+    return "This email already has a pending invitation";
+}
+
+export async function replaceInvitation(data: FormData) {
+  if (!data.get("replaceId")) return { message: "Choose an invitation." };
+  const result = await inviteTenantMember(undefined, data);
+  const error = result?.errors?.email?.[0] ?? result?.errors?.role?.[0];
+  return error ? { message: error } : result;
+}
+
+export type InviteRow = { email: string; status: string; ready?: boolean; retry?: boolean };
+export async function processInvites(slug: string, raw: string, role: string, send: boolean): Promise<InviteRow[]> {
+  const ctx = await requireTenantRole(slug, "admin");
+  const emails = raw
+    .slice(0, 10000)
+    .toLowerCase()
+    .split(/[\s,;]+/)
+    .filter(Boolean);
+  if (raw.length > 10000 || !emails.length || emails.length > 30 || !z.enum(USER_ROLES).safeParse(role).success)
+    return [{ email: "List", status: "Choose a role and enter 1–30 addresses." }];
+  const seen = new Set<string>();
+  const rows: InviteRow[] = [];
+  for (const email of emails) {
+    if (seen.has(email)) {
+      rows.push({ email, status: "Duplicate" });
+      continue;
+    }
+    seen.add(email);
+    const issue = !InviteSchema.safeParse({ email, role }).success
+      ? "Invalid email"
+      : await invitationIssue(db, ctx.tenant.id, email);
+    if (issue) rows.push({ email, status: issue });
+    else if (!send) rows.push({ email, status: "Ready", ready: true });
+    else {
+      const data = new FormData();
+      data.set("tenantSlug", slug);
+      data.set("email", email);
+      data.set("role", role);
+      try {
+        const result = await inviteTenantMember(undefined, data);
+        rows.push({
+          email,
+          status: result?.success ?? result?.message ?? result?.errors?.email?.[0] ?? "Failed",
+          retry: !result?.success,
+        });
+      } catch {
+        rows.push({ email, status: "Check pending invitations before retrying", retry: true });
+      }
+    }
+  }
+  return rows;
 }
 
 export async function inviteTenantMember(_prev: FormState, formData: FormData): Promise<FormState> {
@@ -66,53 +127,53 @@ export async function inviteTenantMember(_prev: FormState, formData: FormData): 
   const limit = await rateLimit("invite", `${ctx.tenant.id}:${ctx.user.id}`, ctx.user.id, { tenantId: ctx.tenant.id });
   if (!limit.ok) return { message: limit.message, values };
 
-  const [existingUser] = await db.select({ id: users.id }).from(users).where(eq(users.email, email));
-  if (existingUser) {
-    const [member] = await db
-      .select({ userId: tenantMemberships.userId, disabled: tenantMemberships.disabled })
-      .from(tenantMemberships)
-      .where(and(eq(tenantMemberships.tenantId, ctx.tenant.id), eq(tenantMemberships.userId, existingUser.id)));
-    if (member) {
-      return {
-        errors: {
-          email: [
-            member.disabled
-              ? "This person is already in the workspace (currently disabled — re-enable them below)"
-              : "This person is already a member of this workspace",
-          ],
-        },
-        values,
-      };
+  const replaceId = String(formData.get("replaceId") ?? "");
+  const issue = await db.transaction(async (tx) => {
+    const error = await invitationIssue(tx, ctx.tenant.id, email, replaceId);
+    if (error) return error;
+    if (replaceId) {
+      const [old] = await tx
+        .delete(tenantInvites)
+        .where(
+          and(
+            eq(tenantInvites.id, replaceId),
+            eq(tenantInvites.tenantId, ctx.tenant.id),
+            eq(tenantInvites.status, "pending"),
+          ),
+        )
+        .returning();
+      if (!old) return "The original invitation is no longer pending.";
     }
-  }
-
-  const now = new Date();
-  const [pending] = await db
-    .select({ id: tenantInvites.id, expiresAt: tenantInvites.expiresAt })
-    .from(tenantInvites)
-    .where(
-      and(
-        eq(tenantInvites.tenantId, ctx.tenant.id),
-        eq(tenantInvites.email, email),
-        eq(tenantInvites.status, "pending"),
-      ),
-    );
-  if (pending) {
-    if (!pending.expiresAt || pending.expiresAt > now) {
-      return { errors: { email: ["This email already has a pending invitation"] }, values };
+    // Only expired offers can remain after validation.
+    await tx
+      .delete(tenantInvites)
+      .where(
+        and(eq(tenantInvites.tenantId, ctx.tenant.id), eq(tenantInvites.email, email), eq(tenantInvites.status, "pending")),
+      );
+    const [created] = await tx
+      .insert(tenantInvites)
+      .values({
+        tenantId: ctx.tenant.id,
+        email,
+        role,
+        invitedById: ctx.user.id,
+        expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+      })
+      .returning();
+    if (replaceId) {
+      const [recipient] = await tx.select({ id: users.id }).from(users).where(eq(users.email, email));
+      await tx
+        .update(tenantMemberships)
+        .set({ pendingRoleInviteId: null })
+        .where(and(eq(tenantMemberships.tenantId, ctx.tenant.id), eq(tenantMemberships.pendingRoleInviteId, replaceId)));
+      if (recipient)
+        await tx
+          .update(tenantMemberships)
+          .set({ pendingRoleInviteId: created.id })
+          .where(and(eq(tenantMemberships.tenantId, ctx.tenant.id), eq(tenantMemberships.userId, recipient.id)));
     }
-    // Replace expired pending invite cleanly
-    await db.delete(tenantInvites).where(eq(tenantInvites.id, pending.id));
-  }
-
-  const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
-  await db.insert(tenantInvites).values({
-    tenantId: ctx.tenant.id,
-    email,
-    role,
-    invitedById: ctx.user.id,
-    expiresAt,
   });
+  if (issue) return { errors: { email: [issue] }, values };
 
   const mailOn = emailMode() !== "off";
   if (mailOn) {
@@ -130,7 +191,7 @@ export async function inviteTenantMember(_prev: FormState, formData: FormData): 
     type: "member_invited",
     userId: ctx.user.id,
     email,
-    detail: `Invited ${email} as ${role}`,
+    detail: `${replaceId ? "Replaced invitation " + replaceId + " with" : "Invited"} ${email} as ${role}`,
   });
 
   revalidatePath(`${ctx.basePath}/admin/users`);
@@ -263,24 +324,8 @@ export async function updateMemberRole(formData: FormData): Promise<FormState> {
   const { ctx, target } = loaded;
   if (target.role === role.data) return { success: "Role unchanged" };
 
-  if (target.role === "admin" && !target.disabled && (await countActiveTenantAdmins(ctx.tenant.id)) <= 1) {
-    return { message: "Cannot demote the last active admin of this workspace." };
-  }
-
-  if (role.data === "researcher" && target.role !== "researcher") {
-    const [supervised] = await db
-      .select({ n: count() })
-      .from(researchGroups)
-      .where(and(eq(researchGroups.tenantId, ctx.tenant.id), eq(researchGroups.supervisorId, target.userId)));
-    if (supervised.n > 0) {
-      return { message: "Reassign the research groups this member supervises before demoting them to researcher." };
-    }
-  }
-
-  await db
-    .update(tenantMemberships)
-    .set({ role: role.data })
-    .where(and(eq(tenantMemberships.tenantId, ctx.tenant.id), eq(tenantMemberships.userId, target.userId)));
+  const message = await assignMembership(ctx.tenant.id, target.userId, role.data);
+  if (message) return { message };
 
   await logSecurityEvent({
     tenantId: ctx.tenant.id,
@@ -298,21 +343,25 @@ export async function setMemberDisabled(formData: FormData): Promise<FormState> 
   if (!loaded) return { message: "That member can't be changed." };
   const { ctx, target } = loaded;
   const disable = formData.get("disabled") === "true";
+  if (!disable && target.accountDisabled) return { message: "Account unavailable. Contact a platform admin." };
   if (target.disabled === disable) return { success: disable ? "Already disabled" : "Already enabled" };
 
   if (disable && target.role === "admin" && (await countActiveTenantAdmins(ctx.tenant.id)) <= 1) {
     return { message: "Cannot disable the last active admin of this workspace." };
   }
 
-  await db
-    .update(tenantMemberships)
-    .set({
-      disabled: disable,
-      // Disabling revokes this tenant's private .ics calendar feed immediately
-      ...(disable && { calendarTokenHash: null }),
-    })
-    .where(and(eq(tenantMemberships.tenantId, ctx.tenant.id), eq(tenantMemberships.userId, target.userId)));
-
+  await db.transaction(async (tx) => {
+    if (disable) await clearPendingOffer(tx, ctx.tenant.id, target.email);
+    await tx
+      .update(tenantMemberships)
+      .set({
+        disabled: disable,
+        pendingRoleInviteId: null,
+        // Disabling revokes this tenant's private .ics calendar feed immediately
+        ...(disable && { calendarTokenHash: null }),
+      })
+      .where(and(eq(tenantMemberships.tenantId, ctx.tenant.id), eq(tenantMemberships.userId, target.userId)));
+  });
   await logSecurityEvent({
     tenantId: ctx.tenant.id,
     type: disable ? "member_disabled" : "member_enabled",
@@ -322,9 +371,7 @@ export async function setMemberDisabled(formData: FormData): Promise<FormState> 
   });
   revalidatePath(`${ctx.basePath}/admin/users`);
   return {
-    success: disable
-      ? `${target.name} disabled in this workspace`
-      : `${target.name} re-enabled in this workspace`,
+    success: disable ? `${target.name} disabled in this workspace` : `${target.name} re-enabled in this workspace`,
   };
 }
 
@@ -346,6 +393,7 @@ export async function removeTenantMember(formData: FormData): Promise<FormState>
   }
 
   await db.transaction(async (tx) => {
+    await clearPendingOffer(tx, ctx.tenant.id, target.email);
     const tenantGroups = await tx
       .select({ id: researchGroups.id })
       .from(researchGroups)
@@ -356,10 +404,7 @@ export async function removeTenantMember(formData: FormData): Promise<FormState>
       await tx
         .delete(groupMembers)
         .where(and(eq(groupMembers.userId, target.userId), inArray(groupMembers.groupId, groupIds)));
-      const tenantProjects = await tx
-        .select({ id: projects.id })
-        .from(projects)
-        .where(eq(projects.tenantId, ctx.tenant.id));
+      const tenantProjects = await tx.select({ id: projects.id }).from(projects).where(eq(projects.tenantId, ctx.tenant.id));
       await removeFromProjects(
         tx,
         target.userId,

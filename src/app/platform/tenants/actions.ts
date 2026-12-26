@@ -1,17 +1,17 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { and, count, eq, ne } from "drizzle-orm";
+import { count, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { notifications, securityEvents, tenantMemberships, tenants, users } from "@/db/schema";
+import { notifications, securityEvents, tenantAliases, tenants, users } from "@/db/schema";
 import { requireSuperAdmin } from "@/lib/auth";
 import type { FormState } from "@/lib/form-state";
 import { getPlatformSettings, resolvePrimaryTenant } from "@/lib/platform-settings";
 import { rateLimit } from "@/lib/rate-limit";
 import { logSecurityEvent } from "@/lib/security-log";
 import { removeFolder } from "@/lib/storage";
-import { createTenantWithAdmin, TenantSlugSchema } from "@/lib/tenant-core";
+import { assignMembership, countActiveTenantAdmins, createTenantWithAdmin, TenantSlugSchema } from "@/lib/tenant-core";
 import { isValidTimezone } from "@/lib/timezones";
 
 const CreateTenantSchema = z.object({
@@ -90,7 +90,9 @@ export async function updatePlatformTenant(_prev: FormState, formData: FormData)
   const values = {
     tenantId: String(formData.get("tenantId") ?? ""),
     name: String(formData.get("name") ?? ""),
-    slug: String(formData.get("slug") ?? "").trim().toLowerCase(),
+    slug: String(formData.get("slug") ?? "")
+      .trim()
+      .toLowerCase(),
     description: String(formData.get("description") ?? ""),
     timezone: String(formData.get("timezone") ?? "Asia/Dhaka"),
   };
@@ -100,26 +102,29 @@ export async function updatePlatformTenant(_prev: FormState, formData: FormData)
   const [existing] = await db.select().from(tenants).where(eq(tenants.id, parsed.data.tenantId));
   if (!existing) return { message: "Workspace not found." };
 
-  if (parsed.data.slug !== existing.slug) {
-    const [conflict] = await db
-      .select({ id: tenants.id })
-      .from(tenants)
-      .where(and(eq(tenants.slug, parsed.data.slug), ne(tenants.id, existing.id)));
-    if (conflict) {
-      return { errors: { slug: ["That workspace URL is already taken"] }, values };
+  const updated = await db.transaction(async (tx) => {
+    const [current] = await tx.select().from(tenants).where(eq(tenants.id, existing.id));
+    if (!current || current.slug !== existing.slug) return false;
+    if (parsed.data.slug !== existing.slug) {
+      const [taken] = await tx.select().from(tenants).where(eq(tenants.slug, parsed.data.slug));
+      const [reserved] = await tx.select().from(tenantAliases).where(eq(tenantAliases.slug, parsed.data.slug));
+      if (taken || (reserved && reserved.tenantId !== existing.id)) return false;
+      if (reserved) await tx.delete(tenantAliases).where(eq(tenantAliases.slug, parsed.data.slug));
+      await tx.insert(tenantAliases).values({ slug: existing.slug, tenantId: existing.id });
     }
-  }
-
-  await db
-    .update(tenants)
-    .set({
-      name: parsed.data.name,
-      slug: parsed.data.slug,
-      description: parsed.data.description || null,
-      timezone: parsed.data.timezone,
-      updatedAt: new Date(),
-    })
-    .where(eq(tenants.id, existing.id));
+    await tx
+      .update(tenants)
+      .set({
+        name: parsed.data.name,
+        slug: parsed.data.slug,
+        description: parsed.data.description || null,
+        timezone: parsed.data.timezone,
+        updatedAt: new Date(),
+      })
+      .where(eq(tenants.id, existing.id));
+    return true;
+  });
+  if (!updated) return { errors: { slug: ["That workspace URL is already taken or reserved"] }, values };
 
   await logSecurityEvent({
     tenantId: existing.id,
@@ -147,7 +152,14 @@ export async function assignTenantAdmin(_prev: FormState, formData: FormData): P
   const [[tenant], [target]] = await Promise.all([
     db.select({ id: tenants.id, slug: tenants.slug, name: tenants.name }).from(tenants).where(eq(tenants.id, tenantId.data)),
     db
-      .select({ id: users.id, email: users.email, name: users.name, disabled: users.disabled, designation: users.designation, department: users.department })
+      .select({
+        id: users.id,
+        email: users.email,
+        name: users.name,
+        disabled: users.disabled,
+        designation: users.designation,
+        department: users.department,
+      })
       .from(users)
       .where(eq(users.email, email.data)),
   ]);
@@ -156,20 +168,12 @@ export async function assignTenantAdmin(_prev: FormState, formData: FormData): P
     return { errors: { email: ["No active user account uses that email address"] } };
   }
 
-  await db
-    .insert(tenantMemberships)
-    .values({
-      tenantId: tenant.id,
-      userId: target.id,
-      role: "admin",
-      disabled: false,
-      designation: target.designation,
-      department: target.department,
-    })
-    .onConflictDoUpdate({
-      target: [tenantMemberships.tenantId, tenantMemberships.userId],
-      set: { role: "admin", disabled: false },
-    });
+  const message = await assignMembership(tenant.id, target.id, "admin", {
+    provision: true,
+    restore: formData.get("restore") === "on",
+    allowSuspended: true,
+  });
+  if (message) return { message };
 
   await logSecurityEvent({
     tenantId: tenant.id,
@@ -198,6 +202,9 @@ export async function setTenantStatus(formData: FormData): Promise<FormState> {
   if (!target) return { message: "Workspace not found." };
   if (target.status === status.data) return { success: "Status unchanged" };
 
+  if (status.data === "active" && !(await countActiveTenantAdmins(target.id))) {
+    return { message: "Assign an active admin under Edit before reactivating this workspace." };
+  }
   if (status.data === "suspended") {
     const [settings, [activeCount]] = await Promise.all([
       getPlatformSettings(),
@@ -217,10 +224,7 @@ export async function setTenantStatus(formData: FormData): Promise<FormState> {
     }
   }
 
-  await db
-    .update(tenants)
-    .set({ status: status.data, updatedAt: new Date() })
-    .where(eq(tenants.id, target.id));
+  await db.update(tenants).set({ status: status.data, updatedAt: new Date() }).where(eq(tenants.id, target.id));
 
   await logSecurityEvent({
     tenantId: target.id,
@@ -239,7 +243,9 @@ export async function setTenantStatus(formData: FormData): Promise<FormState> {
 export async function deletePlatformTenant(_prev: FormState, formData: FormData): Promise<FormState> {
   const admin = await requireSuperAdmin();
   const tenantId = z.string().min(1).max(100).safeParse(formData.get("tenantId"));
-  const confirmSlug = String(formData.get("confirmSlug") ?? "").trim().toLowerCase();
+  const confirmSlug = String(formData.get("confirmSlug") ?? "")
+    .trim()
+    .toLowerCase();
   if (!tenantId.success) return { message: "Invalid workspace." };
 
   const [target] = await db

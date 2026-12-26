@@ -150,7 +150,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
           ) : (
             <ul className="divide-y divide-slate-100">
               {memberships.map((m) => (
-                <li key={m.tenant.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
+                <li id={`membership-${m.tenant.id}`} key={m.tenant.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
                   <div className="flex min-w-0 items-center gap-2">
                     <Link href={`/t/${m.tenant.slug}/dashboard`} className="truncate font-medium text-slate-900 hover:text-indigo-700">
                       {m.tenant.name}

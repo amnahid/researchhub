@@ -1,3 +1,4 @@
+import { DirectoryControls, directoryPage, pageSize } from "@/components/directory";
 import { and, asc, desc, eq, or } from "drizzle-orm";
 import { db } from "@/db";
 import { tenantInvites, tenantMemberships, users, USER_ROLES } from "@/db/schema";
@@ -7,7 +8,8 @@ import { requireTenantRole } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
-import { CopyButton } from "@/components/copy-button";
+import { JoinLink } from "./join-link";
+import { BulkInvites } from "./bulk-invites";
 import { SearchBox } from "@/components/search-box";
 import { SubmitButton } from "@/components/submit-button";
 import { Card, EmptyState, PageHeader, RoleBadge, formatDate } from "@/components/ui";
@@ -15,6 +17,7 @@ import {
   cancelTenantInvite,
   removeTenantMember,
   resendTenantInvite,
+  replaceInvitation,
   setMemberDisabled,
   updateMemberRole,
 } from "./actions";
@@ -26,7 +29,11 @@ export const metadata = { title: "Members" };
 export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/users">) {
   const { slug } = await paramsOrProps(props);
   const ctx = await requireTenantRole(slug, "admin");
-  const q = textParam((await props.searchParams).q);
+  const params = await props.searchParams;
+  const { offset } = directoryPage(params);
+  const q = textParam(params.q);
+  const status = textParam(params.status);
+  const role = USER_ROLES.find((r) => r === params.role);
   const joinPath = `/join/${ctx.tenant.slug}`;
   const fullJoinUrl = appUrl() ? `${appUrl()}${joinPath}` : joinPath;
   const mailOff = emailMode() === "off";
@@ -44,6 +51,7 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
         userDesignation: users.designation,
         userDepartment: users.department,
         disabled: tenantMemberships.disabled,
+        accountDisabled: users.disabled,
         joinedAt: tenantMemberships.joinedAt,
       })
       .from(tenantMemberships)
@@ -51,10 +59,20 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
       .where(
         and(
           eq(tenantMemberships.tenantId, ctx.tenant.id),
+          role ? eq(tenantMemberships.role, role) : undefined,
+          status === "active"
+            ? and(eq(users.disabled, false), eq(tenantMemberships.disabled, false))
+            : status === "disabled"
+              ? eq(tenantMemberships.disabled, true)
+              : status === "unavailable"
+                ? eq(users.disabled, true)
+                : undefined,
           q ? or(contains(users.name, q), contains(users.email, q)) : undefined,
         ),
       )
-      .orderBy(asc(users.name)),
+      .orderBy(asc(users.name), asc(users.id))
+      .limit(pageSize + 1)
+      .offset(offset),
     db
       .select({
         id: tenantInvites.id,
@@ -72,25 +90,21 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
 
   return (
     <>
-      <PageHeader
-        title="Members"
-        description={`People in ${ctx.tenant.name}. Share the join link or invite by email.`}
-      />
+      <PageHeader title="Members" description={`People in ${ctx.tenant.name}. Share the join link or invite by email.`} />
 
       <Card className="mb-6 space-y-4">
         <InviteMemberForm tenantSlug={ctx.tenant.slug} />
+        <BulkInvites slug={slug} />
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs">
           <div className="flex flex-wrap items-center gap-2 text-slate-600">
             <span>Workspace join link:</span>
-            <code data-testid="workspace-join-url" className="rounded bg-slate-100 px-2 py-0.5 font-mono text-slate-800 select-all">
-              {fullJoinUrl}
-            </code>
           </div>
-          <CopyButton text={fullJoinUrl} label="Copy join link" />
+          <JoinLink url={fullJoinUrl} />
         </div>
         {mailOff && (
           <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900 ring-1 ring-amber-200 ring-inset">
-            Email sending isn&apos;t configured on this site yet. Invitations are saved so invitees can join, but no email is sent — copy and share the join link above.
+            Email sending isn&apos;t configured on this site yet. Invitations are saved so invitees can join, but no email is
+            sent — copy and share the join link above.
           </p>
         )}
       </Card>
@@ -119,6 +133,33 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
+                    <details>
+                      <summary className="cursor-pointer text-xs text-indigo-700">Edit invitation</summary>
+                      <ActionForm action={replaceInvitation} className="mt-2 grid gap-2 text-xs">
+                        <input type="hidden" name="tenantSlug" value={slug} />
+                        <input type="hidden" name="replaceId" value={inv.id} />
+                        <input
+                          name="email"
+                          type="email"
+                          required
+                          aria-label="Replacement email"
+                          defaultValue={inv.email}
+                          className="rounded border p-2"
+                        />
+                        <select
+                          name="role"
+                          aria-label="Replacement role"
+                          defaultValue={inv.role}
+                          className="rounded border p-2"
+                        >
+                          {USER_ROLES.map((r) => (
+                            <option key={r}>{r}</option>
+                          ))}
+                        </select>
+                        <p>The old invitation will be cancelled.</p>
+                        <SubmitButton pendingText="Replacing...">Replace invitation</SubmitButton>
+                      </ActionForm>
+                    </details>
                     <ActionForm action={resendTenantInvite}>
                       <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                       <input type="hidden" name="inviteId" value={inv.id} />
@@ -149,6 +190,15 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
         <SearchBox label="Search members" placeholder="Search by name or email" />
       </div>
 
+      <DirectoryControls
+        path={`/t/${slug}/admin/users`}
+        params={params}
+        more={members.length > pageSize}
+        filters={[
+          ["status", "All statuses", ["active", "disabled", "unavailable"]],
+          ["role", "All roles", [...USER_ROLES]],
+        ]}
+      />
       {members.length === 0 ? (
         <EmptyState>{q ? `No members match "${q}".` : "No members yet."}</EmptyState>
       ) : (
@@ -164,7 +214,7 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {members.map((u) => {
+              {members.slice(0, pageSize).map((u) => {
                 const effDesignation = u.designation ?? u.userDesignation ?? "";
                 const effDepartment = u.department ?? u.userDepartment ?? "";
                 return (
@@ -172,6 +222,9 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium text-slate-900">{u.name}</span>
+                        {u.accountDisabled && (
+                          <span className="text-xs text-rose-700">Account unavailable · contact platform admin</span>
+                        )}
                         {u.disabled && (
                           <span className="inline-flex rounded-full bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-700 ring-1 ring-rose-200 ring-inset">
                             Disabled
@@ -186,7 +239,9 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
                     </td>
                     <td className="px-4 py-3 text-slate-600 whitespace-nowrap">{formatDate(u.joinedAt)}</td>
                     <td className="px-4 py-3">
-                      {u.id === ctx.user.id ? (
+                      {u.accountDisabled ? (
+                        <RoleBadge role={u.role} />
+                      ) : u.id === ctx.user.id ? (
                         <span className="flex items-center gap-2">
                           <RoleBadge role={u.role} />
                           <span className="text-xs text-slate-500">(you)</span>
@@ -224,22 +279,24 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
                         />
                         {u.id !== ctx.user.id && (
                           <>
-                            <ActionForm action={setMemberDisabled}>
-                              <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                              <input type="hidden" name="userId" value={u.id} />
-                              <input type="hidden" name="disabled" value={u.disabled ? "false" : "true"} />
-                              <ConfirmButton
-                                variant="secondary"
-                                className={`px-2.5 py-1 text-xs ${u.disabled ? "text-emerald-700" : "text-amber-800"}`}
-                                message={
-                                  u.disabled
-                                    ? `Re-enable ${u.name} in ${ctx.tenant.name}?`
-                                    : `Disable ${u.name} in ${ctx.tenant.name}? Their access and calendar feed for this workspace stop immediately.`
-                                }
-                              >
-                                {u.disabled ? "Enable" : "Disable"}
-                              </ConfirmButton>
-                            </ActionForm>
+                            {!(u.accountDisabled && u.disabled) && (
+                              <ActionForm action={setMemberDisabled}>
+                                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                                <input type="hidden" name="userId" value={u.id} />
+                                <input type="hidden" name="disabled" value={u.disabled ? "false" : "true"} />
+                                <ConfirmButton
+                                  variant="secondary"
+                                  className={`px-2.5 py-1 text-xs ${u.disabled ? "text-emerald-700" : "text-amber-800"}`}
+                                  message={
+                                    u.disabled
+                                      ? `Re-enable ${u.name} in ${ctx.tenant.name}?`
+                                      : `Disable ${u.name} in ${ctx.tenant.name}? Their access and calendar feed for this workspace stop immediately.`
+                                  }
+                                >
+                                  {u.disabled ? "Enable" : "Disable"}
+                                </ConfirmButton>
+                              </ActionForm>
+                            )}
                             <ActionForm action={removeTenantMember}>
                               <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                               <input type="hidden" name="userId" value={u.id} />
@@ -263,7 +320,8 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
         </Card>
       )}
       <p className="mt-4 text-xs text-slate-500">
-        Global account actions (password resets, 2FA resets, and platform bans) are managed by platform super-admins so shared accounts stay protected across workspaces.
+        Global account actions (password resets, 2FA resets, and platform bans) are managed by platform super-admins so
+        shared accounts stay protected across workspaces.
       </p>
     </>
   );

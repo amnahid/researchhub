@@ -1,3 +1,4 @@
+import { adminCount } from "@/lib/admin-counts";
 import { asc, count, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { literatureReviews, projects, researchGroups, submissions, tenants, users } from "@/db/schema";
@@ -40,7 +41,7 @@ export default async function PlatformOverviewPage() {
     db.select({ n: count() }).from(literatureReviews),
     getPlatformSettingsCached(),
     db
-      .select({ id: tenants.id, slug: tenants.slug, name: tenants.name })
+      .select({ admins: adminCount, id: tenants.id, slug: tenants.slug, name: tenants.name })
       .from(tenants)
       .where(eq(tenants.status, "active"))
       .orderBy(asc(tenants.name)),

@@ -12,11 +12,7 @@ import { headers } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { gateError, getCurrentUser, requireUser, type CurrentUser, type RequireOptions, type Role } from "./auth";
 import { denyAccess, logSecurityEvent } from "./security-log";
-import {
-  getPlatformSettings,
-  isTenantEnabledByPlatform,
-  resolvePrimaryTenant,
-} from "./platform-settings";
+import { getPlatformSettings, isTenantEnabledByPlatform, resolvePrimaryTenant } from "./platform-settings";
 import {
   extractTenantSlugFromPathname,
   getTenantBySlug,
@@ -56,6 +52,11 @@ export async function requireTenantAccess(
   const user = await requireUser(options);
   const tenant = await getTenantBySlugCached(slug);
   if (!tenant) notFound();
+  if (slug !== tenant.slug) {
+    const h = await headers();
+    const suffix = (h.get("x-pathname") ?? "").split("/").slice(3).join("/");
+    redirect(`/t/${tenant.slug}/${suffix}${h.get("x-search") ?? ""}`);
+  }
 
   const settings = await getPlatformSettingsCached();
   if (!settings.multiTenantEnabled) {
@@ -95,10 +96,7 @@ export async function requireTenantAccess(
   };
 }
 
-export async function requireTenantRole(
-  slug: string,
-  ...allowed: Role[]
-): Promise<TenantContext<CurrentUser>> {
+export async function requireTenantRole(slug: string, ...allowed: Role[]): Promise<TenantContext<CurrentUser>> {
   const ctx = await requireTenantAccess(slug);
   if (!allowed.includes(ctx.membership.role)) {
     const path = (await headers()).get("x-pathname") ?? "an action";

@@ -1,5 +1,9 @@
 import Link from "next/link";
-import { desc, eq } from "drizzle-orm";
+import { DirectoryControls, directoryPage, pageSize } from "@/components/directory";
+import { SearchBox } from "@/components/search-box";
+import { withParams, textParam } from "@/lib/url";
+import { contains } from "@/lib/search";
+import { and, asc, or, gte, lt, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { securityEvents, SECURITY_EVENT_TYPES, tenants, users } from "@/db/schema";
 import { requireSuperAdmin } from "@/lib/auth";
@@ -63,7 +67,14 @@ const TYPE_STYLE: Partial<Record<(typeof SECURITY_EVENT_TYPES)[number], string>>
 
 export default async function PlatformSecurityLogPage({ searchParams }: PageProps<"/platform/security">) {
   await requireSuperAdmin();
-  const { type } = await searchParams;
+  const params = await searchParams;
+  const { type } = params;
+  const { offset } = directoryPage(params);
+  const q = textParam(params.q);
+  const workspace = textParam(params.workspace);
+  const list = await db.select({ id: tenants.id, name: tenants.name }).from(tenants).orderBy(asc(tenants.name));
+  const from = Date.parse(textParam(params.from) + "T00:00:00Z");
+  const to = Date.parse(textParam(params.to) + "T00:00:00Z");
   const filter = SECURITY_EVENT_TYPES.find((t) => t === type);
 
   const events = await db
@@ -80,23 +91,45 @@ export default async function PlatformSecurityLogPage({ searchParams }: PageProp
     .from(securityEvents)
     .leftJoin(users, eq(securityEvents.userId, users.id))
     .leftJoin(tenants, eq(securityEvents.tenantId, tenants.id))
-    .where(filter ? eq(securityEvents.type, filter) : undefined)
-    .orderBy(desc(securityEvents.createdAt))
-    .limit(100);
+    .where(
+      and(
+        filter ? eq(securityEvents.type, filter) : undefined,
+        workspace ? eq(securityEvents.tenantId, workspace) : undefined,
+        q ? or(contains(users.name, q), contains(users.email, q), contains(securityEvents.email, q)) : undefined,
+        Number.isFinite(from) ? gte(securityEvents.createdAt, new Date(from)) : undefined,
+        Number.isFinite(to) ? lt(securityEvents.createdAt, new Date(to + 86400000)) : undefined,
+      ),
+    )
+    .orderBy(desc(securityEvents.createdAt), desc(securityEvents.id))
+    .limit(pageSize + 1)
+    .offset(offset);
 
   return (
     <>
-      <PageHeader title="Platform security log" description="The last 100 security events across the platform and workspaces." />
+      <PageHeader
+        title="Platform security log"
+        description="Search platform and workspace events by actor or affected email."
+      />
+      <SearchBox label="Actor or email" />
+      <DirectoryControls
+        dates
+        path="/platform/security"
+        params={params}
+        more={events.length > pageSize}
+        filters={[["workspace", "All workspaces", list.map((t) => [t.id, t.name] as [string, string])]]}
+      />
 
       <nav aria-label="Filter by type" className="mb-4 flex flex-wrap gap-2">
         {[undefined, ...SECURITY_EVENT_TYPES].map((t) => (
           <Link
             key={t ?? "all"}
-            href={t ? `/platform/security?type=${t}` : "/platform/security"}
+            href={withParams("/platform/security", params, { type: t, page: undefined })}
             aria-current={filter === t ? "page" : undefined}
             className={cn(
               "rounded-full px-3 py-1 text-sm font-medium ring-1 ring-inset",
-              filter === t ? "bg-indigo-600 text-white ring-indigo-600" : "bg-surface text-slate-700 ring-slate-200 hover:bg-slate-50",
+              filter === t
+                ? "bg-indigo-600 text-white ring-indigo-600"
+                : "bg-surface text-slate-700 ring-slate-200 hover:bg-slate-50",
             )}
           >
             {t ? TYPE_LABEL[t] : "All"}
@@ -120,7 +153,7 @@ export default async function PlatformSecurityLogPage({ searchParams }: PageProp
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {events.map((e) => (
+              {events.slice(0, pageSize).map((e) => (
                 <tr key={e.id}>
                   <td className="px-4 py-3 whitespace-nowrap text-slate-600">
                     <time dateTime={e.createdAt.toISOString()} title={fullDateTime(e.createdAt)}>

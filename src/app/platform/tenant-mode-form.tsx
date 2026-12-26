@@ -7,22 +7,14 @@ import { useResultToast } from "@/components/toast";
 import { FormMessage } from "@/components/ui";
 import { savePlatformSettings } from "./actions";
 
-type TenantOption = { id: string; slug: string; name: string };
+type TenantOption = { admins: number; id: string; slug: string; name: string };
 
-export function TenantModeForm({
-  settings,
-  activeTenants,
-}: {
-  settings: PlatformSettings;
-  activeTenants: TenantOption[];
-}) {
+export function TenantModeForm({ settings, activeTenants }: { settings: PlatformSettings; activeTenants: TenantOption[] }) {
   const [state, formAction] = useActionState(savePlatformSettings, undefined);
   useResultToast(state, { inlineErrors: true });
 
   const [multiTenant, setMultiTenant] = useState(settings.multiTenantEnabled);
-  const [primaryId, setPrimaryId] = useState(
-    settings.primaryTenantId ?? activeTenants[0]?.id ?? "",
-  );
+  const [primaryId, setPrimaryId] = useState(settings.primaryTenantId ?? activeTenants[0]?.id ?? "");
   const [allowSelfServe, setAllowSelfServe] = useState(settings.allowSelfServeWorkspaces);
 
   return (
@@ -60,7 +52,8 @@ export function TenantModeForm({
           <span>
             <span className="font-medium text-slate-900">Multi-tenant mode</span>
             <span className="block text-xs text-slate-600">
-              Users can belong to multiple workspaces under <code className="rounded bg-slate-100 px-1">/t/&lt;slug&gt;</code>, switch labs, and accept workspace invites.
+              Users can belong to multiple workspaces under{" "}
+              <code className="rounded bg-slate-100 px-1">/t/&lt;slug&gt;</code>, switch labs, and accept workspace invites.
             </span>
           </span>
         </label>
@@ -75,7 +68,9 @@ export function TenantModeForm({
           <span>
             <span className="font-medium text-slate-900">Single-tenant mode</span>
             <span className="block text-xs text-slate-600">
-              Locks the app to one primary workspace, hides the workspace switcher, enforces the primary workspace&apos;s join policy at <code className="rounded bg-slate-100 px-1">/register</code>, and temporarily pauses secondary workspaces (reversible, no data deleted).
+              Locks the app to one primary workspace, hides the workspace switcher, enforces the primary workspace&apos;s
+              join policy at <code className="rounded bg-slate-100 px-1">/register</code>, and temporarily pauses secondary
+              workspaces (reversible, no data deleted).
             </span>
           </span>
         </label>
@@ -96,7 +91,7 @@ export function TenantModeForm({
           {activeTenants.length === 0 && <option value="">No active workspaces</option>}
           {activeTenants.map((t) => (
             <option key={t.id} value={t.id}>
-              {t.name} (/t/{t.slug})
+              {t.name} (/t/{t.slug}){!t.admins && " — No active admin"}
             </option>
           ))}
         </select>
@@ -120,7 +115,9 @@ export function TenantModeForm({
         <span>
           <span className="font-medium text-slate-900">Allow self-serve workspace creation</span>
           <span className="block text-xs text-slate-500">
-            Lets verified users create new workspaces at <code className="rounded bg-slate-100 px-1">/workspaces/new</code>. Platform super-admins can always create workspaces in <code className="rounded bg-slate-100 px-1">/platform/tenants</code> while multi-tenant mode is enabled.
+            Lets verified users create new workspaces at <code className="rounded bg-slate-100 px-1">/workspaces/new</code>.
+            Platform super-admins can always create workspaces in{" "}
+            <code className="rounded bg-slate-100 px-1">/platform/tenants</code> while multi-tenant mode is enabled.
           </span>
         </span>
       </label>

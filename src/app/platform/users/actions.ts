@@ -1,32 +1,18 @@
 "use server";
 
+import { userImpact, describeImpact } from "@/lib/admin-counts";
 import { revalidatePath } from "next/cache";
 import { and, count, eq, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import {
-  groupInvites,
-  literatureReviews,
-  manuscriptVersions,
-  projects,
-  recoveryCodes,
-  researchGroups,
-  sessions,
-  submissions,
-  tasks,
-  tenantInvites,
-  tenantMemberships,
-  tenants,
-  users,
-  USER_ROLES,
-} from "@/db/schema";
+import { recoveryCodes, sessions, tenantMemberships, tenants, users, USER_ROLES } from "@/db/schema";
 import { sendNoticeLater } from "@/lib/account-emails";
 import { requireSuperAdmin } from "@/lib/auth";
 import type { FormState } from "@/lib/form-state";
 import { notify } from "@/lib/notify";
 import { generateTempPassword, hashPassword } from "@/lib/passwords";
 import { logSecurityEvent } from "@/lib/security-log";
-import { countActiveTenantAdmins } from "@/lib/tenant-core";
+import { clearPendingOffer, assignMembership, countActiveTenantAdmins } from "@/lib/tenant-core";
 
 const UserIdSchema = z.string().min(1).max(100);
 
@@ -35,7 +21,13 @@ async function loadTarget(formData: FormData) {
   const userId = UserIdSchema.safeParse(formData.get("userId"));
   if (!userId.success || userId.data === admin.id) return null;
   const [target] = await db
-    .select({ id: users.id, name: users.name, email: users.email, disabled: users.disabled, isSuperAdmin: users.isSuperAdmin })
+    .select({
+      id: users.id,
+      name: users.name,
+      email: users.email,
+      disabled: users.disabled,
+      isSuperAdmin: users.isSuperAdmin,
+    })
     .from(users)
     .where(eq(users.id, userId.data));
   return target ? { admin, target } : null;
@@ -290,6 +282,7 @@ export async function createPlatformUser(_prev: CreateUserState, formData: FormD
     if (!row) return null;
 
     if (validTenant) {
+      await clearPendingOffer(tx, validTenant.id, d.email);
       await tx.insert(tenantMemberships).values({
         tenantId: validTenant.id,
         userId: row.id,
@@ -343,10 +336,7 @@ export async function updateGlobalUser(_prev: FormState, formData: FormData): Pr
   if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, values };
   const d = parsed.data;
 
-  const [target] = await db
-    .select({ id: users.id, email: users.email })
-    .from(users)
-    .where(eq(users.id, d.userId));
+  const [target] = await db.select({ id: users.id, email: users.email }).from(users).where(eq(users.id, d.userId));
   if (!target) return { message: "User not found." };
 
   if (d.email !== target.email) {
@@ -391,28 +381,28 @@ export async function addUserToWorkspace(_prev: FormState, formData: FormData): 
 
   const [[target], [tenant]] = await Promise.all([
     db
-      .select({ id: users.id, name: users.name, email: users.email, designation: users.designation, department: users.department })
+      .select({
+        id: users.id,
+        name: users.name,
+        email: users.email,
+        designation: users.designation,
+        department: users.department,
+      })
       .from(users)
       .where(eq(users.id, userId.data)),
-    db.select({ id: tenants.id, slug: tenants.slug, name: tenants.name, status: tenants.status }).from(tenants).where(eq(tenants.id, tenantId.data)),
+    db
+      .select({ id: tenants.id, slug: tenants.slug, name: tenants.name, status: tenants.status })
+      .from(tenants)
+      .where(eq(tenants.id, tenantId.data)),
   ]);
   if (!target) return { message: "User not found." };
   if (!tenant || tenant.status !== "active") return { message: "Choose an active workspace." };
 
-  await db
-    .insert(tenantMemberships)
-    .values({
-      tenantId: tenant.id,
-      userId: target.id,
-      role: role.data,
-      disabled: false,
-      designation: target.designation,
-      department: target.department,
-    })
-    .onConflictDoUpdate({
-      target: [tenantMemberships.tenantId, tenantMemberships.userId],
-      set: { role: role.data, disabled: false },
-    });
+  const message = await assignMembership(tenant.id, target.id, role.data, {
+    provision: true,
+    restore: formData.get("restore") === "on",
+  });
+  if (message) return { message };
 
   await logSecurityEvent({
     tenantId: tenant.id,
@@ -448,45 +438,19 @@ export async function deleteGlobalUser(formData: FormData): Promise<FormState> {
     };
   }
 
-  const [
-    [supCount],
-    [projCount],
-    [taskCount],
-    [subCount],
-    [verCount],
-    [revCount],
-    [giCount],
-    [tiCount],
-  ] = await Promise.all([
-    db.select({ n: count() }).from(researchGroups).where(eq(researchGroups.supervisorId, target.id)),
-    db.select({ n: count() }).from(projects).where(eq(projects.createdById, target.id)),
-    db.select({ n: count() }).from(tasks).where(eq(tasks.createdById, target.id)),
-    db.select({ n: count() }).from(submissions).where(eq(submissions.correspondingAuthorId, target.id)),
-    db.select({ n: count() }).from(manuscriptVersions).where(eq(manuscriptVersions.uploadedById, target.id)),
-    db.select({ n: count() }).from(literatureReviews).where(eq(literatureReviews.createdById, target.id)),
-    db.select({ n: count() }).from(groupInvites).where(eq(groupInvites.invitedById, target.id)),
-    db.select({ n: count() }).from(tenantInvites).where(eq(tenantInvites.invitedById, target.id)),
-  ]);
-
-  const blockers: string[] = [];
-  if (supCount.n > 0) blockers.push(`${supCount.n} supervised group(s)`);
-  if (projCount.n > 0) blockers.push(`${projCount.n} project(s)`);
-  if (taskCount.n > 0) blockers.push(`${taskCount.n} task(s)`);
-  if (subCount.n > 0) blockers.push(`${subCount.n} submission(s)`);
-  if (verCount.n > 0) blockers.push(`${verCount.n} manuscript version(s)`);
-  if (revCount.n > 0) blockers.push(`${revCount.n} literature review(s)`);
-  if (giCount.n > 0 || tiCount.n > 0) blockers.push(`${giCount.n + tiCount.n} invite(s)`);
-
-  if (blockers.length > 0) {
+  const [impact] = await db.select(userImpact).from(users).where(eq(users.id, target.id));
+  const blockers = impact && describeImpact(impact);
+  if (blockers)
     return {
-      message: `Cannot delete ${target.name} because they own ${blockers.join(", ")}. Disable their account instead to preserve research history.`,
+      message: `Cannot delete ${target.name} because they own ${blockers}. Disable their account instead to preserve research history.`,
     };
-  }
 
   try {
     await db.delete(users).where(eq(users.id, target.id));
   } catch {
-    return { message: `Could not delete ${target.name} because other records still reference this account. Disable them instead.` };
+    return {
+      message: `Could not delete ${target.name} because other records still reference this account. Disable them instead.`,
+    };
   }
 
   await logSecurityEvent({

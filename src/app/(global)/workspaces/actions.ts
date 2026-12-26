@@ -43,7 +43,7 @@ export async function acceptTenantInviteAction(formData: FormData) {
     return { message: "This workspace is unavailable." };
   }
 
-  const res = await joinTenant(tenant, user, { requireVerifiedEmail: emailEnabled() });
+  const res = await joinTenant(tenant, user, { requireVerifiedEmail: emailEnabled(), workspaceOffer: invite.id });
   if (!res.ok) {
     const messages: Record<string, string> = {
       suspended: "This workspace is suspended.",
@@ -85,7 +85,10 @@ export async function acceptGroupInviteAction(formData: FormData) {
   const parsed = IdSchema.safeParse(formData.get("inviteId"));
   if (!parsed.success) return { message: "Invalid invitation." };
 
-  const res = await acceptGroupInviteWithTenant(user, parsed.data, { requireVerifiedEmail: emailEnabled() });
+  const res = await acceptGroupInviteWithTenant(user, parsed.data, {
+    requireVerifiedEmail: emailEnabled(),
+    workspaceOffer: String(formData.get("workspaceOffer") ?? ""),
+  });
   if (!res.ok) {
     const messages: Record<string, string> = {
       not_found: "That invitation was not found.",

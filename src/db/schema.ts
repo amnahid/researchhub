@@ -247,6 +247,11 @@ export const platformSettings = sqliteTable("platform_settings", {
 export type PlatformSettingsRow = typeof platformSettings.$inferSelect;
 
 // Per-tenant membership: one global user can belong to many tenants with different roles
+export const tenantAliases = sqliteTable("tenant_aliases", {
+  slug: text("slug").primaryKey(),
+  tenantId: text("tenant_id").notNull().references(() => tenants.id, { onDelete: "cascade" }),
+});
+
 export const tenantMemberships = sqliteTable(
   "tenant_memberships",
   {
@@ -259,6 +264,8 @@ export const tenantMemberships = sqliteTable(
     role: text("role", { enum: USER_ROLES }).notNull().default("researcher"),
     designation: text("designation"),
     department: text("department"),
+    // Only an offer outstanding at group join can still be accepted afterwards.
+    pendingRoleInviteId: text("pending_role_invite_id"),
     // Suspends access to THIS tenant only (does not affect other tenants or global login)
     disabled: integer("disabled", { mode: "boolean" }).notNull().default(false),
     // Secret calendar feed link hash for THIS tenant only (revoked if member is disabled/removed)

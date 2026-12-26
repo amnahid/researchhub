@@ -6,6 +6,7 @@ import { emailMode } from "@/lib/config";
 import { renderEmail, sendEmail } from "@/lib/email";
 import type { FormState } from "@/lib/form-state";
 import { getPlatformSettings, updatePlatformSettings } from "@/lib/platform-settings";
+import { countActiveTenantAdmins } from "@/lib/tenant-core";
 import { rateLimit } from "@/lib/rate-limit";
 import { logSecurityEvent } from "@/lib/security-log";
 
@@ -19,6 +20,9 @@ export async function savePlatformSettings(_prev: FormState, formData: FormData)
   const rawPrimary = String(formData.get("primaryTenantId") ?? "").trim();
   const primaryTenantId = rawPrimary || null;
 
+  if (!multiTenantEnabled && (!primaryTenantId || !(await countActiveTenantAdmins(primaryTenantId)))) {
+    return { message: "Choose a primary workspace with an active admin." };
+  }
   const old = await getPlatformSettings();
   const res = await updatePlatformSettings({
     multiTenantEnabled,

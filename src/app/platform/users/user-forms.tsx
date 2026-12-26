@@ -8,13 +8,7 @@ import { CopyButton } from "@/components/copy-button";
 import { SubmitButton } from "@/components/submit-button";
 import { useResultToast } from "@/components/toast";
 import { Field, FormMessage, SelectField } from "@/components/ui";
-import {
-  addUserToWorkspace,
-  createPlatformUser,
-  deleteGlobalUser,
-  updateGlobalUser,
-  type CreateUserState,
-} from "./actions";
+import { addUserToWorkspace, createPlatformUser, deleteGlobalUser, updateGlobalUser, type CreateUserState } from "./actions";
 
 type TenantOption = { id: string; slug: string; name: string };
 
@@ -25,18 +19,41 @@ export function CreateUserForm({ activeTenants }: { activeTenants: TenantOption[
 
   return (
     <div className="space-y-4">
-      <form
-        action={formAction}
-        onSubmit={() => setDismissed(false)}
-        className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3"
-      >
+      <form action={formAction} onSubmit={() => setDismissed(false)} className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <div className="sm:col-span-2 lg:col-span-3">
           <FormMessage error={state?.message} />
         </div>
-        <Field label="Full name" name="name" placeholder="Dr. Jane Doe" defaultValue={state?.values?.name} errors={state?.errors?.name} required />
-        <Field label="Email" name="email" type="email" placeholder="jane@university.edu" defaultValue={state?.values?.email} errors={state?.errors?.email} required />
-        <Field label="Designation (optional)" name="designation" placeholder="e.g. Assistant Professor" defaultValue={state?.values?.designation} errors={state?.errors?.designation} />
-        <Field label="Department (optional)" name="department" placeholder="e.g. Computer Science" defaultValue={state?.values?.department} errors={state?.errors?.department} />
+        <Field
+          label="Full name"
+          name="name"
+          placeholder="Dr. Jane Doe"
+          defaultValue={state?.values?.name}
+          errors={state?.errors?.name}
+          required
+        />
+        <Field
+          label="Email"
+          name="email"
+          type="email"
+          placeholder="jane@university.edu"
+          defaultValue={state?.values?.email}
+          errors={state?.errors?.email}
+          required
+        />
+        <Field
+          label="Designation (optional)"
+          name="designation"
+          placeholder="e.g. Assistant Professor"
+          defaultValue={state?.values?.designation}
+          errors={state?.errors?.designation}
+        />
+        <Field
+          label="Department (optional)"
+          name="department"
+          placeholder="e.g. Computer Science"
+          defaultValue={state?.values?.department}
+          errors={state?.errors?.department}
+        />
         <SelectField
           label="Initial workspace (optional)"
           name="tenantId"
@@ -67,11 +84,12 @@ export function CreateUserForm({ activeTenants }: { activeTenants: TenantOption[
           <div className="font-medium">
             Account created for {state.createdName} ({state.createdEmail})
           </div>
-          <p className="mt-1 text-xs">
-            Temporary password (shown once — they must change it on first login):
-          </p>
+          <p className="mt-1 text-xs">Temporary password (shown once — they must change it on first login):</p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
-            <code data-testid="created-temp-password" className="rounded bg-surface px-2 py-1 font-mono text-xs font-semibold select-all">
+            <code
+              data-testid="created-temp-password"
+              className="rounded bg-surface px-2 py-1 font-mono text-xs font-semibold select-all"
+            >
               {state.tempPassword}
             </code>
             <CopyButton text={state.tempPassword} label="Copy password" />
@@ -89,11 +107,17 @@ export function EditUserPanel({
   user,
   activeTenants,
   canDelete,
+  memberships,
+  blockers,
 }: {
   user: { id: string; name: string; email: string; designation: string; department: string };
   activeTenants: TenantOption[];
   canDelete: boolean;
+  memberships: { tenantId: string; disabled: boolean; role: string }[];
+  blockers: string;
 }) {
+  const [selected, setSelected] = useState("");
+  const current = memberships.find((m) => m.tenantId === selected);
   const [editState, editAction] = useActionState(updateGlobalUser, undefined);
   const [wsState, wsAction] = useActionState(addUserToWorkspace, undefined);
   useResultToast(editState, { inlineErrors: true });
@@ -109,10 +133,37 @@ export function EditUserPanel({
           <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Edit profile</h3>
           <input type="hidden" name="userId" value={user.id} />
           <FormMessage error={editState?.message} />
-          <Field id={`edit-user-name-${user.id}`} label="Name" name="name" defaultValue={editState?.values?.name ?? user.name} errors={editState?.errors?.name} required />
-          <Field id={`edit-user-email-${user.id}`} label="Email" name="email" type="email" defaultValue={editState?.values?.email ?? user.email} errors={editState?.errors?.email} required />
-          <Field id={`edit-user-desig-${user.id}`} label="Designation" name="designation" defaultValue={editState?.values?.designation ?? user.designation} errors={editState?.errors?.designation} />
-          <Field id={`edit-user-dept-${user.id}`} label="Department" name="department" defaultValue={editState?.values?.department ?? user.department} errors={editState?.errors?.department} />
+          <Field
+            id={`edit-user-name-${user.id}`}
+            label="Name"
+            name="name"
+            defaultValue={editState?.values?.name ?? user.name}
+            errors={editState?.errors?.name}
+            required
+          />
+          <Field
+            id={`edit-user-email-${user.id}`}
+            label="Email"
+            name="email"
+            type="email"
+            defaultValue={editState?.values?.email ?? user.email}
+            errors={editState?.errors?.email}
+            required
+          />
+          <Field
+            id={`edit-user-desig-${user.id}`}
+            label="Designation"
+            name="designation"
+            defaultValue={editState?.values?.designation ?? user.designation}
+            errors={editState?.errors?.designation}
+          />
+          <Field
+            id={`edit-user-dept-${user.id}`}
+            label="Department"
+            name="department"
+            defaultValue={editState?.values?.department ?? user.department}
+            errors={editState?.errors?.department}
+          />
           <SubmitButton className="px-3 py-1.5 text-xs" pendingText="Saving...">
             Save user
           </SubmitButton>
@@ -127,30 +178,49 @@ export function EditUserPanel({
               id={`edit-user-ws-${user.id}`}
               label="Workspace"
               name="tenantId"
-              defaultValue={activeTenants[0]?.id ?? ""}
+              value={selected}
+              required
+              placeholder="Select a workspace"
+              onChange={(e) => setSelected(e.target.value)}
               options={activeTenants.map((t) => ({ value: t.id, label: `${t.name} (/t/${t.slug})` }))}
             />
             <SelectField
+              key={selected + current?.role}
               id={`edit-user-role-${user.id}`}
               label="Role"
               name="role"
-              defaultValue="researcher"
+              defaultValue={current?.role ?? "researcher"}
               options={USER_ROLES.map((r) => ({ value: r, label: r[0].toUpperCase() + r.slice(1) }))}
             />
+            {current && (
+              <p className="text-xs">
+                Current role · {current.role} · {current.disabled ? "disabled" : "active"}
+              </p>
+            )}
+            {current?.disabled && (
+              <label key={selected} className="block text-xs">
+                <input type="checkbox" name="restore" required /> Restore membership and apply role
+              </label>
+            )}
             <SubmitButton variant="secondary" className="px-3 py-1.5 text-xs" pendingText="Assigning...">
               Add / update role
             </SubmitButton>
           </form>
         )}
 
-        {canDelete && (
+        {canDelete && blockers && (
+          <p className="border-t pt-2 text-xs text-amber-800">
+            Deletion blocked · {blockers}. Use Disable to retain records after resolving any sole-admin responsibility.
+          </p>
+        )}
+        {canDelete && !blockers && (
           <div className="border-t border-rose-100 pt-3">
             <ActionForm action={deleteGlobalUser}>
               <input type="hidden" name="userId" value={user.id} />
               <ConfirmButton
                 variant="danger"
                 className="px-3 py-1.5 text-xs"
-                message={`Permanently delete ${user.name} (${user.email})? This only works if they own no groups, projects, tasks, or submissions.`}
+                message={`Permanently delete ${user.name} (${user.email})? This cannot be undone. Use Disable instead to preserve the account.`}
               >
                 Delete user
               </ConfirmButton>

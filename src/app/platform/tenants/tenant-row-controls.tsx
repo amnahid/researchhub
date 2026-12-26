@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState } from "react";
+import { useActionState, useState } from "react";
 import { SubmitButton } from "@/components/submit-button";
 import { useResultToast, useToast } from "@/components/toast";
 import { Field, FormMessage, SelectField } from "@/components/ui";
@@ -11,18 +11,22 @@ export function TenantRowControls({
   timezones,
   canDelete,
 }: {
-  tenant: { id: string; slug: string; name: string; description: string; timezone: string };
+  tenant: { active: boolean; impact: string; id: string; slug: string; name: string; description: string; timezone: string };
   timezones: string[];
   canDelete: boolean;
 }) {
+  const [slug, setSlug] = useState(tenant.slug);
   const toast = useToast();
   const [editState, editAction] = useActionState(updatePlatformTenant, undefined);
   const [adminState, adminAction] = useActionState(assignTenantAdmin, undefined);
-  const [deleteState, deleteAction] = useActionState(async (prev: Awaited<ReturnType<typeof deletePlatformTenant>>, fd: FormData) => {
-    const res = await deletePlatformTenant(prev, fd);
-    if (res?.success) toast.success(res.success);
-    return res;
-  }, undefined);
+  const [deleteState, deleteAction] = useActionState(
+    async (prev: Awaited<ReturnType<typeof deletePlatformTenant>>, fd: FormData) => {
+      const res = await deletePlatformTenant(prev, fd);
+      if (res?.success) toast.success(res.success);
+      return res;
+    },
+    undefined,
+  );
 
   useResultToast(editState, { inlineErrors: true });
   useResultToast(adminState, { inlineErrors: true });
@@ -49,7 +53,8 @@ export function TenantRowControls({
             id={`tenant-slug-${tenant.id}`}
             label="URL slug"
             name="slug"
-            defaultValue={editState?.values?.slug ?? tenant.slug}
+            value={slug}
+            onChange={(e) => setSlug(e.target.value)}
             errors={editState?.errors?.slug}
             required
           />
@@ -68,6 +73,11 @@ export function TenantRowControls({
             errors={editState?.errors?.timezone}
             options={timezones.map((tz) => ({ value: tz, label: tz }))}
           />
+          {slug !== tenant.slug && (
+            <p className="text-xs text-amber-800">
+              /t/{tenant.slug} → /t/{slug}. Old workspace and join links will redirect.
+            </p>
+          )}
           <SubmitButton className="px-3 py-1.5 text-xs" pendingText="Saving...">
             Save changes
           </SubmitButton>
@@ -86,6 +96,9 @@ export function TenantRowControls({
             errors={adminState?.errors?.email}
             required
           />
+          <label className="block text-xs">
+            <input type="checkbox" name="restore" /> Restore access if membership is disabled
+          </label>
           <SubmitButton variant="secondary" className="px-3 py-1.5 text-xs" pendingText="Assigning...">
             Assign as admin
           </SubmitButton>
@@ -95,7 +108,8 @@ export function TenantRowControls({
           <form action={deleteAction} className="space-y-2 border-t border-rose-100 pt-3">
             <h3 className="text-xs font-semibold uppercase tracking-wide text-rose-700">Danger zone</h3>
             <p className="text-xs text-slate-600">
-              Permanently deletes this workspace and all its groups, projects, reviews, and uploaded files.
+              Affected records include {tenant.impact}. {tenant.active && "Use Suspend instead for a reversible pause."} No
+              undo. Permanently deletes this workspace and all its groups, projects, reviews, and uploaded files.
             </p>
             <input type="hidden" name="tenantId" value={tenant.id} />
             <FormMessage error={deleteState?.message} />

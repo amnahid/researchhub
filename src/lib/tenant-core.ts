@@ -13,6 +13,7 @@ import {
   groupInvites,
   groupMembers,
   researchGroups,
+  tenantAliases,
   tenantInvites,
   tenantMemberships,
   tenants,
@@ -20,11 +21,7 @@ import {
   type Tenant,
   type USER_ROLES,
 } from "@/db/schema";
-import {
-  getPlatformSettings,
-  isTenantEnabledByPlatform,
-  resolvePrimaryTenant,
-} from "./platform-settings";
+import { getPlatformSettings, isTenantEnabledByPlatform, resolvePrimaryTenant } from "./platform-settings";
 
 type Role = (typeof USER_ROLES)[number];
 
@@ -90,10 +87,7 @@ export const TenantSlugSchema = z
   .string()
   .trim()
   .toLowerCase()
-  .refine(
-    (s) => TENANT_SLUG_REGEX.test(s) && !s.includes("--"),
-    "Use 3–50 lowercase letters, numbers, or single hyphens",
-  )
+  .refine((s) => TENANT_SLUG_REGEX.test(s) && !s.includes("--"), "Use 3–50 lowercase letters, numbers, or single hyphens")
   .refine((s) => !RESERVED_TENANT_SLUGS.has(s), "That workspace URL is reserved");
 
 export function extractTenantSlugFromPathname(pathname: string): string | null {
@@ -162,7 +156,9 @@ export async function getTenantBySlug(slug: string, database: DbOrTx = db): Prom
   const normalized = slug.trim().toLowerCase();
   if (!normalized || normalized.length > 64) return undefined;
   const [row] = await database.select().from(tenants).where(eq(tenants.slug, normalized));
-  return row;
+  if (row) return row;
+  const [alias] = await database.select().from(tenantAliases).where(eq(tenantAliases.slug, normalized));
+  return alias ? getTenantById(alias.tenantId, database) : undefined;
 }
 
 export async function getTenantById(tenantId: string, database: DbOrTx = db): Promise<Tenant | undefined> {
@@ -178,11 +174,7 @@ export async function getTenantMembership(tenantId: string, userId: string, data
   return row;
 }
 
-export async function isActiveTenantMember(
-  tenantId: string,
-  userId: string,
-  database: DbOrTx = db,
-): Promise<boolean> {
+export async function isActiveTenantMember(tenantId: string, userId: string, database: DbOrTx = db): Promise<boolean> {
   const [row] = await database
     .select({ userId: tenantMemberships.userId })
     .from(tenantMemberships)
@@ -301,6 +293,8 @@ export async function createTenantWithAdmin(
   const slug = parsedSlug.data;
 
   return database.transaction(async (tx) => {
+    const [reserved] = await tx.select().from(tenantAliases).where(eq(tenantAliases.slug, slug));
+    if (reserved) return { ok: false, reason: "slug_taken" };
     const [tenant] = await tx
       .insert(tenants)
       .values({
@@ -371,13 +365,7 @@ export async function evaluateRegistrationPolicy(
     database
       .select({ id: groupInvites.id })
       .from(groupInvites)
-      .where(
-        and(
-          eq(groupInvites.tenantId, tenant.id),
-          eq(groupInvites.email, email),
-          eq(groupInvites.status, "pending"),
-        ),
-      )
+      .where(and(eq(groupInvites.tenantId, tenant.id), eq(groupInvites.email, email), eq(groupInvites.status, "pending")))
       .limit(1),
   ]);
 
@@ -434,7 +422,7 @@ export type JoinEligibility =
 export async function evaluateJoinEligibility(
   tenant: Tenant,
   user: { id: string; email: string; emailVerified: boolean },
-  options: { requireVerifiedEmail?: boolean } = {},
+  options: { requireVerifiedEmail?: boolean; workspaceOffer?: string } = {},
   database: DbOrTx = db,
 ): Promise<JoinEligibility> {
   if (tenant.status !== "active") {
@@ -446,7 +434,10 @@ export async function evaluateJoinEligibility(
   }
 
   const existing = await getTenantMembership(tenant.id, user.id, database);
-  if (existing) {
+  if (
+    existing &&
+    (existing.disabled || !options.workspaceOffer || existing.pendingRoleInviteId !== options.workspaceOffer)
+  ) {
     return existing.disabled
       ? { allowed: false, reason: "membership_disabled" }
       : { allowed: false, reason: "already_member" };
@@ -462,7 +453,7 @@ export async function evaluateJoinEligibility(
 export async function joinTenant(
   tenant: Tenant,
   user: { id: string; email: string; emailVerified: boolean; name?: string },
-  opts: { requireVerifiedEmail?: boolean } = {},
+  opts: { requireVerifiedEmail?: boolean; workspaceOffer?: string } = {},
   database: typeof db = db,
 ): Promise<
   | { ok: true; role: Role; tenantInviteId?: string }
@@ -474,6 +465,9 @@ export async function joinTenant(
       return { ok: false, reason: eligibility.reason };
     }
 
+    if (opts.workspaceOffer && eligibility.tenantInviteId !== opts.workspaceOffer) {
+      return { ok: false, reason: "invite_required" };
+    }
     const [profile] = await tx
       .select({ designation: users.designation, department: users.department })
       .from(users)
@@ -488,13 +482,17 @@ export async function joinTenant(
         designation: profile?.designation ?? null,
         department: profile?.department ?? null,
       })
-      .onConflictDoNothing({ target: [tenantMemberships.tenantId, tenantMemberships.userId] });
+      .onConflictDoUpdate({
+        target: [tenantMemberships.tenantId, tenantMemberships.userId],
+        set: { role: eligibility.role, pendingRoleInviteId: null },
+        setWhere: and(
+          eq(tenantMemberships.disabled, false),
+          eq(tenantMemberships.pendingRoleInviteId, opts.workspaceOffer ?? ""),
+        ),
+      });
 
     if (eligibility.tenantInviteId) {
-      await tx
-        .update(tenantInvites)
-        .set({ status: "accepted" })
-        .where(eq(tenantInvites.id, eligibility.tenantInviteId));
+      await tx.update(tenantInvites).set({ status: "accepted" }).where(eq(tenantInvites.id, eligibility.tenantInviteId));
     }
 
     await tx.insert(activityLogs).values({
@@ -514,34 +512,27 @@ export async function joinTenant(
 export async function acceptGroupInviteWithTenant(
   user: { id: string; email: string; emailVerified: boolean; name: string },
   inviteId: string,
-  opts: { requireVerifiedEmail?: boolean } = {},
+  opts: { requireVerifiedEmail?: boolean; workspaceOffer?: string } = {},
   database: typeof db = db,
 ): Promise<
   | { ok: true; group: typeof researchGroups.$inferSelect; tenant: Tenant; addedToTenant: boolean }
-  | { ok: false; reason: "not_found" | "email_unverified" | "tenant_suspended" | "multi_tenant_disabled" | "membership_disabled" }
+  | {
+      ok: false;
+      reason: "not_found" | "email_unverified" | "tenant_suspended" | "multi_tenant_disabled" | "membership_disabled";
+    }
 > {
   if (opts.requireVerifiedEmail && !user.emailVerified) {
     return { ok: false, reason: "email_unverified" };
   }
 
   return database.transaction(async (tx) => {
-    const [invite] = await tx
-      .select()
-      .from(groupInvites)
-      .where(eq(groupInvites.id, inviteId));
+    const [invite] = await tx.select().from(groupInvites).where(eq(groupInvites.id, inviteId));
 
-    if (
-      !invite ||
-      invite.status !== "pending" ||
-      invite.email.trim().toLowerCase() !== user.email.trim().toLowerCase()
-    ) {
+    if (!invite || invite.status !== "pending" || invite.email.trim().toLowerCase() !== user.email.trim().toLowerCase()) {
       return { ok: false, reason: "not_found" };
     }
 
-    const [group] = await tx
-      .select()
-      .from(researchGroups)
-      .where(eq(researchGroups.id, invite.groupId));
+    const [group] = await tx.select().from(researchGroups).where(eq(researchGroups.id, invite.groupId));
     if (!group || !group.tenantId) {
       return { ok: false, reason: "not_found" };
     }
@@ -567,6 +558,20 @@ export async function acceptGroupInviteWithTenant(
       return { ok: false, reason: "membership_disabled" };
     }
 
+    const [offer] = await tx
+      .select()
+      .from(tenantInvites)
+      .where(
+        and(
+          eq(tenantInvites.tenantId, tenant.id),
+          eq(tenantInvites.email, user.email.toLowerCase()),
+          eq(tenantInvites.status, "pending"),
+          or(isNull(tenantInvites.expiresAt), gt(tenantInvites.expiresAt, new Date())),
+        ),
+      );
+    if (opts.workspaceOffer && (existingMembership || offer?.id !== opts.workspaceOffer)) {
+      return { ok: false, reason: "not_found" };
+    }
     let addedToTenant = false;
     if (!existingMembership) {
       const [profile] = await tx
@@ -578,23 +583,21 @@ export async function acceptGroupInviteWithTenant(
         .values({
           tenantId: tenant.id,
           userId: user.id,
-          role: "researcher",
+          role: opts.workspaceOffer ? offer.role : "researcher",
+          pendingRoleInviteId: opts.workspaceOffer ? null : offer?.id,
           designation: profile?.designation ?? null,
           department: profile?.department ?? null,
         })
         .onConflictDoNothing({ target: [tenantMemberships.tenantId, tenantMemberships.userId] });
+      if (opts.workspaceOffer) {
+        await tx.update(tenantInvites).set({ status: "accepted" }).where(eq(tenantInvites.id, opts.workspaceOffer));
+      }
       addedToTenant = true;
     }
 
-    await tx
-      .insert(groupMembers)
-      .values({ groupId: group.id, userId: user.id, role: "member" })
-      .onConflictDoNothing();
+    await tx.insert(groupMembers).values({ groupId: group.id, userId: user.id, role: "member" }).onConflictDoNothing();
 
-    await tx
-      .update(groupInvites)
-      .set({ status: "accepted" })
-      .where(eq(groupInvites.id, invite.id));
+    await tx.update(groupInvites).set({ status: "accepted" }).where(eq(groupInvites.id, invite.id));
 
     await tx.insert(activityLogs).values({
       tenantId: tenant.id,
@@ -606,5 +609,61 @@ export async function acceptGroupInviteWithTenant(
     });
 
     return { ok: true, group, tenant, addedToTenant };
+  });
+}
+
+// A direct assignment supersedes any outstanding offer for that identity.
+export async function clearPendingOffer(tx: DbOrTx, tenantId: string, email: string) {
+  await tx
+    .delete(tenantInvites)
+    .where(and(eq(tenantInvites.tenantId, tenantId), eq(tenantInvites.email, email), eq(tenantInvites.status, "pending")));
+}
+
+// Every role editor uses the same checks and write in one transaction.
+export async function assignMembership(
+  tenantId: string,
+  userId: string,
+  role: Role,
+  options: { provision?: boolean; restore?: boolean; allowSuspended?: boolean } = {},
+) {
+  return db.transaction(async (tx) => {
+    const tenant = await getTenantById(tenantId, tx);
+    if (!tenant || (!options.allowSuspended && tenant.status !== "active")) return "Choose an active workspace.";
+    const [user] = await tx
+      .select({ email: users.email, disabled: users.disabled, designation: users.designation, department: users.department })
+      .from(users)
+      .where(eq(users.id, userId));
+    if (!user || user.disabled) return "Account unavailable. Contact a platform admin.";
+    const current = await getTenantMembership(tenantId, userId, tx);
+    if (!current && !options.provision) return "Member not found.";
+    if (current?.disabled && options.provision && !options.restore)
+      return "Membership disabled. Confirm restoration to assign this role.";
+    if (
+      current?.role === "admin" &&
+      role !== "admin" &&
+      !current.disabled &&
+      (await countActiveTenantAdmins(tenantId, tx)) <= 1
+    )
+      return "Cannot demote the last active admin of this workspace. Promote another member first.";
+    if (role === "researcher" && current?.role !== "researcher") {
+      const [group] = await tx
+        .select({ id: researchGroups.id })
+        .from(researchGroups)
+        .where(and(eq(researchGroups.tenantId, tenantId), eq(researchGroups.supervisorId, userId)))
+        .limit(1);
+      if (group) return "Reassign the research groups this member supervises before demoting them to researcher.";
+    }
+    await clearPendingOffer(tx, tenantId, user.email);
+    if (current) {
+      await tx
+        .update(tenantMemberships)
+        .set({ role, pendingRoleInviteId: null, ...(options.restore && { disabled: false }) })
+        .where(and(eq(tenantMemberships.tenantId, tenantId), eq(tenantMemberships.userId, userId)));
+    } else {
+      await tx
+        .insert(tenantMemberships)
+        .values({ tenantId, userId, role, designation: user.designation, department: user.department });
+    }
+    return null;
   });
 }

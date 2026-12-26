@@ -104,7 +104,7 @@ export const test = base.extend<{ browserErrors: string[] }, { _workerServer: vo
           DATABASE_URL: WORKER_DATABASE_URL,
           UPLOADS_DIR: WORKER_UPLOADS_DIR,
           ...TEST_SERVICE_ENV,
-          APP_URL: WORKER_ORIGIN,
+          APP_URL: process.env.PW_NO_APP_URL === "1" ? "" : WORKER_ORIGIN,
           NEXT_PUBLIC_SHOW_DEMO_LOGINS: "true",
           RATE_LIMIT_REGISTER: "1000",
           RATE_LIMIT_COMMENT: "6",

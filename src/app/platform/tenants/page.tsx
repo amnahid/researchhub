@@ -1,5 +1,7 @@
+import { DirectoryControls, directoryPage, pageSize } from "@/components/directory";
 import Link from "next/link";
-import { and, asc, count, eq, or } from "drizzle-orm";
+import { adminCount, workspaceImpact, describeImpact } from "@/lib/admin-counts";
+import { getTableColumns, and, asc, count, eq, or } from "drizzle-orm";
 import { db } from "@/db";
 import { tenantMemberships, tenants, users } from "@/db/schema";
 import { requireSuperAdmin } from "@/lib/auth";
@@ -19,41 +21,45 @@ export const metadata = { title: "Workspaces" };
 
 export default async function PlatformTenantsPage(props: PageProps<"/platform/tenants">) {
   const admin = await requireSuperAdmin();
-  const q = textParam((await props.searchParams).q);
+  const params = await props.searchParams;
+  const { offset } = directoryPage(params);
+  const q = textParam(params.q);
+  const status = textParam(params.status);
 
-  const [allTenants, memberCounts, adminCounts, myMemberships, activeTotalRows, settings, primary] =
-    await Promise.all([
-      db
-        .select()
-        .from(tenants)
-        .where(q ? or(contains(tenants.name, q), contains(tenants.slug, q)) : undefined)
-        .orderBy(asc(tenants.name)),
-      db
-        .select({ tenantId: tenantMemberships.tenantId, n: count() })
-        .from(tenantMemberships)
-        .innerJoin(users, eq(tenantMemberships.userId, users.id))
-        .where(and(eq(tenantMemberships.disabled, false), eq(users.disabled, false)))
-        .groupBy(tenantMemberships.tenantId),
-      db
-        .select({ tenantId: tenantMemberships.tenantId, n: count() })
-        .from(tenantMemberships)
-        .innerJoin(users, eq(tenantMemberships.userId, users.id))
-        .where(
-          and(
-            eq(tenantMemberships.disabled, false),
-            eq(users.disabled, false),
-            eq(tenantMemberships.role, "admin"),
-          ),
-        )
-        .groupBy(tenantMemberships.tenantId),
-      db
-        .select({ tenantId: tenantMemberships.tenantId, role: tenantMemberships.role })
-        .from(tenantMemberships)
-        .where(and(eq(tenantMemberships.userId, admin.id), eq(tenantMemberships.disabled, false))),
-      db.select({ n: count() }).from(tenants).where(eq(tenants.status, "active")),
-      getPlatformSettingsCached(),
-      getPrimaryTenantCached(),
-    ]);
+  const [allTenants, memberCounts, adminCounts, myMemberships, activeTotalRows, settings, primary] = await Promise.all([
+    db
+      .select({ ...getTableColumns(tenants), impact: workspaceImpact })
+      .from(tenants)
+      .where(
+        and(
+          q ? or(contains(tenants.name, q), contains(tenants.slug, q)) : undefined,
+          status === "active" || status === "suspended" ? eq(tenants.status, status) : undefined,
+          params.coverage === "missing" ? eq(adminCount, 0) : undefined,
+        ),
+      )
+      .orderBy(asc(tenants.name), asc(tenants.id))
+      .limit(pageSize + 1)
+      .offset(offset),
+    db
+      .select({ tenantId: tenantMemberships.tenantId, n: count() })
+      .from(tenantMemberships)
+      .innerJoin(users, eq(tenantMemberships.userId, users.id))
+      .where(and(eq(tenantMemberships.disabled, false), eq(users.disabled, false)))
+      .groupBy(tenantMemberships.tenantId),
+    db
+      .select({ tenantId: tenantMemberships.tenantId, n: count() })
+      .from(tenantMemberships)
+      .innerJoin(users, eq(tenantMemberships.userId, users.id))
+      .where(and(eq(tenantMemberships.disabled, false), eq(users.disabled, false), eq(tenantMemberships.role, "admin")))
+      .groupBy(tenantMemberships.tenantId),
+    db
+      .select({ tenantId: tenantMemberships.tenantId, role: tenantMemberships.role })
+      .from(tenantMemberships)
+      .where(and(eq(tenantMemberships.userId, admin.id), eq(tenantMemberships.disabled, false))),
+    db.select({ n: count() }).from(tenants).where(eq(tenants.status, "active")),
+    getPlatformSettingsCached(),
+    getPrimaryTenantCached(),
+  ]);
 
   const countByTenant = new Map(memberCounts.map((r) => [r.tenantId, r.n]));
   const adminCountByTenant = new Map(adminCounts.map((r) => [r.tenantId, r.n]));
@@ -65,7 +71,10 @@ export default async function PlatformTenantsPage(props: PageProps<"/platform/te
       <PageHeader title="Workspaces" description="Provision, edit, suspend, or delete tenant workspaces." />
 
       {!settings.multiTenantEnabled && (
-        <div role="status" className="mb-6 rounded-md bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200 ring-inset">
+        <div
+          role="status"
+          className="mb-6 rounded-md bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200 ring-inset"
+        >
           <strong>Single-tenant mode is active</strong> — only{" "}
           {primary ? (
             <>
@@ -92,6 +101,15 @@ export default async function PlatformTenantsPage(props: PageProps<"/platform/te
         <SearchBox label="Search workspaces" placeholder="Search by name or slug" />
       </div>
 
+      <DirectoryControls
+        path="/platform/tenants"
+        params={params}
+        more={allTenants.length > pageSize}
+        filters={[
+          ["status", "All statuses", ["active", "suspended"]],
+          ["coverage", "Admin coverage", [["missing", "No active admin"]]],
+        ]}
+      />
       {allTenants.length === 0 ? (
         <EmptyState>{q ? `No workspaces match "${q}".` : "No workspaces yet."}</EmptyState>
       ) : (
@@ -107,7 +125,7 @@ export default async function PlatformTenantsPage(props: PageProps<"/platform/te
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {allTenants.map((t) => {
+              {allTenants.slice(0, pageSize).map((t) => {
                 const isPrimary = !settings.multiTenantEnabled && primary?.id === t.id;
                 const isPausedByMode = !settings.multiTenantEnabled && primary?.id !== t.id && t.status === "active";
                 const isLastActive = t.status === "active" && activeTotal <= 1;
@@ -138,12 +156,12 @@ export default async function PlatformTenantsPage(props: PageProps<"/platform/te
                       <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                         <span>/t/{t.slug}</span>
                         <span>· {t.timezone}</span>
-                        {myRole && t.status === "active" && (
+                        {!isPausedByMode && myRole && t.status === "active" && (
                           <Link href={`/t/${t.slug}/dashboard`} className="font-medium text-indigo-600 hover:underline">
                             Open →
                           </Link>
                         )}
-                        {myRole === "admin" && t.status === "active" && (
+                        {!isPausedByMode && myRole === "admin" && t.status === "active" && (
                           <Link href={`/t/${t.slug}/admin/settings`} className="text-slate-600 hover:underline">
                             Settings
                           </Link>
@@ -173,6 +191,8 @@ export default async function PlatformTenantsPage(props: PageProps<"/platform/te
                       <div className="flex flex-wrap items-start gap-2">
                         <TenantRowControls
                           tenant={{
+                            impact: describeImpact(t.impact) || "No members or research records in these categories",
+                            active: t.status === "active",
                             id: t.id,
                             slug: t.slug,
                             name: t.name,
@@ -182,7 +202,11 @@ export default async function PlatformTenantsPage(props: PageProps<"/platform/te
                           timezones={timezoneOptions(t.timezone)}
                           canDelete={!isPrimary && !isLastActive}
                         />
-                        {isPrimary ? (
+                        {adminsCount === 0 && t.status === "suspended" ? (
+                          <span className="text-xs text-amber-800">
+                            Use Edit to assign an active admin before reactivation.
+                          </span>
+                        ) : isPrimary ? (
                           <span className="self-center text-xs text-slate-500">Protected while primary</span>
                         ) : isLastActive ? (
                           <span className="self-center text-xs text-slate-500">Last active</span>
@@ -192,7 +216,10 @@ export default async function PlatformTenantsPage(props: PageProps<"/platform/te
                             <input type="hidden" name="status" value={t.status === "active" ? "suspended" : "active"} />
                             <ConfirmButton
                               variant="secondary"
-                              className={cn("px-3 py-1.5 text-xs", t.status === "active" ? "text-rose-700" : "text-emerald-700")}
+                              className={cn(
+                                "px-3 py-1.5 text-xs",
+                                t.status === "active" ? "text-rose-700" : "text-emerald-700",
+                              )}
                               message={
                                 t.status === "active"
                                   ? `Suspend ${t.name}? Members will immediately lose access to /t/${t.slug} and its APIs.`

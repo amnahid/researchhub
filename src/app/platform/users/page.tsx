@@ -1,6 +1,8 @@
-import { and, asc, eq, or } from "drizzle-orm";
+import { DirectoryControls, directoryPage, pageSize } from "@/components/directory";
+import { userImpact, describeImpact } from "@/lib/admin-counts";
+import { sql, inArray, isNull, isNotNull, and, asc, eq, or } from "drizzle-orm";
 import { db } from "@/db";
-import { tenantMemberships, tenants, users } from "@/db/schema";
+import { USER_ROLES, tenantMemberships, tenants, users } from "@/db/schema";
 import { requireSuperAdmin } from "@/lib/auth";
 import { contains } from "@/lib/search";
 import { textParam } from "@/lib/url";
@@ -8,12 +10,7 @@ import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
 import { SearchBox } from "@/components/search-box";
 import { Card, EmptyState, PageHeader, formatDate } from "@/components/ui";
-import {
-  markGlobalEmailVerified,
-  resetGlobalUserTwoStep,
-  setGlobalUserDisabled,
-  setSuperAdmin,
-} from "./actions";
+import { markGlobalEmailVerified, resetGlobalUserTwoStep, setGlobalUserDisabled, setSuperAdmin } from "./actions";
 import { ResetPasswordButton } from "./reset-password";
 import { CreateUserForm, EditUserPanel } from "./user-forms";
 
@@ -21,11 +18,23 @@ export const metadata = { title: "Global users" };
 
 export default async function PlatformUsersPage(props: PageProps<"/platform/users">) {
   const admin = await requireSuperAdmin();
-  const q = textParam((await props.searchParams).q);
+  const params = await props.searchParams;
+  const { offset } = directoryPage(params);
+  const q = textParam(params.q);
+  const status = textParam(params.status);
 
-  const [all, memberships, activeTenants] = await Promise.all([
+  const role = USER_ROLES.find((r) => r === params.role);
+  const workspace = textParam(params.workspace);
+  const [all, tenantList] = await Promise.all([
     db
       .select({
+        impact: userImpact,
+        sole: sql<
+          string | null
+        >`(select group_concat(t.name, ', ') from tenants t join tenant_memberships m on t.id=m.tenant_id
+          where t.status='active' and m.user_id=users.id and m.role='admin' and m.disabled=0
+          and (select count(*) from tenant_memberships a join users b on b.id=a.user_id
+            where a.tenant_id=t.id and a.role='admin' and a.disabled=0 and b.disabled=0)<=1)`,
         id: users.id,
         name: users.name,
         email: users.email,
@@ -39,27 +48,60 @@ export default async function PlatformUsersPage(props: PageProps<"/platform/user
         createdAt: users.createdAt,
       })
       .from(users)
-      .where(q ? or(contains(users.name, q), contains(users.email, q)) : undefined)
-      .orderBy(asc(users.name)),
+      .where(
+        and(
+          q ? or(contains(users.name, q), contains(users.email, q)) : undefined,
+          status === "active" || status === "disabled" ? eq(users.disabled, status === "disabled") : undefined,
+          params.verification === "verified"
+            ? isNotNull(users.emailVerifiedAt)
+            : params.verification === "unverified"
+              ? isNull(users.emailVerifiedAt)
+              : undefined,
+          params.role === "super-admin" ? eq(users.isSuperAdmin, true) : undefined,
+          role || workspace
+            ? inArray(
+                users.id,
+                db
+                  .select({ id: tenantMemberships.userId })
+                  .from(tenantMemberships)
+                  .where(
+                    and(
+                      role ? eq(tenantMemberships.role, role) : undefined,
+                      workspace ? eq(tenantMemberships.tenantId, workspace) : undefined,
+                    ),
+                  ),
+              )
+            : undefined,
+        ),
+      )
+      .orderBy(asc(users.name), asc(users.id))
+      .limit(pageSize + 1)
+      .offset(offset),
     db
-      .select({
-        userId: tenantMemberships.userId,
-        tenantName: tenants.name,
-        tenantSlug: tenants.slug,
-        role: tenantMemberships.role,
-        disabled: tenantMemberships.disabled,
-      })
-      .from(tenantMemberships)
-      .innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
-      .where(and(eq(tenants.status, "active"))),
-    db
-      .select({ id: tenants.id, slug: tenants.slug, name: tenants.name })
+      .select({ id: tenants.id, slug: tenants.slug, name: tenants.name, status: tenants.status })
       .from(tenants)
-      .where(eq(tenants.status, "active"))
       .orderBy(asc(tenants.name)),
   ]);
-
-  const wsByUser = new Map<string, { tenantName: string; tenantSlug: string; role: string; disabled: boolean }[]>();
+  const activeTenants = tenantList.filter((t) => t.status === "active");
+  const memberships = await db
+    .select({
+      userId: tenantMemberships.userId,
+      tenantId: tenants.id,
+      tenantName: tenants.name,
+      tenantSlug: tenants.slug,
+      status: tenants.status,
+      role: tenantMemberships.role,
+      disabled: tenantMemberships.disabled,
+    })
+    .from(tenantMemberships)
+    .innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
+    .where(
+      inArray(
+        tenantMemberships.userId,
+        all.map((u) => u.id),
+      ),
+    );
+  const wsByUser = new Map<string, typeof memberships>();
   for (const m of memberships) {
     const list = wsByUser.get(m.userId) ?? [];
     list.push(m);
@@ -81,6 +123,17 @@ export default async function PlatformUsersPage(props: PageProps<"/platform/user
       <div className="mb-4 max-w-sm">
         <SearchBox label="Search users" placeholder="Search by name or email" />
       </div>
+      <DirectoryControls
+        path="/platform/users"
+        params={params}
+        more={all.length > pageSize}
+        filters={[
+          ["status", "All statuses", ["active", "disabled"]],
+          ["role", "All roles", ["super-admin", ...USER_ROLES]],
+          ["verification", "Email verification", ["verified", "unverified"]],
+          ["workspace", "All workspaces", tenantList.map((t) => [t.id, t.name] as [string, string])],
+        ]}
+      />
       {all.length === 0 ? (
         <EmptyState>{q ? `No users match "${q}".` : "No users yet."}</EmptyState>
       ) : (
@@ -96,7 +149,7 @@ export default async function PlatformUsersPage(props: PageProps<"/platform/user
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {all.map((u) => {
+              {all.slice(0, pageSize).map((u) => {
                 const userWorkspaces = wsByUser.get(u.id) ?? [];
                 return (
                   <tr key={u.id} className={u.disabled ? "bg-slate-50 align-top" : "align-top"}>
@@ -147,6 +200,7 @@ export default async function PlatformUsersPage(props: PageProps<"/platform/user
                               className="inline-flex rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-700"
                             >
                               {m.tenantName} ({m.role}
+                              {m.status === "suspended" && ", suspended"}
                               {m.disabled ? ", disabled" : ""})
                             </span>
                           ))}
@@ -185,7 +239,14 @@ export default async function PlatformUsersPage(props: PageProps<"/platform/user
                             designation: u.designation ?? "",
                             department: u.department ?? "",
                           }}
-                          activeTenants={activeTenants}
+                          activeTenants={u.disabled ? [] : activeTenants}
+                          memberships={userWorkspaces}
+                          blockers={[
+                            u.sole && `Sole admin of ${u.sole}. Assign another admin first.`,
+                            describeImpact(u.impact),
+                          ]
+                            .filter(Boolean)
+                            .join(" ")}
                           canDelete={u.id !== admin.id}
                         />
                         {u.id !== admin.id && (
@@ -209,7 +270,11 @@ export default async function PlatformUsersPage(props: PageProps<"/platform/user
                             {!u.emailVerifiedAt && (
                               <ActionForm action={markGlobalEmailVerified}>
                                 <input type="hidden" name="userId" value={u.id} />
-                                <ConfirmButton variant="secondary" className="px-2.5 py-1 text-xs" message={`Mark ${u.email} as verified?`}>
+                                <ConfirmButton
+                                  variant="secondary"
+                                  className="px-2.5 py-1 text-xs"
+                                  message={`Mark ${u.email} as verified?`}
+                                >
                                   Mark verified
                                 </ConfirmButton>
                               </ActionForm>
@@ -217,7 +282,11 @@ export default async function PlatformUsersPage(props: PageProps<"/platform/user
                             {u.totpEnabledAt && (
                               <ActionForm action={resetGlobalUserTwoStep}>
                                 <input type="hidden" name="userId" value={u.id} />
-                                <ConfirmButton variant="secondary" className="px-2.5 py-1 text-xs text-amber-800" message={`Reset two-step login for ${u.name}?`}>
+                                <ConfirmButton
+                                  variant="secondary"
+                                  className="px-2.5 py-1 text-xs text-amber-800"
+                                  message={`Reset two-step login for ${u.name}?`}
+                                >
                                   Reset 2FA
                                 </ConfirmButton>
                               </ActionForm>
