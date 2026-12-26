@@ -53,13 +53,14 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
 
     await page.getByRole("button", { name: "Import 2 new studies" }).click();
     await expect(page.getByRole("main").getByText("Imported 2 studies, skipped 1 duplicate.")).toBeVisible();
-    await expect(page.getByText("TinyVIO: Ultra-Low-Power Odometry for Micro-UAVs")).toBeVisible();
-    await expect(page.getByText("P005")).toBeVisible();
-    await expect(page.getByText("P006")).toBeVisible();
+    const studyPool = page.getByLabel("Study pool");
+    await expect(studyPool.getByText("TinyVIO: Ultra-Low-Power Odometry for Micro-UAVs")).toBeVisible();
+    await expect(studyPool.getByText("P005")).toBeVisible();
+    await expect(studyPool.getByText("P006")).toBeVisible();
 
     // Promote exploratory P004 to formal pool (resets decision to pending)
     await page.goto(tPath("/reviews/review-uav-vio/searches?pool=exploratory"));
-    await expect(page.getByText("P004")).toBeVisible();
+    await expect(page.getByLabel("Study pool").getByText("P004")).toBeVisible();
     await page.getByRole("button", { name: "Promote to formal" }).click();
     await expect(page.getByText("P004 moved to formal pool (pending screening)")).toBeVisible();
   });

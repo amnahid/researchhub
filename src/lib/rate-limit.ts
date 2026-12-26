@@ -57,6 +57,8 @@ export const LIMITS = {
   // Systematic literature reviews (Phase 2)
   reviewImport: { max: 60, windowMs: HOUR, env: "RATE_LIMIT_REVIEW_IMPORT", what: "review imports" },
   reviewExport: { max: 120, windowMs: HOUR, env: "RATE_LIMIT_REVIEW_EXPORT", what: "review exports" },
+  // OpenAlex citation discovery (Phase 5)
+  openalexLookup: { max: 60, windowMs: HOUR, env: "RATE_LIMIT_OPENALEX", what: "OpenAlex lookups" },
 } as const;
 
 export type LimitName = keyof typeof LIMITS;

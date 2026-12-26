@@ -18,6 +18,7 @@ import { requireTenantAccess } from "@/lib/tenant";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { FORMAL_POST_LOCK_PHASES, REVIEW_PHASE_META } from "@/lib/review-templates";
 import { ActionForm } from "@/components/action-form";
+import { CommentThread } from "@/components/comments/comment-thread";
 import { ConfirmButton } from "@/components/confirm-button";
 import { SubmitButton } from "@/components/submit-button";
 import { Button, Card, EmptyState, ProgressBar, cn } from "@/components/ui";
@@ -257,6 +258,9 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
             done={topicDone}
           />
         </div>
+
+        {/* ---------- Review-level Discussion & @mentions (Phase 5) ---------- */}
+        <CommentThread ctx={ctx} target={{ reviewId: review.id }} />
 
         {/* ---------- Danger zone (managers only) ---------- */}
         {canManage && (

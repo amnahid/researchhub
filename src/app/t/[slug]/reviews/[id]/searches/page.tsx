@@ -30,7 +30,7 @@ import {
   removeStudy,
   updateStudyCategories,
 } from "./actions";
-import { AddFromLibraryForm, BatchImportCard, SearchLogSection } from "./searches-workbench";
+import { AddFromLibraryForm, BatchImportCard, OpenAlexDiscoveryPanel, SearchLogSection } from "./searches-workbench";
 
 export const metadata = { title: "Searches & Import" };
 
@@ -239,6 +239,15 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
           tenantSlug={ctx.tenant.slug}
           reviewId={review.id}
           searches={searches.map((s) => ({ id: s.id, databaseName: s.databaseName, phase: s.phase }))}
+        />
+
+        {/* ---------- OpenAlex Citation Snowballing (Phase 5) ---------- */}
+        <OpenAlexDiscoveryPanel
+          tenantSlug={ctx.tenant.slug}
+          reviewId={review.id}
+          seedStudies={studies
+            .filter((s): s is typeof s & { doi: string } => !!s.doi)
+            .map((s) => ({ id: s.id, paperCode: s.paperCode, title: s.title, doi: s.doi }))}
         />
 
         {/* ---------- Pull from Group Library ---------- */}

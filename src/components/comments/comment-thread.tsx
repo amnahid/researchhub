@@ -35,7 +35,15 @@ export async function CommentThread({ ctx, target }: { ctx: TenantContext; targe
       tenantMemberships,
       and(eq(tenantMemberships.tenantId, ctx.tenant.id), eq(tenantMemberships.userId, comments.authorId)),
     )
-    .where("taskId" in target ? eq(comments.taskId, target.taskId) : eq(comments.submissionId, target.submissionId))
+    .where(
+      "taskId" in target
+        ? eq(comments.taskId, target.taskId)
+        : "submissionId" in target
+          ? eq(comments.submissionId, target.submissionId)
+          : "reviewId" in target
+            ? eq(comments.reviewId, target.reviewId)
+            : eq(comments.reviewStudyId, target.reviewStudyId),
+    )
     .orderBy(asc(comments.createdAt));
 
   const mentionRows = rows.length

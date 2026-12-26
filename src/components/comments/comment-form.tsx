@@ -30,7 +30,11 @@ export function CommentForm({ tenantSlug, target }: { tenantSlug: string; target
   // Look up names as you type after "@" (a short pause first, to avoid a request per key)
   useEffect(() => {
     if (!at) return;
-    const params = new URLSearchParams({ ...("taskId" in target ? { taskId: target.taskId } : { submissionId: target.submissionId }), q: at.query });
+    const params = new URLSearchParams({ q: at.query });
+    if ("taskId" in target) params.set("taskId", target.taskId);
+    else if ("submissionId" in target) params.set("submissionId", target.submissionId);
+    else if ("reviewId" in target) params.set("reviewId", target.reviewId);
+    else params.set("reviewStudyId", target.reviewStudyId);
     const controller = new AbortController();
     const timer = setTimeout(() => {
       fetch(`/api/t/${encodeURIComponent(tenantSlug)}/mentions?${params}`, { signal: controller.signal })
@@ -90,8 +94,12 @@ export function CommentForm({ tenantSlug, target }: { tenantSlug: string; target
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       {"taskId" in target ? (
         <input type="hidden" name="taskId" value={target.taskId} />
-      ) : (
+      ) : "submissionId" in target ? (
         <input type="hidden" name="submissionId" value={target.submissionId} />
+      ) : "reviewId" in target ? (
+        <input type="hidden" name="reviewId" value={target.reviewId} />
+      ) : (
+        <input type="hidden" name="reviewStudyId" value={target.reviewStudyId} />
       )}
       <FormMessage error={state?.message} />
       <div className="relative">

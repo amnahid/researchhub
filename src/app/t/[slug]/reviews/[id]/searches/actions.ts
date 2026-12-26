@@ -25,11 +25,13 @@ import { logActivity } from "@/lib/activity";
 import { cleanCitationKey, makeCitationKey, normalizeDoi } from "@/lib/bibtex";
 import { parseDateInput } from "@/lib/dates";
 import type { FormState } from "@/lib/form-state";
+import { fetchOpenAlexCitations, type CitationDirection } from "@/lib/openalex";
 import { rateLimit } from "@/lib/rate-limit";
 import {
   getTenantReviewAccess,
   nextPaperCodes,
   validateReviewReferenceLink,
+  validateReviewStudyLink,
 } from "@/lib/reviews";
 import {
   MAX_IMPORT_BYTES,
@@ -663,4 +665,228 @@ export async function removeStudy(formData: FormData): Promise<FormState> {
 
   refreshAll(ctx.basePath, review.id, review.groupId);
   return { success: `Removed ${study.paperCode}` };
+}
+
+// ---------------- OPENALEX CITATION DISCOVERY (Phase 5) ----------------
+
+export type OpenAlexPreviewState =
+  | {
+      message?: string;
+      success?: string;
+      direction?: CitationDirection;
+      seedStudyId?: string;
+      seedDoi?: string;
+      items?: (ImportedRecord & { duplicateReason: string | null })[];
+    }
+  | undefined;
+
+export async function discoverOpenAlexCitations(
+  _prev: OpenAlexPreviewState,
+  formData: FormData,
+): Promise<OpenAlexPreviewState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+
+  const limit = await rateLimit("openalexLookup", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
+  if (!limit.ok) return { message: limit.message };
+
+  const direction: CitationDirection =
+    String(formData.get("direction") ?? "backward") === "forward" ? "forward" : "backward";
+  const seedStudyId = String(formData.get("seedStudyId") ?? "").trim();
+  const manualDoi = String(formData.get("doi") ?? "").trim();
+
+  let targetDoi = manualDoi;
+  let validatedSeedId = "";
+  if (seedStudyId) {
+    if (!(await validateReviewStudyLink(ctx.tenant.id, review.id, seedStudyId))) {
+      return { message: "Selected seed study does not belong to this review." };
+    }
+    const [seed] = await db
+      .select({ doi: libraryReferences.doi })
+      .from(reviewStudies)
+      .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+      .where(and(eq(reviewStudies.id, seedStudyId), eq(reviewStudies.tenantId, ctx.tenant.id)));
+    if (!seed?.doi) return { message: "Selected seed study does not have a DOI. Enter one manually." };
+    targetDoi = seed.doi;
+    validatedSeedId = seedStudyId;
+  }
+
+  const found = await fetchOpenAlexCitations(targetDoi, direction, 15);
+  if (!found.ok) return { message: found.error };
+
+  const existing = await db
+    .select({
+      doi: libraryReferences.doi,
+      title: libraryReferences.title,
+      year: libraryReferences.year,
+    })
+    .from(reviewStudies)
+    .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+    .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)));
+
+  const dedup = planStudyDeduplication(found.records, existing);
+  return {
+    direction,
+    seedStudyId: validatedSeedId,
+    seedDoi: found.doi,
+    items: dedup.items.map((item) => ({
+      ...item.entry,
+      duplicateReason: item.duplicateReason,
+    })),
+    success:
+      found.records.length === 0
+        ? "No citations found for that DOI."
+        : `Found ${found.records.length} (${dedup.fresh.length} new, ${dedup.duplicateCount} duplicate).`,
+  };
+}
+
+export async function importOpenAlexCitations(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+
+  const limit = await rateLimit("reviewImport", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
+  if (!limit.ok) return { message: limit.message };
+
+  const direction: CitationDirection =
+    String(formData.get("direction") ?? "backward") === "forward" ? "forward" : "backward";
+  const pool = String(formData.get("pool") ?? "formal") === "exploratory" ? "exploratory" : "formal";
+  const rawSeedId = String(formData.get("seedStudyId") ?? "").trim();
+  let seededFromStudyId: string | null = null;
+  if (rawSeedId) {
+    if (!(await validateReviewStudyLink(ctx.tenant.id, review.id, rawSeedId))) {
+      return { message: "Seed study does not belong to this review." };
+    }
+    seededFromStudyId = rawSeedId;
+  }
+
+  let parsedEntries: ImportedRecord[] = [];
+  try {
+    const rawJson = String(formData.get("recordsJson") ?? "[]");
+    if (rawJson.length > MAX_IMPORT_BYTES) return { message: "Payload too large." };
+    const arr = JSON.parse(rawJson);
+    if (!Array.isArray(arr)) return { message: "Invalid citation payload." };
+    parsedEntries = arr.slice(0, 25);
+  } catch {
+    return { message: "Invalid citation payload." };
+  }
+
+  const selectedIndexes = formData
+    .getAll("selectedIndexes")
+    .map((v) => Number.parseInt(String(v), 10))
+    .filter((n) => Number.isInteger(n) && n >= 0 && n < parsedEntries.length);
+
+  const chosen = [...new Set(selectedIndexes)].map((i) => parsedEntries[i]).filter((r) => r && r.title);
+  if (chosen.length === 0) return { message: "Select at least one new citation to import." };
+
+  const importedCount = await db.transaction(async (tx) => {
+    const existingRefs = await tx
+      .select({
+        id: libraryReferences.id,
+        citationKey: libraryReferences.citationKey,
+        doi: libraryReferences.doi,
+        title: libraryReferences.title,
+        year: libraryReferences.year,
+      })
+      .from(libraryReferences)
+      .where(and(eq(libraryReferences.tenantId, ctx.tenant.id), eq(libraryReferences.groupId, review.groupId)));
+
+    const existingStudies = await tx
+      .select({
+        doi: libraryReferences.doi,
+        title: libraryReferences.title,
+        year: libraryReferences.year,
+      })
+      .from(reviewStudies)
+      .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+      .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)));
+
+    const dedup = planStudyDeduplication(chosen, existingStudies);
+    if (dedup.fresh.length === 0) return 0;
+
+    const takenKeys = new Set(existingRefs.map((r) => r.citationKey.toLowerCase()));
+    const refByDoi = new Map(
+      existingRefs.filter((r) => r.doi).map((r) => [r.doi!.toLowerCase(), r.id]),
+    );
+    const codes = await nextPaperCodes(review.id, dedup.fresh.length, tx);
+
+    let inserted = 0;
+    for (let i = 0; i < dedup.fresh.length; i++) {
+      const rec = dedup.fresh[i];
+      const normDoi = rec.doi ? normalizeDoi(rec.doi) : null;
+      let refId = normDoi ? refByDoi.get(normDoi.toLowerCase()) : undefined;
+
+      if (!refId) {
+        const key = allocateLocalKey(
+          takenKeys,
+          rec.citationKey || makeCitationKey(rec.authors, rec.year, rec.title),
+        );
+        const [newRef] = await tx
+          .insert(libraryReferences)
+          .values({
+            tenantId: ctx.tenant.id,
+            groupId: review.groupId,
+            citationKey: key,
+            entryType: rec.entryType || "article",
+            title: rec.title.slice(0, 500),
+            authors: rec.authors?.slice(0, 2000) ?? null,
+            year: rec.year ?? null,
+            venue: rec.venue?.slice(0, 500) ?? null,
+            volume: rec.volume?.slice(0, 50) ?? null,
+            pages: rec.pages?.slice(0, 50) ?? null,
+            doi: normDoi,
+            url: rec.url?.slice(0, 1000) ?? null,
+            addedById: ctx.user.id,
+          })
+          .returning({ id: libraryReferences.id });
+        refId = newRef.id;
+        if (normDoi) refByDoi.set(normDoi.toLowerCase(), refId);
+      }
+
+      await tx
+        .insert(reviewStudies)
+        .values({
+          tenantId: ctx.tenant.id,
+          reviewId: review.id,
+          referenceId: refId,
+          paperCode: codes[i],
+          pool,
+          discoveryMethod: direction === "backward" ? "backward_citation" : "forward_citation",
+          seededFromStudyId,
+          isPrimary: true,
+          isReview: false,
+          isFoundational: false,
+          abstract: rec.abstract?.slice(0, 4000) ?? null,
+          readingStatus: pool === "exploratory" ? "background_only" : "not_screened",
+          finalDecision: pool === "exploratory" ? "background_only" : "pending",
+          addedById: ctx.user.id,
+        })
+        .onConflictDoNothing();
+      inserted += 1;
+    }
+
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `imported ${inserted} OpenAlex ${direction} citation${inserted === 1 ? "" : "s"}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+    return inserted;
+  });
+
+  refreshAll(ctx.basePath, review.id, review.groupId);
+  return {
+    success:
+      importedCount > 0
+        ? `Imported ${importedCount} citation${importedCount === 1 ? "" : "s"} via OpenAlex.`
+        : "All selected citations were already in this review.",
+  };
 }

@@ -8,12 +8,25 @@
 import "server-only";
 import { and, asc, eq, exists, or } from "drizzle-orm";
 import { db } from "@/db";
-import { groupMembers, researchGroups, tasks, tenantMemberships, users } from "@/db/schema";
+import {
+  groupMembers,
+  libraryReferences,
+  researchGroups,
+  reviewStudies,
+  tasks,
+  tenantMemberships,
+  users,
+} from "@/db/schema";
 import { getTenantProjectAccess } from "./projects";
+import { getTenantReviewAccess } from "./reviews";
 import { getAuthorIds, getTenantSubmissionAccess } from "./submissions";
 import { tenantPath, toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
 
-export type CommentTarget = { taskId: string } | { submissionId: string };
+export type CommentTarget =
+  | { taskId: string }
+  | { submissionId: string }
+  | { reviewId: string }
+  | { reviewStudyId: string };
 
 export type CommentTargetAccess = {
   canView: boolean;
@@ -21,18 +34,22 @@ export type CommentTargetAccess = {
   label: string; // e.g. the task title, used in notification text
   link: string; // the page the thread lives on
   notifyUserIds: (string | null)[]; // who hears about a new comment
-  entityType: "task" | "submission";
+  entityType: "task" | "submission" | "review";
   entityId: string;
   groupId: string;
   projectId: string | null;
 };
 
-// Read the target out of a submitted form (hidden taskId / submissionId field)
+// Read the target out of a submitted form (hidden taskId / submissionId / reviewId / reviewStudyId field)
 export function targetFromForm(formData: FormData): CommentTarget | undefined {
   const taskId = String(formData.get("taskId") ?? "");
   const submissionId = String(formData.get("submissionId") ?? "");
+  const reviewId = String(formData.get("reviewId") ?? "");
+  const reviewStudyId = String(formData.get("reviewStudyId") ?? "");
   if (taskId) return { taskId };
   if (submissionId) return { submissionId };
+  if (reviewId) return { reviewId };
+  if (reviewStudyId) return { reviewStudyId };
   return undefined;
 }
 
@@ -62,6 +79,52 @@ export async function getTenantCommentTargetAccess(
       entityId: task.id,
       groupId: access.project.groupId,
       projectId: access.project.id,
+    };
+  }
+
+  if ("reviewId" in target) {
+    const access = await getTenantReviewAccess(scope, target.reviewId);
+    if (!access) return undefined;
+    const { review } = access;
+    return {
+      canView: access.canView,
+      canModerate: access.canManage,
+      label: review.title,
+      link: prefix(`/reviews/${review.id}`),
+      notifyUserIds: [review.createdById, access.supervisorId],
+      entityType: "review",
+      entityId: review.id,
+      groupId: review.groupId,
+      projectId: review.projectId,
+    };
+  }
+
+  if ("reviewStudyId" in target) {
+    const [study] = await db
+      .select({
+        id: reviewStudies.id,
+        reviewId: reviewStudies.reviewId,
+        paperCode: reviewStudies.paperCode,
+        addedById: reviewStudies.addedById,
+        title: libraryReferences.title,
+      })
+      .from(reviewStudies)
+      .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+      .where(and(eq(reviewStudies.id, target.reviewStudyId), eq(reviewStudies.tenantId, scope.tenantId)));
+    if (!study) return undefined;
+    const access = await getTenantReviewAccess(scope, study.reviewId);
+    if (!access) return undefined;
+    const { review } = access;
+    return {
+      canView: access.canView,
+      canModerate: access.canManage,
+      label: `${study.paperCode}: ${study.title}`,
+      link: prefix(`/reviews/${review.id}/studies?study=${study.id}`),
+      notifyUserIds: [study.addedById, review.createdById, access.supervisorId],
+      entityType: "review",
+      entityId: review.id,
+      groupId: review.groupId,
+      projectId: review.projectId,
     };
   }
 

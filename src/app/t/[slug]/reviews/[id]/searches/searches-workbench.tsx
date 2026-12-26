@@ -13,7 +13,10 @@ import {
   addReviewSearch,
   addStudyFromLibrary,
   commitReviewImport,
+  discoverOpenAlexCitations,
+  importOpenAlexCitations,
   previewReviewImport,
+  type OpenAlexPreviewState,
   type ReviewImportPreview,
 } from "./actions";
 
@@ -576,5 +579,197 @@ export function AddFromLibraryForm({
         </Button>
       </div>
     </form>
+  );
+}
+
+// ---------------- OPENALEX CITATION SNOWBALLING (Phase 5) ----------------
+
+export function OpenAlexDiscoveryPanel({
+  tenantSlug,
+  reviewId,
+  seedStudies,
+}: {
+  tenantSlug: string;
+  reviewId: string;
+  seedStudies: { id: string; paperCode: string; title: string; doi: string }[];
+}) {
+  const toast = useToast();
+  const [selectedSeedId, setSelectedSeedId] = useState("");
+  const [manualDoi, setManualDoi] = useState("");
+  const [direction, setDirection] = useState<"backward" | "forward">("backward");
+  const [selectedIndexes, setSelectedIndexes] = useState<number[]>([]);
+  const [importPool, setImportPool] = useState<"formal" | "exploratory">("formal");
+
+  const [previewState, discoverAction, discovering] = useActionState(
+    async (prev: OpenAlexPreviewState, fd: FormData) => {
+      const res = await discoverOpenAlexCitations(prev, fd);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) {
+        toast.success(res.success);
+        const fresh = (res.items ?? [])
+          .map((item, idx) => (item.duplicateReason ? -1 : idx))
+          .filter((idx) => idx >= 0);
+        setSelectedIndexes(fresh);
+      }
+      return res;
+    },
+    undefined,
+  );
+
+  const [importState, importAction, importing] = useActionState(
+    async (prev: { message?: string; success?: string } | undefined, fd: FormData) => {
+      const res = await importOpenAlexCitations(prev, fd);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) {
+        toast.success(res.success);
+        setSelectedIndexes([]);
+      }
+      return res;
+    },
+    undefined,
+  );
+
+  const items = previewState?.items ?? [];
+  const toggleIndex = (idx: number) => {
+    setSelectedIndexes((cur) => (cur.includes(idx) ? cur.filter((x) => x !== idx) : [...cur, idx]));
+  };
+
+  return (
+    <Card>
+      <div className="mb-3">
+        <h2 className="font-semibold text-slate-900">Citation snowballing via OpenAlex (§7 Step 4)</h2>
+        <p className="mt-0.5 text-xs text-slate-500">
+          Discover backward references (papers cited by a seed study) or forward citations (newer papers citing it),
+          with automatic deduplication against this review. No API key required.
+        </p>
+      </div>
+
+      <form action={discoverAction} className="space-y-3">
+        <input type="hidden" name="tenantSlug" value={tenantSlug} />
+        <input type="hidden" name="reviewId" value={reviewId} />
+        <div className="grid gap-3 md:grid-cols-3">
+          <SelectField
+            id="oa-seed-study"
+            label="Seed study (from this review)"
+            name="seedStudyId"
+            placeholder="Or enter a DOI manually →"
+            value={selectedSeedId}
+            onChange={(e) => {
+              setSelectedSeedId(e.target.value);
+              const found = seedStudies.find((s) => s.id === e.target.value);
+              if (found) setManualDoi(found.doi);
+            }}
+            options={seedStudies.map((s) => ({
+              value: s.id,
+              label: `${s.paperCode}: ${s.title.slice(0, 50)}`,
+            }))}
+          />
+          <Field
+            id="oa-doi"
+            label="DOI"
+            name="doi"
+            value={manualDoi}
+            onChange={(e) => setManualDoi(e.target.value)}
+            placeholder="10.1109/TRO.2018.2853729"
+          />
+          <SelectField
+            id="oa-direction"
+            label="Snowball direction"
+            name="direction"
+            value={direction}
+            onChange={(e) => setDirection(e.target.value === "forward" ? "forward" : "backward")}
+            options={[
+              { value: "backward", label: "Backward (references cited by seed)" },
+              { value: "forward", label: "Forward (papers citing seed)" },
+            ]}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <Button type="submit" variant="secondary" disabled={discovering || (!selectedSeedId && !manualDoi.trim())}>
+            {discovering ? "Searching OpenAlex..." : "Discover via OpenAlex"}
+          </Button>
+          {previewState?.message && <FormMessage error={previewState.message} />}
+          {previewState?.success && <FormMessage success={previewState.success} />}
+        </div>
+      </form>
+
+      {items.length > 0 && (
+        <form action={importAction} className="mt-4 space-y-3 rounded-md border border-slate-200 p-3">
+          <input type="hidden" name="tenantSlug" value={tenantSlug} />
+          <input type="hidden" name="reviewId" value={reviewId} />
+          <input type="hidden" name="direction" value={previewState?.direction ?? direction} />
+          <input type="hidden" name="seedStudyId" value={previewState?.seedStudyId ?? ""} />
+          <input type="hidden" name="recordsJson" value={JSON.stringify(items)} />
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
+            <span className="font-medium">
+              Results for <code>{previewState?.seedDoi}</code> ({previewState?.direction} citations)
+            </span>
+            <div className="flex items-center gap-2">
+              <label htmlFor="oa-import-pool" className="font-medium text-slate-600">
+                Target pool:
+              </label>
+              <select
+                id="oa-import-pool"
+                name="pool"
+                value={importPool}
+                onChange={(e) => setImportPool(e.target.value === "exploratory" ? "exploratory" : "formal")}
+                className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-800"
+              >
+                <option value="formal">Formal</option>
+                <option value="exploratory">Exploratory</option>
+              </select>
+            </div>
+          </div>
+
+          <ul className="max-h-72 divide-y divide-slate-100 overflow-y-auto text-xs" aria-label="OpenAlex citation results">
+            {items.map((item, idx) => {
+              const isDup = Boolean(item.duplicateReason);
+              const checked = !isDup && selectedIndexes.includes(idx);
+              return (
+                <li key={`${item.doi ?? item.title}-${idx}`} className="flex items-start gap-2.5 py-2">
+                  <input
+                    id={`oa-item-${idx}`}
+                    type="checkbox"
+                    name="selectedIndexes"
+                    value={String(idx)}
+                    checked={checked}
+                    disabled={isDup}
+                    onChange={() => toggleIndex(idx)}
+                    className="mt-0.5 size-4 accent-indigo-600 disabled:opacity-40"
+                  />
+                  <label htmlFor={`oa-item-${idx}`} className="min-w-0 flex-1">
+                    <span className={isDup ? "text-slate-400 line-through" : "font-medium text-slate-800"}>
+                      {item.title}
+                      {item.year ? ` (${item.year})` : ""}
+                    </span>
+                    <div className="mt-0.5 text-slate-500">
+                      {[item.authors, item.venue, item.doi ? `doi:${item.doi}` : null].filter(Boolean).join(" · ")}
+                    </div>
+                  </label>
+                  {isDup ? (
+                    <span className="shrink-0 rounded-full bg-amber-50 px-2 py-0.5 font-medium text-amber-800">
+                      {item.duplicateReason}
+                    </span>
+                  ) : (
+                    <span className="shrink-0 rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-800">
+                      New
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <Button type="submit" disabled={importing || selectedIndexes.length === 0}>
+              {importing ? "Importing..." : `Import selected (${selectedIndexes.length})`}
+            </Button>
+            {importState?.message && <FormMessage error={importState.message} />}
+            {importState?.success && <FormMessage success={importState.success} />}
+          </div>
+        </form>
+      )}
+    </Card>
   );
 }

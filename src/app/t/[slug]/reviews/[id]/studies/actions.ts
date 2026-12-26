@@ -31,9 +31,12 @@ import {
   templateFieldRows,
 } from "@/lib/extraction-templates";
 import type { FormState } from "@/lib/form-state";
+import { rateLimit } from "@/lib/rate-limit";
 import { getTenantReviewAccess, validateReviewStudyLink } from "@/lib/reviews";
 import { denyAccess } from "@/lib/security-log";
+import { deleteFile, saveFile } from "@/lib/storage";
 import { requireTenantAccess } from "@/lib/tenant";
+import { MAX_PDF_BYTES, safeFileName, tenantStudyPdfPrefix } from "@/lib/uploads";
 
 async function loadReview(formData: FormData) {
   const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
@@ -473,4 +476,144 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
 
   refreshTracker(ctx.basePath, review.id);
   return { success: `Saved extraction data for ${study.paperCode}` };
+}
+
+// ---------------- PRIVATE STUDY PDF UPLOAD / DELETE (Phase 5) ----------------
+
+const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d]; // "%PDF-"
+
+export async function uploadStudyPdf(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const studyId = String(formData.get("studyId") ?? "");
+
+  const [study] = await db
+    .select({
+      id: reviewStudies.id,
+      paperCode: reviewStudies.paperCode,
+      pdfFilePath: reviewStudies.pdfFilePath,
+      fullTextStatus: reviewStudies.fullTextStatus,
+    })
+    .from(reviewStudies)
+    .where(
+      and(
+        eq(reviewStudies.id, studyId),
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+        eq(reviewStudies.reviewId, review.id),
+      ),
+    );
+  if (!study) return { message: "Study not found in this review." };
+
+  const limit = await rateLimit("upload", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
+  if (!limit.ok) return { message: limit.message };
+
+  const rawFile = formData.get("file");
+  if (!(rawFile instanceof File) || rawFile.size === 0) {
+    return { message: "Choose a PDF file to upload." };
+  }
+  if (rawFile.size > MAX_PDF_BYTES) {
+    return { message: "PDF files must be 20 MB or smaller." };
+  }
+
+  const bytes = new Uint8Array(await rawFile.arrayBuffer());
+  const isPdf = PDF_MAGIC.every((b, idx) => bytes[idx] === b);
+  if (!isPdf) {
+    return { message: "Only valid PDF files are accepted." };
+  }
+
+  const cleanName = `${safeFileName(rawFile.name)}.pdf`;
+  const key = `${tenantStudyPdfPrefix(ctx.tenant.id, review.id)}${study.id}-${Date.now().toString(36)}-${cleanName}`;
+  await saveFile(key, bytes, "application/pdf");
+
+  if (study.pdfFilePath && study.pdfFilePath !== key) {
+    await deleteFile(study.pdfFilePath);
+  }
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(reviewStudies)
+      .set({
+        pdfFileName: rawFile.name.slice(0, 200),
+        pdfFilePath: key,
+        pdfUploadedById: ctx.user.id,
+        pdfUploadedAt: new Date(),
+        ...(study.fullTextStatus === "unknown" || study.fullTextStatus === "sought"
+          ? { fullTextStatus: "retrieved" as const }
+          : {}),
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(reviewStudies.id, study.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+          eq(reviewStudies.reviewId, review.id),
+        ),
+      );
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `uploaded PDF for ${study.paperCode}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshTracker(ctx.basePath, review.id);
+  return { success: `Uploaded PDF for ${study.paperCode}` };
+}
+
+export async function deleteStudyPdf(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const studyId = String(formData.get("studyId") ?? "");
+
+  const [study] = await db
+    .select({
+      id: reviewStudies.id,
+      paperCode: reviewStudies.paperCode,
+      pdfFilePath: reviewStudies.pdfFilePath,
+      pdfUploadedById: reviewStudies.pdfUploadedById,
+    })
+    .from(reviewStudies)
+    .where(
+      and(
+        eq(reviewStudies.id, studyId),
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+        eq(reviewStudies.reviewId, review.id),
+      ),
+    );
+  if (!study) return { message: "Study not found." };
+  if (study.pdfUploadedById !== ctx.user.id && !access.canManage) {
+    return denyAccess(ctx.user, "delete study pdf", ctx.tenant.id);
+  }
+
+  if (study.pdfFilePath) await deleteFile(study.pdfFilePath);
+
+  await db
+    .update(reviewStudies)
+    .set({
+      pdfFileName: null,
+      pdfFilePath: null,
+      pdfUploadedById: null,
+      pdfUploadedAt: null,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(reviewStudies.id, study.id),
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+        eq(reviewStudies.reviewId, review.id),
+      ),
+    );
+
+  refreshTracker(ctx.basePath, review.id);
+  return { success: `Removed PDF for ${study.paperCode}` };
 }

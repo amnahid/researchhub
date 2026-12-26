@@ -12,6 +12,10 @@ export function tenantLogoPrefix(tenantId: string) {
   return `tenants/${tenantId}/settings/`;
 }
 
+export function tenantStudyPdfPrefix(tenantId: string, reviewId: string) {
+  return `tenants/${tenantId}/reviews/${reviewId}/studies/`;
+}
+
 // "My Paper (final).PDF" → "my-paper-final", safe to use in a file name
 export function safeFileName(name: string) {
   return (

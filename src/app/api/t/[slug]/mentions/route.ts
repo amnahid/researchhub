@@ -20,7 +20,17 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/me
   const params = new URL(req.url).searchParams;
   const taskId = params.get("taskId")?.slice(0, 100);
   const submissionId = params.get("submissionId")?.slice(0, 100);
-  const target = taskId ? { taskId } : submissionId ? { submissionId } : null;
+  const reviewId = params.get("reviewId")?.slice(0, 100);
+  const reviewStudyId = params.get("reviewStudyId")?.slice(0, 100);
+  const target = taskId
+    ? { taskId }
+    : submissionId
+      ? { submissionId }
+      : reviewId
+        ? { reviewId }
+        : reviewStudyId
+          ? { reviewStudyId }
+          : null;
   const access = target && (await getTenantCommentTargetAccess(ctx, target));
   if (!access?.canView) return Response.json({ error: "Not found" }, { status: 404 });
 

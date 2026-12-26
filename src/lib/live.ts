@@ -95,7 +95,7 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
   if (kind === "review") {
     const access = await getTenantReviewAccess(scope, id);
     if (!access?.canView) return null;
-    const [[row], [st], [vt], [ext], [gp], [er], [qa], [tx], [tv]] = await Promise.all([
+    const [[row], [st], [vt], [ext], [gp], [er], [qa], [tx], [tv], [cm]] = await Promise.all([
       db
         .select({ n: count(), at: max(activityLogs.createdAt) })
         .from(activityLogs)
@@ -138,6 +138,10 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
         .select({ n: count(), at: max(reviewTargetVenues.updatedAt) })
         .from(reviewTargetVenues)
         .where(and(eq(reviewTargetVenues.tenantId, scope.tenantId), eq(reviewTargetVenues.reviewId, id))),
+      db
+        .select({ n: count(), at: max(comments.createdAt) })
+        .from(comments)
+        .where(eq(comments.reviewId, id)),
     ]);
     const { review } = access;
     return hash([
@@ -163,6 +167,8 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
       tx.at,
       tv.n,
       tv.at,
+      cm.n,
+      cm.at,
     ]);
   }
 

@@ -67,6 +67,8 @@ async function clearAllTables() {
   await db.delete(s.rateLimits);
   await db.delete(s.activityLogs);
   await db.delete(s.notifications);
+  await db.delete(s.commentMentions);
+  await db.delete(s.comments);
   await db.delete(s.submissionReferences);
   await db.delete(s.projectReferences);
   await db.delete(s.reviewTargetVenues);
@@ -92,8 +94,6 @@ async function clearAllTables() {
   await db.delete(s.taskChecklistItems);
   await db.delete(s.pushOutbox);
   await db.delete(s.pushSubscriptions);
-  await db.delete(s.commentMentions);
-  await db.delete(s.comments);
   await db.delete(s.reviewDecisions);
   await db.delete(s.manuscriptVersions);
   await db.delete(s.submissionAuthors);
@@ -896,6 +896,7 @@ describe("5. Additional DAL helper & edge-case coverage", () => {
 });
 
 
+
 describe("6. Systematic Literature Review (SLR) multi-tenant DAL isolation", () => {
   before(async () => {
     await clearAllTables();
@@ -1013,6 +1014,7 @@ describe("6. Systematic Literature Review (SLR) multi-tenant DAL isolation", () 
     }
   });
 });
+
 
 
 describe("7. SLR Phase 2 parsers, deduplication, PRISMA 2020, Cohen's kappa & cross-tenant refs", () => {
@@ -1196,6 +1198,7 @@ describe("7. SLR Phase 2 parsers, deduplication, PRISMA 2020, Cohen's kappa & cr
   });
 });
 
+
 describe("8. SLR Phase 3 extraction templates, cell formatting, gap corroboration, CSV safety & tenant isolation", () => {
   it("validates templates, slugification, NR/NA cell formatting, gap corroboration & CSV formula escaping", async () => {
     const extMod = await import("../../src/lib/extraction-templates");
@@ -1372,6 +1375,7 @@ describe("8. SLR Phase 3 extraction templates, cell formatting, gap corroboratio
     }
   });
 });
+
 
 describe("9. Platform tenancy mode toggles (single-tenant & self-serve)", () => {
   before(async () => {
@@ -1701,6 +1705,126 @@ describe("10. SLR Phase 4 quality appraisal, comparability guardrails, taxonomy,
     });
     const fp2 = await live.tenantFingerprints(scope1, ["review:p4-rev1"]);
     assert.notEqual(fp2["review:p4-rev1"], fp1["review:p4-rev1"]);
+
+    const checkClient = createClient({ url: TEST_DB_URL, timeout: 5000 });
+    try {
+      const fk = await checkClient.execute("PRAGMA foreign_key_check;");
+      assert.equal(fk.rows.length, 0, `FK violations found: ${JSON.stringify(fk.rows)}`);
+    } finally {
+      checkClient.close();
+    }
+  });
+});
+
+describe("11. SLR Phase 5 study PDF prefix, OpenAlex mock/SSRF guards, review comments & live fingerprints", () => {
+  it("validates PDF storage prefix, OpenAlex SSRF/mock responses, comment target access & live bump", async () => {
+    const oa = await import("../../src/lib/openalex");
+    const prevMode = process.env.OPENALEX_MODE;
+    process.env.OPENALEX_MODE = "mock";
+    try {
+      assert.equal(uploads.tenantStudyPdfPrefix("t1", "rev1"), "tenants/t1/reviews/rev1/studies/");
+
+      const badUrl = await oa.fetchOpenAlexCitations("http://169.254.169.254/latest", "backward");
+      assert.equal(badUrl.ok, false);
+      const badDoi = await oa.fetchOpenAlexCitations("not-a-doi", "forward");
+      assert.equal(badDoi.ok, false);
+
+      const back = await oa.fetchOpenAlexCitations("10.1109/TRO.2018.2853729", "backward");
+      assert.equal(back.ok, true);
+      if (back.ok) {
+        assert.equal(back.records.length, 2);
+        assert.ok(back.records.every((r) => r.title && r.doi && r.abstract));
+      }
+
+      const fwd = await oa.fetchOpenAlexCitations("10.1109/TRO.2018.2853729", "forward");
+      assert.equal(fwd.ok, true);
+      if (fwd.ok) {
+        assert.equal(fwd.records.length, 2);
+        assert.ok(fwd.records.every((r) => r.title && r.doi && r.abstract));
+      }
+
+      assert.equal(oa.reconstructAbstract({ Hello: [0], world: [1] }), "Hello world");
+    } finally {
+      if (prevMode === undefined) delete process.env.OPENALEX_MODE;
+      else process.env.OPENALEX_MODE = prevMode;
+    }
+
+    await clearAllTables();
+    await db.insert(s.tenants).values([
+      { id: "p5-t1", slug: "p5-one", name: "P5 One", status: "active" },
+      { id: "p5-t2", slug: "p5-two", name: "P5 Two", status: "active" },
+    ]);
+    await db.insert(s.users).values([
+      { id: "p5-admin", name: "Admin", email: "a@p5.test", passwordHash: "h" },
+      { id: "p5-sup", name: "Sup", email: "s@p5.test", passwordHash: "h" },
+      { id: "p5-mem", name: "Member", email: "m@p5.test", passwordHash: "h" },
+      { id: "p5-out", name: "Outsider", email: "o@p5.test", passwordHash: "h" },
+      { id: "p5-other", name: "OtherTenant", email: "x@p5.test", passwordHash: "h" },
+    ]);
+    await db.insert(s.tenantMemberships).values([
+      { tenantId: "p5-t1", userId: "p5-admin", role: "admin" },
+      { tenantId: "p5-t1", userId: "p5-sup", role: "supervisor" },
+      { tenantId: "p5-t1", userId: "p5-mem", role: "researcher" },
+      { tenantId: "p5-t1", userId: "p5-out", role: "researcher" },
+      { tenantId: "p5-t2", userId: "p5-other", role: "admin" },
+    ]);
+    await db.insert(s.researchGroups).values([
+      { id: "p5-g1", tenantId: "p5-t1", name: "G1", supervisorId: "p5-sup" },
+      { id: "p5-g2", tenantId: "p5-t2", name: "G2", supervisorId: "p5-other" },
+    ]);
+    await db.insert(s.groupMembers).values([
+      { groupId: "p5-g1", userId: "p5-sup", role: "lead" },
+      { groupId: "p5-g1", userId: "p5-mem", role: "member" },
+    ]);
+    await db.insert(s.libraryReferences).values([
+      { id: "p5-ref1", tenantId: "p5-t1", groupId: "p5-g1", citationKey: "k1", title: "Seed Study" },
+    ]);
+    await db.insert(s.literatureReviews).values([
+      { id: "p5-rev1", tenantId: "p5-t1", groupId: "p5-g1", title: "P5 Review", topic: "Topic", createdById: "p5-mem" },
+    ]);
+    await db.insert(s.reviewStudies).values([
+      { id: "p5-st1", tenantId: "p5-t1", reviewId: "p5-rev1", referenceId: "p5-ref1", paperCode: "P001" },
+    ]);
+
+    const adminScope = { tenantId: "p5-t1", tenantSlug: "p5-one", userId: "p5-admin", role: "admin" as const };
+    const supScope = { tenantId: "p5-t1", tenantSlug: "p5-one", userId: "p5-sup", role: "supervisor" as const };
+    const memScope = { tenantId: "p5-t1", tenantSlug: "p5-one", userId: "p5-mem", role: "researcher" as const };
+    const outScope = { tenantId: "p5-t1", tenantSlug: "p5-one", userId: "p5-out", role: "researcher" as const };
+    const foreignScope = { tenantId: "p5-t2", tenantSlug: "p5-two", userId: "p5-other", role: "admin" as const };
+
+    // Review comment target access
+    const memRev = await comments.getTenantCommentTargetAccess(memScope, { reviewId: "p5-rev1" });
+    assert.equal(memRev?.canView, true);
+    assert.equal(memRev?.canModerate, false);
+    assert.equal(memRev?.entityType, "review");
+
+    const supRev = await comments.getTenantCommentTargetAccess(supScope, { reviewId: "p5-rev1" });
+    assert.equal(supRev?.canModerate, true);
+    const adminRev = await comments.getTenantCommentTargetAccess(adminScope, { reviewId: "p5-rev1" });
+    assert.equal(adminRev?.canModerate, true);
+
+    const outRev = await comments.getTenantCommentTargetAccess(outScope, { reviewId: "p5-rev1" });
+    assert.equal(outRev?.canView, false);
+    assert.equal(await comments.getTenantCommentTargetAccess(foreignScope, { reviewId: "p5-rev1" }), undefined);
+
+    // Study comment target access
+    const memSt = await comments.getTenantCommentTargetAccess(memScope, { reviewStudyId: "p5-st1" });
+    assert.equal(memSt?.canView, true);
+    assert.equal(memSt?.canModerate, false);
+    assert.equal((await comments.getTenantCommentTargetAccess(supScope, { reviewStudyId: "p5-st1" }))?.canModerate, true);
+    assert.equal((await comments.getTenantCommentTargetAccess(outScope, { reviewStudyId: "p5-st1" }))?.canView, false);
+    assert.equal(await comments.getTenantCommentTargetAccess(foreignScope, { reviewStudyId: "p5-st1" }), undefined);
+
+    // Live fingerprint bump on review comment
+    const fpBefore = await live.tenantFingerprints(memScope, ["review:p5-rev1"]);
+    await db.insert(s.comments).values({
+      id: "p5-c1",
+      reviewId: "p5-rev1",
+      authorId: "p5-mem",
+      body: "Check protocol notes",
+    });
+    const fpAfter = await live.tenantFingerprints(memScope, ["review:p5-rev1"]);
+    assert.notEqual(fpAfter["review:p5-rev1"], fpBefore["review:p5-rev1"]);
 
     const checkClient = createClient({ url: TEST_DB_URL, timeout: 5000 });
     try {

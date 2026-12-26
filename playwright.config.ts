@@ -26,6 +26,7 @@ export const TEST_SERVICE_ENV = {
   VAPID_PUBLIC_KEY: "BDbUtNq9HFm9njw_L0LXcyFEO8Yb6xbqebQDbawE6sfUiIoRF2nNgVBSkQvnFYnJWRK8xNjih3jOfT9GfxMwMG0",
   CRON_SECRET: "test-cron-secret",
   CROSSREF_MODE: "mock", // "Add by DOI" answers from a small built-in list
+  OPENALEX_MODE: "mock", // OpenAlex citation snowballing answers from offline mocks
 };
 
 export default defineConfig({

@@ -4,12 +4,13 @@ import { db } from "@/db";
 import * as s from "@/db/schema";
 import { getTenantPendingGroupInvites } from "@/lib/groups";
 import { SUBMISSION_STATUS_LABEL } from "@/lib/pipeline";
+import { evaluateDualBlindStage } from "@/lib/prisma";
 import { tenantActivityPerDay, tenantCompletedPerWeek } from "@/lib/stats";
 import { STATUS_LABEL } from "@/lib/task-rules";
 import { requireTenantAccess, type TenantContext } from "@/lib/tenant";
 import { ActivityFeed } from "@/components/activity-feed";
 import { BarChart, DonutChart, LineChart, Sparkline } from "@/components/charts";
-import { Card, DeadlineLabel, PageHeader, PROJECT_STATUS_LABEL, SubmissionStatusBadge } from "@/components/ui";
+import { Card, DeadlineLabel, PageHeader, PROJECT_STATUS_LABEL, ReviewPhaseBadge, SubmissionStatusBadge } from "@/components/ui";
 
 export const metadata = { title: "Dashboard" };
 
@@ -149,7 +150,7 @@ async function SupervisorDashboard({ ctx }: { ctx: TenantContext }) {
     .orderBy(asc(s.researchGroups.name));
   const groupIds = myGroups.map((g) => g.id);
 
-  const [inReview, awaitingApproval, taskCounts, myProjects, papers, completed] = await Promise.all([
+  const [inReview, awaitingApproval, taskCounts, myProjects, papers, completed, groupReviews, pendingDualStudies, dualVotes] = await Promise.all([
     groupIds.length
       ? db
           .select({ id: s.tasks.id, title: s.tasks.title, project: s.projects.title, assignee: s.users.name })
@@ -181,15 +182,70 @@ async function SupervisorDashboard({ ctx }: { ctx: TenantContext }) {
       : [],
     papersPerStage(tenantId, groupIds),
     tenantCompletedPerWeek(tenantId, { groupIds }),
+    groupIds.length
+      ? db
+          .select({
+            id: s.literatureReviews.id,
+            title: s.literatureReviews.title,
+            phase: s.literatureReviews.phase,
+            screeningMode: s.literatureReviews.screeningMode,
+            topicApprovedAt: s.literatureReviews.topicApprovedAt,
+          })
+          .from(s.literatureReviews)
+          .where(and(eq(s.literatureReviews.tenantId, tenantId), inArray(s.literatureReviews.groupId, groupIds)))
+          .orderBy(desc(s.literatureReviews.updatedAt))
+      : [],
+    groupIds.length
+      ? db
+          .select({
+            id: s.reviewStudies.id,
+            reviewId: s.reviewStudies.reviewId,
+            screeningStage: s.reviewStudies.screeningStage,
+          })
+          .from(s.reviewStudies)
+          .innerJoin(s.literatureReviews, eq(s.reviewStudies.reviewId, s.literatureReviews.id))
+          .where(
+            and(
+              eq(s.reviewStudies.tenantId, tenantId),
+              inArray(s.literatureReviews.groupId, groupIds),
+              eq(s.literatureReviews.screeningMode, "dual_blind"),
+              eq(s.reviewStudies.pool, "formal"),
+              eq(s.reviewStudies.finalDecision, "pending"),
+            ),
+          )
+      : [],
+    groupIds.length
+      ? db
+          .select({
+            studyId: s.reviewScreeningVotes.studyId,
+            stage: s.reviewScreeningVotes.stage,
+            reviewerId: s.reviewScreeningVotes.reviewerId,
+            vote: s.reviewScreeningVotes.vote,
+          })
+          .from(s.reviewScreeningVotes)
+          .innerJoin(s.literatureReviews, eq(s.reviewScreeningVotes.reviewId, s.literatureReviews.id))
+          .where(and(eq(s.reviewScreeningVotes.tenantId, tenantId), inArray(s.literatureReviews.groupId, groupIds)))
+      : [],
   ]);
+  const conflictsByReview = new Map<string, number>();
+  for (const st of pendingDualStudies) {
+    const sv = dualVotes.filter((v) => v.studyId === st.id && v.stage === st.screeningStage);
+    if (sv.length >= 2 && evaluateDualBlindStage(sv).status === "conflict") {
+      conflictsByReview.set(st.reviewId, (conflictsByReview.get(st.reviewId) ?? 0) + 1);
+    }
+  }
+  const slrAttentionCount = groupReviews.filter(
+    (r) => !r.topicApprovedAt || (conflictsByReview.get(r.id) ?? 0) > 0,
+  ).length;
   const countOf = new Map(taskCounts.map((r) => [`${r.projectId}:${r.status}`, r.n]));
 
   return (
     <>
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <Stat label="Groups you lead" value={myGroups.length} />
         <Stat label="Tasks to review" value={inReview.length} highlight={inReview.length > 0} />
         <Stat label="Papers to approve" value={awaitingApproval.length} highlight={awaitingApproval.length > 0} />
+        <Stat label="SLR reviews" value={groupReviews.length} highlight={slrAttentionCount > 0} />
       </div>
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
         <ListCard title="Tasks waiting for your review" empty="Nothing to review right now.">
@@ -212,6 +268,41 @@ async function SupervisorDashboard({ ctx }: { ctx: TenantContext }) {
               </Link>
             </li>
           ))}
+        </ListCard>
+      </div>
+      <div className="mt-6">
+        <ListCard title="Systematic reviews needing attention" empty="All reviews are on track.">
+          {groupReviews.map((r) => {
+            const conflicts = conflictsByReview.get(r.id) ?? 0;
+            return (
+              <li key={r.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div className="min-w-0 flex-1">
+                  <Link href={`${ctx.basePath}/reviews/${r.id}`} className="text-sm font-medium text-slate-900 hover:text-indigo-700">
+                    {r.title}
+                  </Link>
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <ReviewPhaseBadge phase={r.phase} />
+                    {!r.topicApprovedAt && (
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-800">
+                        Topic awaiting approval
+                      </span>
+                    )}
+                    {conflicts > 0 && (
+                      <Link
+                        href={`${ctx.basePath}/reviews/${r.id}/screening?view=conflicts`}
+                        className="rounded-full bg-rose-100 px-2 py-0.5 font-medium text-rose-700 hover:underline"
+                      >
+                        {conflicts} screening conflict{conflicts === 1 ? "" : "s"}
+                      </Link>
+                    )}
+                  </div>
+                </div>
+                <Link href={`${ctx.basePath}/reviews/${r.id}`} className="text-xs font-medium text-indigo-600 hover:text-indigo-700">
+                  Open →
+                </Link>
+              </li>
+            );
+          })}
         </ListCard>
       </div>
 
@@ -382,7 +473,37 @@ async function ResearcherDashboard({ ctx }: { ctx: TenantContext }) {
           ))}
         </ListCard>
       </div>
+      <div className="mt-6">
+        <ResearcherReviewsCard ctx={ctx} groupIds={memberships.map((m) => m.groupId)} />
+      </div>
     </>
+  );
+}
+
+async function ResearcherReviewsCard({ ctx, groupIds }: { ctx: TenantContext; groupIds: string[] }) {
+  const rows = groupIds.length
+    ? await db
+        .select({
+          id: s.literatureReviews.id,
+          title: s.literatureReviews.title,
+          phase: s.literatureReviews.phase,
+        })
+        .from(s.literatureReviews)
+        .where(and(eq(s.literatureReviews.tenantId, ctx.tenant.id), inArray(s.literatureReviews.groupId, groupIds)))
+        .orderBy(desc(s.literatureReviews.updatedAt))
+        .limit(5)
+    : [];
+  return (
+    <ListCard title="Your systematic reviews" empty="No systematic reviews in your groups yet.">
+      {rows.map((r) => (
+        <li key={r.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+          <Link href={`${ctx.basePath}/reviews/${r.id}`} className="min-w-0 text-sm font-medium text-slate-900 hover:text-indigo-700">
+            {r.title}
+          </Link>
+          <ReviewPhaseBadge phase={r.phase} />
+        </li>
+      ))}
+    </ListCard>
   );
 }
 

@@ -19,8 +19,10 @@ import { Button, Card, FormMessage, cn } from "@/components/ui";
 import {
   addExtractionField,
   applyExtractionTemplate,
+  deleteStudyPdf,
   saveStudyExtractionBatch,
   updateStudyReadingAndGaps,
+  uploadStudyPdf,
 } from "./actions";
 
 export type FieldRow = {
@@ -76,6 +78,8 @@ export type StudyDetail = {
   potentialGap: string | null;
   supportingPapersNote: string | null;
   rqIds: string[];
+  pdfFileName: string | null;
+  pdfUploadedById: string | null;
 };
 
 export function SchemaManagerDetails({
@@ -295,6 +299,8 @@ export function AddExtractionFieldForm({
 export function StudyFourPassReader({
   tenantSlug,
   reviewId,
+  currentUserId,
+  canManage,
   closeHref,
   study,
   otherStudies,
@@ -304,6 +310,8 @@ export function StudyFourPassReader({
 }: {
   tenantSlug: string;
   reviewId: string;
+  currentUserId: string;
+  canManage: boolean;
   closeHref: string;
   study: StudyDetail;
   otherStudies: StudyOption[];
@@ -312,6 +320,24 @@ export function StudyFourPassReader({
   values: ExtractionValueRow[];
 }) {
   const toast = useToast();
+  const [pdfState, pdfAction, pdfPending] = useActionState(
+    async (prev: Parameters<typeof uploadStudyPdf>[0], fd: FormData) => {
+      const res = await uploadStudyPdf(prev, fd);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) toast.success(res.success);
+      return res;
+    },
+    undefined,
+  );
+  const [delPdfState, delPdfAction, delPdfPending] = useActionState(
+    async (_prev: unknown, fd: FormData) => {
+      const res = await deleteStudyPdf(fd);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) toast.success(res.success);
+      return res;
+    },
+    undefined,
+  );
   const [activePass, setActivePass] = useState<1 | 2 | 3 | 4>(
     (Math.min(4, Math.max(1, study.passCompleted + 1)) as 1 | 2 | 3 | 4) || 1,
   );
@@ -421,6 +447,54 @@ export function StudyFourPassReader({
 
       <div className="mt-3 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
         <strong>Focus ({passMeta.sections}):</strong> {passMeta.tip}
+      </div>
+
+      {/* Private Study PDF Upload & Download (Phase 5) */}
+      <div className="mt-4 rounded-md border border-slate-200 bg-slate-50/60 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-semibold text-slate-800">Private study PDF</div>
+          {study.pdfFileName && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <a
+                href={`/api/t/${tenantSlug}/reviews/${reviewId}/studies/${study.id}/pdf`}
+                download
+                className="rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700 hover:bg-indigo-100"
+              >
+                Download PDF ({study.pdfFileName})
+              </a>
+              {(canManage || study.pdfUploadedById === currentUserId) && (
+                <form action={delPdfAction}>
+                  <input type="hidden" name="tenantSlug" value={tenantSlug} />
+                  <input type="hidden" name="reviewId" value={reviewId} />
+                  <input type="hidden" name="studyId" value={study.id} />
+                  <Button type="submit" variant="ghost" disabled={delPdfPending} className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50">
+                    Remove PDF
+                  </Button>
+                </form>
+              )}
+            </div>
+          )}
+        </div>
+        <FormMessage error={pdfState?.message ?? delPdfState?.message} />
+        <form action={pdfAction} className="mt-2 flex flex-wrap items-center gap-2">
+          <input type="hidden" name="tenantSlug" value={tenantSlug} />
+          <input type="hidden" name="reviewId" value={reviewId} />
+          <input type="hidden" name="studyId" value={study.id} />
+          <label htmlFor={`study-pdf-file-${study.id}`} className="sr-only">
+            Upload PDF for {study.paperCode}
+          </label>
+          <input
+            id={`study-pdf-file-${study.id}`}
+            type="file"
+            name="file"
+            accept="application/pdf"
+            required
+            className="text-xs text-slate-700 file:mr-2 file:rounded file:border-0 file:bg-slate-200 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 hover:file:bg-slate-300"
+          />
+          <Button type="submit" variant="secondary" disabled={pdfPending} className="px-3 py-1 text-xs">
+            {pdfPending ? "Uploading..." : study.pdfFileName ? "Replace PDF" : "Upload PDF"}
+          </Button>
+        </form>
       </div>
 
       {activePass === 3 && (

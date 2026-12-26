@@ -143,6 +143,8 @@ export async function seedDatabase(options: SeedOptions = {}) {
     await tx.delete(s.rateLimits);
     await tx.delete(s.activityLogs);
     await tx.delete(s.notifications);
+    await tx.delete(s.commentMentions);
+    await tx.delete(s.comments);
     await tx.delete(s.submissionReferences);
     await tx.delete(s.projectReferences);
     await tx.delete(s.reviewTargetVenues);
@@ -168,8 +170,6 @@ export async function seedDatabase(options: SeedOptions = {}) {
     await tx.delete(s.taskChecklistItems);
     await tx.delete(s.pushOutbox);
     await tx.delete(s.pushSubscriptions);
-    await tx.delete(s.commentMentions);
-    await tx.delete(s.comments);
     await tx.delete(s.reviewDecisions);
     await tx.delete(s.manuscriptVersions);
     await tx.delete(s.submissionAuthors);
@@ -1199,6 +1199,20 @@ export async function seedDatabase(options: SeedOptions = {}) {
         createdById: kamal.id,
       },
     ]);
+
+    // Phase 5 seeded review comment with @mention
+    const [reviewMentionComment] = await tx
+      .insert(s.comments)
+      .values({
+        reviewId: uavReview.id,
+        authorId: kamal.id,
+        body: `@[Arif Hasan] please verify energy reporting columns for P001 before locking the protocol.`,
+      })
+      .returning();
+    await tx.insert(s.commentMentions).values({
+      commentId: reviewMentionComment.id,
+      userId: arif.id,
+    });
   });
 
   log("\n✅ Done! Sample logins (password for all: password123):");

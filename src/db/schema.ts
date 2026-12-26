@@ -664,7 +664,7 @@ export const reviewDecisions = sqliteTable("review_decisions", {
 // 5. COLLABORATION: COMMENTS, NOTIFICATIONS, ACTIVITY LOG
 // =============================================================
 
-// Feedback thread. A comment belongs to EITHER a task OR a submission.
+// Feedback thread. A comment belongs to a task, submission, review, or review study.
 export const comments = sqliteTable(
   "comments",
   {
@@ -676,10 +676,21 @@ export const comments = sqliteTable(
     submissionId: text("submission_id").references(() => submissions.id, {
       onDelete: "cascade",
     }),
+    reviewId: text("review_id").references(() => literatureReviews.id, {
+      onDelete: "cascade",
+    }),
+    reviewStudyId: text("review_study_id").references(() => reviewStudies.id, {
+      onDelete: "cascade",
+    }),
     body: text("body").notNull(),
     createdAt: createdAt(),
   },
-  (t) => [index("comments_task_idx").on(t.taskId), index("comments_submission_idx").on(t.submissionId)],
+  (t) => [
+    index("comments_task_idx").on(t.taskId),
+    index("comments_submission_idx").on(t.submissionId),
+    index("comments_review_idx").on(t.reviewId),
+    index("comments_review_study_idx").on(t.reviewStudyId),
+  ],
 );
 
 export const notifications = sqliteTable(
@@ -1205,6 +1216,11 @@ export const reviewStudies = sqliteTable(
     debateEvidence: text("debate_evidence"),
     potentialGap: text("potential_gap"),
     supportingPapersNote: text("supporting_papers_note"),
+    // Phase 5: private study PDF upload (tenant-namespaced storage key)
+    pdfFileName: text("pdf_file_name"),
+    pdfFilePath: text("pdf_file_path"),
+    pdfUploadedById: text("pdf_uploaded_by_id").references(() => users.id, { onDelete: "set null" }),
+    pdfUploadedAt: integer("pdf_uploaded_at", { mode: "timestamp" }),
     addedById: text("added_by_id").references(() => users.id, { onDelete: "set null" }),
     createdAt: createdAt(),
     updatedAt: integer("updated_at", { mode: "timestamp" })
@@ -1742,6 +1758,14 @@ export const commentsRelations = relations(comments, ({ one }) => ({
     fields: [comments.submissionId],
     references: [submissions.id],
   }),
+  review: one(literatureReviews, {
+    fields: [comments.reviewId],
+    references: [literatureReviews.id],
+  }),
+  reviewStudy: one(reviewStudies, {
+    fields: [comments.reviewStudyId],
+    references: [reviewStudies.id],
+  }),
 }));
 
 export const notificationsRelations = relations(notifications, ({ one }) => ({
@@ -1777,6 +1801,7 @@ export const literatureReviewsRelations = relations(literatureReviews, ({ one, m
   taxonomyNodes: many(reviewTaxonomyNodes),
   studyTaxonomy: many(reviewStudyTaxonomy),
   targetVenues: many(reviewTargetVenues),
+  comments: many(comments),
 }));
 
 export const reviewQuestionsRelations = relations(reviewQuestions, ({ one }) => ({
@@ -1817,6 +1842,7 @@ export const reviewStudiesRelations = relations(reviewStudies, ({ one, many }) =
   gapLinks: many(reviewGapLinks),
   qualityAssessments: many(reviewQualityAssessments),
   taxonomyLinks: many(reviewStudyTaxonomy),
+  comments: many(comments),
 }));
 
 export const reviewScreeningVotesRelations = relations(reviewScreeningVotes, ({ one }) => ({

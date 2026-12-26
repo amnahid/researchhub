@@ -92,7 +92,7 @@ export async function addComment(_prev: FormState, formData: FormData): Promise<
     );
   });
 
-  revalidatePath(access.link);
+  revalidatePath(access.link.split("?")[0]);
   if (access.projectId) revalidatePath(`${ctx.basePath}/projects/${access.projectId}`);
   return { success: "Comment posted" };
 }
@@ -107,11 +107,15 @@ export async function deleteComment(formData: FormData) {
     ? { taskId: comment.taskId }
     : comment.submissionId
       ? { submissionId: comment.submissionId }
-      : undefined;
+      : comment.reviewId
+        ? { reviewId: comment.reviewId }
+        : comment.reviewStudyId
+          ? { reviewStudyId: comment.reviewStudyId }
+          : undefined;
   const access = target && (await getTenantCommentTargetAccess(ctx, target));
   const allowed = access?.canView && (comment.authorId === ctx.user.id || access.canModerate);
   if (!access || !allowed) return denyAccess(ctx.user, "delete comment", ctx.tenant.id);
 
   await db.delete(comments).where(eq(comments.id, comment.id));
-  revalidatePath(access.link);
+  revalidatePath(access.link.split("?")[0]);
 }

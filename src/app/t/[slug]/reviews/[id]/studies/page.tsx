@@ -30,6 +30,7 @@ import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
+import { CommentThread } from "@/components/comments/comment-thread";
 import { Button, Card, EmptyState, FilterLinks, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
 import { deleteExtractionField } from "./actions";
@@ -49,7 +50,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group } = access;
+  const { review, group, canManage } = access;
   const sp = await props.searchParams;
   const sheetParam = textParam(sp.sheet);
   const activeSheet = ["inventory", "extraction", "gaps"].includes(sheetParam) ? sheetParam : "inventory";
@@ -83,6 +84,8 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
         potentialGap: reviewStudies.potentialGap,
         supportingPapersNote: reviewStudies.supportingPapersNote,
         rqIds: reviewStudies.rqIds,
+        pdfFileName: reviewStudies.pdfFileName,
+        pdfUploadedById: reviewStudies.pdfUploadedById,
         title: libraryReferences.title,
         authors: libraryReferences.authors,
         year: libraryReferences.year,
@@ -233,29 +236,34 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
 
         {/* Progressive 4-Pass Reading & Extraction Drawer (inline when ?study= selected) */}
         {selectedStudy && (
-          <StudyFourPassReader
-            key={selectedStudy.id}
-            tenantSlug={ctx.tenant.slug}
-            reviewId={review.id}
-            closeHref={buildHref({ study: null })}
-            study={selectedStudy}
-            otherStudies={studies
-              .filter((s) => s.id !== selectedStudy.id)
-              .map((s) => ({ id: s.id, paperCode: s.paperCode, title: s.title }))}
-            researchQuestions={rqs.map((q) => ({ id: q.id, code: q.code, question: q.question }))}
-            fields={fields}
-            values={values
-              .filter((v) => v.studyId === selectedStudy.id)
-              .map((v) => ({
-                fieldId: v.fieldId,
-                status: v.status,
-                value: v.value,
-                unit: v.unit,
-                conditionNote: v.conditionNote,
-                sourceLocation: v.sourceLocation,
-                isPilot: v.isPilot,
-              }))}
-          />
+          <div className="space-y-4">
+            <StudyFourPassReader
+              key={selectedStudy.id}
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              currentUserId={ctx.user.id}
+              canManage={canManage}
+              closeHref={buildHref({ study: null })}
+              study={selectedStudy}
+              otherStudies={studies
+                .filter((s) => s.id !== selectedStudy.id)
+                .map((s) => ({ id: s.id, paperCode: s.paperCode, title: s.title }))}
+              researchQuestions={rqs.map((q) => ({ id: q.id, code: q.code, question: q.question }))}
+              fields={fields}
+              values={values
+                .filter((v) => v.studyId === selectedStudy.id)
+                .map((v) => ({
+                  fieldId: v.fieldId,
+                  status: v.status,
+                  value: v.value,
+                  unit: v.unit,
+                  conditionNote: v.conditionNote,
+                  sourceLocation: v.sourceLocation,
+                  isPilot: v.isPilot,
+                }))}
+            />
+            <CommentThread ctx={ctx} target={{ reviewStudyId: selectedStudy.id }} />
+          </div>
         )}
 
         {/* Extraction Schema Manager on Sheet 2 */}
@@ -340,9 +348,21 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                   {filteredStudies.map((s) => (
                     <tr key={s.id} className={selectedStudyId === s.id ? "bg-indigo-50/40" : "hover:bg-slate-50/60"}>
                       <td className="px-3 py-2.5 whitespace-nowrap">
-                        <code className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700">
-                          {s.paperCode}
-                        </code>
+                        <div className="flex items-center gap-1.5">
+                          <code className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700">
+                            {s.paperCode}
+                          </code>
+                          {s.pdfFileName && (
+                            <a
+                              href={`/api/t/${ctx.tenant.slug}/reviews/${review.id}/studies/${s.id}/pdf`}
+                              download
+                              title={`Download ${s.pdfFileName}`}
+                              className="rounded bg-indigo-50 px-1 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                            >
+                              PDF
+                            </a>
+                          )}
+                        </div>
                       </td>
                       <td className="max-w-xs px-3 py-2.5">
                         <div className="font-medium text-slate-900">{s.title}</div>
