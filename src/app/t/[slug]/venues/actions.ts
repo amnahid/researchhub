@@ -1,7 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { redirect } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { and, count, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
@@ -82,7 +82,13 @@ export async function updateVenue(_prev: FormState, formData: FormData): Promise
   const slug = String(formData.get("tenantSlug") ?? "");
   const ctx = await requireTenantRole(slug, "admin", "supervisor");
   const id = String(formData.get("venueId") ?? "");
-  const parsed = parseVenue(formData, ctx.tenant.venueTypes);
+  const [existing] = await db
+    .select({ id: venues.id, type: venues.type })
+    .from(venues)
+    .where(and(eq(venues.id, id), eq(venues.tenantId, ctx.tenant.id)));
+  if (!existing) notFound();
+  const allowedTypes = [...new Set([...ctx.tenant.venueTypes, existing.type])];
+  const parsed = parseVenue(formData, allowedTypes);
   if (!parsed.ok) return parsed.state;
   await db
     .update(venues)

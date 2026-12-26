@@ -11,7 +11,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { REFERENCE_TYPES, libraryReferences, projectReferences, submissionReferences } from "@/db/schema";
@@ -307,6 +307,27 @@ export async function deleteReference(formData: FormData): Promise<FormState> {
     .where(and(eq(libraryReferences.id, access.ref.id), eq(libraryReferences.tenantId, ctx.tenant.id)));
   refresh(ctx.basePath, access.group.id);
   return { success: `Deleted "${access.ref.citationKey}"` };
+}
+
+export async function bulkDeleteReferences(formData: FormData): Promise<FormState> {
+  const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
+  const access = await getTenantLibraryAccess(ctx, String(formData.get("groupId") ?? ""));
+  if (!access) return { message: "That library doesn't exist." };
+  if (!access.canManage) return denyAccess(ctx.user, "bulk delete references", ctx.tenant.id);
+  const ids = [...new Set(formData.getAll("id").map(String).filter(Boolean))].slice(0, 500);
+  if (ids.length === 0) return { message: "Select at least one reference first." };
+  const deleted = await db
+    .delete(libraryReferences)
+    .where(
+      and(
+        eq(libraryReferences.tenantId, ctx.tenant.id),
+        eq(libraryReferences.groupId, access.group.id),
+        inArray(libraryReferences.id, ids),
+      ),
+    )
+    .returning({ id: libraryReferences.id });
+  refresh(ctx.basePath, access.group.id);
+  return { success: `Deleted ${deleted.length} reference${deleted.length === 1 ? "" : "s"}` };
 }
 
 // ---------------- ATTACH TO A PROJECT OR PAPER ----------------

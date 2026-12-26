@@ -16,9 +16,12 @@ export const metadata = { title: "New project" };
 
 export default async function NewProjectPage(props: PageProps<"/t/[slug]/projects/new">) {
   const { slug } = await props.params;
+  const searchParams = await props.searchParams;
   const ctx = await requireTenantAccess(slug);
   const groups = await managedTenantGroups(ctx);
   if (groups.length === 0) redirect(`${ctx.basePath}/forbidden`);
+  const requestedGroup = typeof searchParams.group === "string" ? searchParams.group : undefined;
+  const initialGroupId = groups.some((g) => g.id === requestedGroup) ? requestedGroup : undefined;
 
   // Active tenant members of every group this user manages
   const members = await db
@@ -57,6 +60,7 @@ export default async function NewProjectPage(props: PageProps<"/t/[slug]/project
           mode="create"
           tenantSlug={ctx.tenant.slug}
           groups={options}
+          initialGroupId={initialGroupId}
           currentUserId={ctx.user.id}
           areas={ctx.tenant.researchAreas}
         />

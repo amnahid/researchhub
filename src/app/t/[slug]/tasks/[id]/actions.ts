@@ -121,6 +121,30 @@ export async function moveChecklistItem(
   return {};
 }
 
+export async function updateChecklistItemText(
+  tenantSlug: string,
+  itemId: string,
+  rawText: string,
+): Promise<{ error?: string }> {
+  const loaded = await loadItem(tenantSlug, itemId);
+  if (!loaded?.canView) return { error: "That item doesn't exist any more." };
+  if (!loaded.canEditChecklist) {
+    await logSecurityEvent({
+      tenantId: loaded.ctx.tenant.id,
+      type: "permission_denied",
+      userId: loaded.ctx.user.id,
+      email: loaded.ctx.user.email,
+      detail: "edit checklist item",
+    });
+    return { error: "You can't change this checklist." };
+  }
+  const text = ItemText.safeParse(rawText);
+  if (!text.success) return { error: text.error.issues[0].message };
+  await db.update(taskChecklistItems).set({ text: text.data }).where(eq(taskChecklistItems.id, loaded.item.id));
+  refresh(loaded.ctx.basePath, loaded.task.id, loaded.task.projectId);
+  return {};
+}
+
 export async function deleteChecklistItem(tenantSlug: string, itemId: string): Promise<{ error?: string }> {
   const loaded = await loadItem(tenantSlug, itemId);
   if (!loaded?.canView) return { error: "That item doesn't exist any more." };
@@ -251,10 +275,27 @@ export async function deleteAttachment(formData: FormData): Promise<FormState> {
   if (!loaded.canManage && file.uploadedById !== ctx.user.id) {
     return denyAccess(ctx.user, "delete task attachment", ctx.tenant.id);
   }
-  const removed = await db
-    .delete(taskAttachments)
-    .where(and(eq(taskAttachments.id, file.id), eq(taskAttachments.taskId, loaded.task.id)))
-    .returning({ id: taskAttachments.id });
+  const removed = await db.transaction(async (tx) => {
+    const deleted = await tx
+      .delete(taskAttachments)
+      .where(and(eq(taskAttachments.id, file.id), eq(taskAttachments.taskId, loaded.task.id)))
+      .returning({ id: taskAttachments.id });
+    if (deleted.length) {
+      await logActivity(
+        {
+          tenantId: ctx.tenant.id,
+          actorId: ctx.user.id,
+          action: `removed attachment "${file.fileName}" from task "${loaded.task.title}"`,
+          entityType: "task",
+          entityId: loaded.task.id,
+          groupId: loaded.project.groupId,
+          projectId: loaded.project.id,
+        },
+        tx,
+      );
+    }
+    return deleted;
+  });
   if (removed.length) await deleteFile(file.filePath);
   refresh(ctx.basePath, loaded.task.id, loaded.task.projectId);
   return { success: `"${file.fileName}" deleted` };

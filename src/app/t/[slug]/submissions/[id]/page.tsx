@@ -14,13 +14,18 @@ import { ACTION_LABEL, DECISION_LABEL, availableActions, waitingActions, type Su
 import { usesBlob } from "@/lib/storage";
 import { getPipelineState, getTenantSubmissionAccess } from "@/lib/submissions";
 import { CommentThread } from "@/components/comments/comment-thread";
+import { ActionForm } from "@/components/action-form";
 import { AttachedReferences } from "@/components/attached-references";
+import { ConfirmButton } from "@/components/confirm-button";
 import { LiveRefresh } from "@/components/live";
 import { Card, DeadlineLabel, EmptyState, SubmissionStatusBadge, cn, formatDate, textLinkClass } from "@/components/ui";
+import { deleteSubmission } from "../actions";
 import { loadGroupChoices, loadVenueChoices } from "../load-choices";
 import { SubmissionForm } from "../submission-form";
+import { DecisionControls } from "./decision-controls";
 import { PipelineActionButton } from "./pipeline-action";
 import { UploadForm } from "./upload-form";
+import { VersionControls } from "./version-controls";
 
 export const metadata = { title: "Submission" };
 
@@ -48,6 +53,7 @@ export default async function SubmissionPage(props: PageProps<"/t/[slug]/submiss
         fileName: manuscriptVersions.fileName,
         note: manuscriptVersions.note,
         createdAt: manuscriptVersions.createdAt,
+        uploadedById: manuscriptVersions.uploadedById,
         uploader: users.name,
       })
       .from(manuscriptVersions)
@@ -70,7 +76,10 @@ export default async function SubmissionPage(props: PageProps<"/t/[slug]/submiss
   const actor = { isAuthor, isManager };
   const actions = availableActions(state, actor);
   const waiting = waitingActions(state, actor);
-  const editable = canEdit && (submission.status === "drafting" || submission.status === "revision");
+  const editable =
+    (canEdit && (submission.status === "drafting" || submission.status === "internal_review" || submission.status === "revision")) ||
+    isManager;
+  const canDeleteSubmission = isManager || (submission.correspondingAuthorId === ctx.user.id && submission.status === "drafting");
   const [choices, venueChoices] = editable
     ? await Promise.all([loadGroupChoices(ctx.tenant.id, [group.id]), loadVenueChoices(ctx.tenant.id)])
     : [[], []];
@@ -124,6 +133,11 @@ export default async function SubmissionPage(props: PageProps<"/t/[slug]/submiss
                 ))}
               </ul>
             )}
+            {submission.status === "internal_review" && !submission.venueId && editable && (
+              <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800 ring-1 ring-amber-200 ring-inset">
+                Choose a venue in Edit details before marking this paper as submitted.
+              </p>
+            )}
           </Card>
 
           <Card>
@@ -134,22 +148,38 @@ export default async function SubmissionPage(props: PageProps<"/t/[slug]/submiss
               </div>
             ) : (
               <ul className="mt-1 divide-y divide-slate-100">
-                {versions.map((v) => (
-                  <li key={v.id} className="flex flex-wrap items-center justify-between gap-3 py-3" aria-label={`Version ${v.version}`}>
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-slate-900">
-                        v{v.version} · <span className="break-all">{v.fileName}</span>
+                {versions.map((v) => {
+                  const canEditNote = canEdit && submission.status !== "published";
+                  const canDeleteVersion =
+                    canEditNote &&
+                    (isManager || v.uploadedById === ctx.user.id) &&
+                    (versions.length > 1 || submission.status === "drafting");
+                  return (
+                    <li key={v.id} className="flex flex-wrap items-center justify-between gap-3 py-3" aria-label={`Version ${v.version}`}>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-medium text-slate-900">
+                          v{v.version} · <span className="break-all">{v.fileName}</span>
+                        </div>
+                        <div className="text-xs text-slate-500">
+                          {v.uploader} · <time title={fullDateTime(v.createdAt)}>{formatDate(v.createdAt)}</time>
+                          {v.note && <> · {v.note}</>}
+                        </div>
+                        <VersionControls
+                          tenantSlug={ctx.tenant.slug}
+                          submissionId={submission.id}
+                          versionId={v.id}
+                          version={v.version}
+                          note={v.note}
+                          canEditNote={canEditNote}
+                          canDelete={canDeleteVersion}
+                        />
                       </div>
-                      <div className="text-xs text-slate-500">
-                        {v.uploader} · <time title={fullDateTime(v.createdAt)}>{formatDate(v.createdAt)}</time>
-                        {v.note && <> · {v.note}</>}
-                      </div>
-                    </div>
-                    <a href={`/api/t/${ctx.tenant.slug}/files/${v.id}`} className="text-sm font-medium text-indigo-600 hover:text-indigo-700">
-                      Download
-                    </a>
-                  </li>
-                ))}
+                      <a href={`/api/t/${ctx.tenant.slug}/files/${v.id}`} className="text-sm font-medium text-indigo-600 hover:text-indigo-700">
+                        Download
+                      </a>
+                    </li>
+                  );
+                })}
               </ul>
             )}
             {canEdit && submission.status !== "published" && (
@@ -175,11 +205,29 @@ export default async function SubmissionPage(props: PageProps<"/t/[slug]/submiss
               <ul className="mt-1 divide-y divide-slate-100">
                 {decisions.map((d) => (
                   <li key={d.id} className="py-3" aria-label={`Round ${d.round}`}>
-                    <div className="text-sm font-medium text-slate-900">
-                      Round {d.round}: {DECISION_LABEL[d.decision]}
-                      <span className="ml-2 text-xs font-normal text-slate-500">{formatDate(d.receivedAt)}</span>
+                    <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-900">
+                      <span>
+                        Round {d.round}: {DECISION_LABEL[d.decision]}
+                      </span>
+                      {(d.latestVersion ?? 0) > 0 && (
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
+                          v{d.latestVersion}
+                        </span>
+                      )}
+                      <span className="text-xs font-normal text-slate-500">{formatDate(d.receivedAt)}</span>
                     </div>
                     {d.reviewerComments && <p className="mt-1 text-sm whitespace-pre-line text-slate-700">{d.reviewerComments}</p>}
+                    <DecisionControls
+                      tenantSlug={ctx.tenant.slug}
+                      submissionId={submission.id}
+                      decisionId={d.id}
+                      round={d.round}
+                      decision={d.decision}
+                      reviewerComments={d.reviewerComments}
+                      receivedAt={d.receivedAt}
+                      canEdit={canEdit}
+                      canDelete={isManager}
+                    />
                   </li>
                 ))}
               </ul>
@@ -256,7 +304,7 @@ export default async function SubmissionPage(props: PageProps<"/t/[slug]/submiss
 
           {editable && (
             <Card>
-              <details>
+              <details open={submission.status === "internal_review" && !submission.venueId}>
                 <summary className="cursor-pointer font-semibold text-slate-900">Edit details</summary>
                 <div className="mt-4">
                   <SubmissionForm
@@ -269,6 +317,20 @@ export default async function SubmissionPage(props: PageProps<"/t/[slug]/submiss
                   />
                 </div>
               </details>
+            </Card>
+          )}
+
+          {canDeleteSubmission && (
+            <Card className="border-rose-200">
+              <h2 className="font-semibold text-slate-900">Delete submission</h2>
+              <p className="mt-1 text-sm text-slate-600">Removes this paper, all uploaded manuscript versions, and review decisions.</p>
+              <ActionForm action={deleteSubmission} className="mt-3">
+                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                <input type="hidden" name="submissionId" value={submission.id} />
+                <ConfirmButton variant="danger" message={`Delete "${submission.title}" and all its files? This can't be undone.`}>
+                  Delete submission
+                </ConfirmButton>
+              </ActionForm>
             </Card>
           )}
         </div>

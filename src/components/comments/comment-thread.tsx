@@ -15,6 +15,7 @@ import { Card, EmptyState, RoleBadge } from "@/components/ui";
 import { ActionForm } from "@/components/action-form";
 import { deleteComment } from "./actions";
 import { CommentForm } from "./comment-form";
+import { CommentBodyEditor } from "./edit-comment-form";
 
 export async function CommentThread({ ctx, target }: { ctx: TenantContext; target: CommentTarget }) {
   const access = await getTenantCommentTargetAccess(ctx, target);
@@ -86,7 +87,14 @@ export async function CommentThread({ ctx, target }: { ctx: TenantContext; targe
                   </ActionForm>
                 )}
               </div>
-              <div className="mt-1 text-sm text-slate-700">{renderComment(c.body, mentionsFor(c.id))}</div>
+              <CommentBodyEditor
+                tenantSlug={ctx.tenant.slug}
+                commentId={c.id}
+                body={c.body}
+                canEdit={c.authorId === ctx.user.id}
+              >
+                <div className="mt-1 text-sm text-slate-700">{renderComment(c.body, mentionsFor(c.id))}</div>
+              </CommentBodyEditor>
             </li>
           ))}
         </ul>

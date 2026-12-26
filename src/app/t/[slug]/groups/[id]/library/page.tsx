@@ -20,9 +20,10 @@ import { ConfirmButton } from "@/components/confirm-button";
 import { Dialog } from "@/components/dialog";
 import { ReferenceList } from "@/components/reference-list";
 import { SearchBox } from "@/components/search-box";
-import { Button, Card, PageHeader } from "@/components/ui";
+import { Card, PageHeader } from "@/components/ui";
 import { deleteReference } from "./actions";
 import { CopyKeyButton, DoiForm, ImportForm, ReferenceForm } from "./library-forms";
+import { LibrarySelectionBar } from "./library-selection-bar";
 
 export const metadata = { title: "Reference library" };
 
@@ -84,19 +85,13 @@ export default async function GroupLibraryPage(props: PageProps<"/t/[slug]/group
             <SearchBox label="Search the library" placeholder="Title, author, key or DOI" />
           </div>
           {/* The checkboxes in the list belong to this form (form="export-form") */}
-          <form id="export-form" action={exportUrl} method="get" className="flex flex-wrap gap-2">
-            <input type="hidden" name="group" value={group.id} />
-            <Button type="submit" variant="secondary" className="px-3 py-1.5">
-              Export selected (.bib)
-            </Button>
-            <a
-              href={`${exportUrl}?group=${group.id}`}
-              className="inline-flex items-center rounded-md px-3 py-1.5 text-sm font-medium text-indigo-600 hover:bg-indigo-50"
-              download
-            >
-              Export all
-            </a>
-          </form>
+          <LibrarySelectionBar
+            tenantSlug={ctx.tenant.slug}
+            groupId={group.id}
+            exportUrl={exportUrl}
+            totalCount={refs.length}
+            canManage={canManage}
+          />
         </div>
         <ReferenceList
           refs={refs}
@@ -119,7 +114,7 @@ export default async function GroupLibraryPage(props: PageProps<"/t/[slug]/group
                       <ConfirmButton
                         variant="ghost"
                         className="px-1.5 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
-                        message={`Delete "${r.citationKey}"? It's also removed from projects and papers.`}
+                        message={`Delete "${r.citationKey}"? It's also removed from projects, papers, and linked systematic review studies.`}
                       >
                         Delete
                       </ConfirmButton>

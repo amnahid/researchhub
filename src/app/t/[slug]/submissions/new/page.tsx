@@ -18,17 +18,23 @@ export const metadata = { title: "New submission" };
 export default async function NewSubmissionPage(props: PageProps<"/t/[slug]/submissions/new">) {
   const { slug } = await props.params;
   const ctx = await requireTenantAccess(slug);
-  const memberships = await db
-    .select({ groupId: groupMembers.groupId })
-    .from(groupMembers)
-    .innerJoin(researchGroups, eq(groupMembers.groupId, researchGroups.id))
-    .where(and(eq(groupMembers.userId, ctx.user.id), eq(researchGroups.tenantId, ctx.tenant.id)));
-  if (memberships.length === 0) redirect(`${ctx.basePath}/forbidden`);
+  const allowedGroups =
+    ctx.membership.role === "admin"
+      ? await db
+          .select({ groupId: researchGroups.id })
+          .from(researchGroups)
+          .where(eq(researchGroups.tenantId, ctx.tenant.id))
+      : await db
+          .select({ groupId: groupMembers.groupId })
+          .from(groupMembers)
+          .innerJoin(researchGroups, eq(groupMembers.groupId, researchGroups.id))
+          .where(and(eq(groupMembers.userId, ctx.user.id), eq(researchGroups.tenantId, ctx.tenant.id)));
+  if (allowedGroups.length === 0) redirect(`${ctx.basePath}/forbidden`);
 
   const [groups, venues] = await Promise.all([
     loadGroupChoices(
       ctx.tenant.id,
-      memberships.map((m) => m.groupId),
+      allowedGroups.map((m) => m.groupId),
     ),
     loadVenueChoices(ctx.tenant.id),
   ]);

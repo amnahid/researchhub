@@ -18,6 +18,7 @@ import {
   projects,
   researchGroups,
   submissions,
+  tenantMemberships,
   users,
 } from "@/db/schema";
 import { requireTenantAccess, requireTenantRole } from "@/lib/tenant";
@@ -161,9 +162,176 @@ export async function cancelInvite(formData: FormData) {
   refreshGroupPages(ctx.basePath, group.id);
 }
 
-// ---------------- REMOVE A MEMBER ----------------
+// ---------------- ADD AN EXISTING WORKSPACE MEMBER ----------------
 
 const MemberSchema = z.object({ userId: z.string().min(1).max(100) });
+
+export async function addGroupMember(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, group } = await loadManagedGroup(formData);
+  const parsed = MemberSchema.safeParse({ userId: formData.get("userId") });
+  if (!parsed.success) return { errors: { userId: ["Choose a workspace member"] } };
+  const { userId } = parsed.data;
+
+  const [candidate] = await db
+    .select({ id: users.id, name: users.name, email: users.email })
+    .from(tenantMemberships)
+    .innerJoin(users, eq(tenantMemberships.userId, users.id))
+    .where(
+      and(
+        eq(tenantMemberships.tenantId, ctx.tenant.id),
+        eq(tenantMemberships.userId, userId),
+        eq(tenantMemberships.disabled, false),
+        eq(users.disabled, false),
+      ),
+    );
+  if (!candidate) return { errors: { userId: ["Choose an active member of this workspace"] } };
+
+  const [existing] = await db
+    .select({ userId: groupMembers.userId })
+    .from(groupMembers)
+    .where(and(eq(groupMembers.groupId, group.id), eq(groupMembers.userId, userId)));
+  if (existing) return { errors: { userId: ["This person is already in the group"] } };
+
+  await db.transaction(async (tx) => {
+    await tx.insert(groupMembers).values({ groupId: group.id, userId, role: "member" });
+    await tx
+      .delete(groupInvites)
+      .where(
+        and(
+          eq(groupInvites.tenantId, ctx.tenant.id),
+          eq(groupInvites.groupId, group.id),
+          eq(groupInvites.email, candidate.email.toLowerCase()),
+          eq(groupInvites.status, "pending"),
+        ),
+      );
+    await notify(
+      {
+        tenantId: ctx.tenant.id,
+        tenantName: ctx.tenant.name,
+        userIds: [candidate.id],
+        message: `${ctx.user.name} added you to ${group.name}`,
+        link: `${ctx.basePath}/groups/${group.id}`,
+        actorId: ctx.user.id,
+      },
+      tx,
+    );
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `added ${candidate.name} to ${group.name}`,
+        entityType: "group",
+        entityId: group.id,
+        groupId: group.id,
+      },
+      tx,
+    );
+  });
+
+  refreshGroupPages(ctx.basePath, group.id);
+  return { success: `Added ${candidate.name} to ${group.name}` };
+}
+
+// ---------------- UPDATE GROUP MEMBER ROLE ----------------
+
+const RoleSchema = z.object({
+  userId: z.string().min(1).max(100),
+  role: z.enum(["lead", "member"]),
+});
+
+export async function updateGroupMemberRole(formData: FormData): Promise<FormState> {
+  const { ctx, group } = await loadManagedGroup(formData);
+  const parsed = RoleSchema.safeParse({
+    userId: formData.get("userId"),
+    role: formData.get("role"),
+  });
+  if (!parsed.success) return { message: "Invalid member role." };
+  const { userId, role } = parsed.data;
+  if (userId === group.supervisorId) {
+    return { message: "Change the group supervisor in Edit group instead." };
+  }
+
+  const [member] = await db
+    .select({ name: users.name, role: groupMembers.role })
+    .from(groupMembers)
+    .innerJoin(users, eq(groupMembers.userId, users.id))
+    .where(and(eq(groupMembers.groupId, group.id), eq(groupMembers.userId, userId)));
+  if (!member) return { message: "Member not found." };
+  if (member.role === role) return { success: "Role unchanged" };
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(groupMembers)
+      .set({ role })
+      .where(and(eq(groupMembers.groupId, group.id), eq(groupMembers.userId, userId)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `set ${member.name}'s role to ${role} in ${group.name}`,
+        entityType: "group",
+        entityId: group.id,
+        groupId: group.id,
+      },
+      tx,
+    );
+  });
+
+  refreshGroupPages(ctx.basePath, group.id);
+  return { success: `${member.name} is now a group ${role === "lead" ? "co-lead" : "member"}` };
+}
+
+// ---------------- LEAVE GROUP (SELF) ----------------
+
+export async function leaveGroup(formData: FormData): Promise<FormState> {
+  const slug = String(formData.get("tenantSlug") ?? "");
+  const ctx = await requireTenantAccess(slug);
+  const groupId = String(formData.get("groupId") ?? "");
+  const group = await getTenantGroup(ctx.tenant.id, groupId);
+  if (!group) notFound();
+  if (ctx.user.id === group.supervisorId) {
+    return { message: "The group supervisor can't leave the group." };
+  }
+
+  const [member] = await db
+    .select({ userId: groupMembers.userId })
+    .from(groupMembers)
+    .where(and(eq(groupMembers.groupId, group.id), eq(groupMembers.userId, ctx.user.id)));
+  if (!member) return { message: "You aren't a member of this group." };
+
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(groupMembers)
+      .where(and(eq(groupMembers.groupId, group.id), eq(groupMembers.userId, ctx.user.id)));
+    const groupProjects = await tx
+      .select({ id: projects.id })
+      .from(projects)
+      .where(and(eq(projects.tenantId, ctx.tenant.id), eq(projects.groupId, group.id)));
+    await removeFromProjects(
+      tx,
+      ctx.user.id,
+      groupProjects.map((p) => p.id),
+    );
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `left group ${group.name}`,
+        entityType: "group",
+        entityId: group.id,
+        groupId: group.id,
+      },
+      tx,
+    );
+  });
+
+  refreshGroupPages(ctx.basePath, group.id);
+  revalidatePath(`${ctx.basePath}/projects`, "layout");
+  revalidatePath(`${ctx.basePath}/tasks`, "layout");
+  redirect(`${ctx.basePath}/groups`);
+}
+
+// ---------------- REMOVE A MEMBER ----------------
 
 export async function removeMember(formData: FormData) {
   const { ctx, group } = await loadManagedGroup(formData);
@@ -171,7 +339,7 @@ export async function removeMember(formData: FormData) {
   if (!parsed.success) return;
   const { userId } = parsed.data;
 
-  // The supervisor (lead) can't be removed; an admin changes the supervisor instead
+  // The supervisor can't be removed; an admin changes the supervisor instead
   if (userId === group.supervisorId) return;
 
   const [member] = await db
@@ -179,7 +347,7 @@ export async function removeMember(formData: FormData) {
     .from(groupMembers)
     .innerJoin(users, eq(groupMembers.userId, users.id))
     .where(and(eq(groupMembers.groupId, group.id), eq(groupMembers.userId, userId)));
-  if (!member || member.role === "lead") return;
+  if (!member) return;
 
   await db.transaction(async (tx) => {
     await tx.delete(groupMembers).where(and(eq(groupMembers.groupId, group.id), eq(groupMembers.userId, userId)));
@@ -255,7 +423,7 @@ export async function updateGroup(_prev: FormState, formData: FormData): Promise
       await tx
         .update(groupMembers)
         .set({ role: "member" })
-        .where(and(eq(groupMembers.groupId, group.id), eq(groupMembers.role, "lead")));
+        .where(and(eq(groupMembers.groupId, group.id), eq(groupMembers.userId, group.supervisorId)));
       await tx
         .insert(groupMembers)
         .values({ groupId: group.id, userId: newSupervisorId, role: "lead" })

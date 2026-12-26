@@ -10,7 +10,7 @@ import { createProject, updateProject } from "./actions";
 type GroupOption = { id: string; name: string; supervisorId: string; members: { id: string; name: string }[] };
 
 type Props =
-  | { mode: "create"; tenantSlug: string; groups: GroupOption[]; currentUserId: string; areas: string[] }
+  | { mode: "create"; tenantSlug: string; groups: GroupOption[]; initialGroupId?: string; currentUserId: string; areas: string[] }
   | {
       mode: "edit";
       tenantSlug: string;
@@ -39,7 +39,9 @@ export function ProjectForm(props: Props) {
   const v = state?.values;
   const p = props.mode === "edit" ? props.project : undefined;
 
-  const [groupId, setGroupId] = useState(props.mode === "create" && props.groups.length === 1 ? props.groups[0].id : "");
+  const [groupId, setGroupId] = useState(
+    props.mode === "create" ? (props.initialGroupId ?? (props.groups.length === 1 ? props.groups[0].id : "")) : "",
+  );
   const group = props.mode === "create" ? props.groups.find((g) => g.id === groupId) : undefined;
   const choosable =
     group && props.mode === "create"

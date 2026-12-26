@@ -18,6 +18,7 @@ export default async function DashboardPage({ params, searchParams }: PageProps<
   const { slug } = await params;
   const ctx = await requireTenantAccess(slug);
   const verified = (await searchParams).verified === "1";
+  const invites = await getTenantPendingGroupInvites(ctx.tenant.id, ctx.user.email);
   const greetName = ctx.membership.role === "admin" ? ctx.user.name : ctx.user.name.replace(/^Dr\.\s*/, "").split(" ")[0];
 
   return (
@@ -26,6 +27,14 @@ export default async function DashboardPage({ params, searchParams }: PageProps<
         <div role="status" className="mb-6 rounded-md bg-emerald-50 px-4 py-3 text-sm text-emerald-800 ring-1 ring-emerald-200 ring-inset">
           Your email address is verified.
         </div>
+      )}
+      {invites.length > 0 && (
+        <Link
+          href={`${ctx.basePath}/groups`}
+          className="mb-6 block rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 hover:bg-amber-100"
+        >
+          You have {invites.length} pending group invitation{invites.length === 1 ? "" : "s"}. View and answer them →
+        </Link>
       )}
       <PageHeader title={`Welcome, ${greetName}`} description={ROLE_INTRO[ctx.membership.role]} />
       {ctx.membership.role === "admin" && <AdminDashboard ctx={ctx} />}
@@ -355,7 +364,7 @@ async function SupervisorDashboard({ ctx }: { ctx: TenantContext }) {
 
 async function ResearcherDashboard({ ctx }: { ctx: TenantContext }) {
   const tenantId = ctx.tenant.id;
-  const [memberships, myTasks, invites, mySubmissions, statusCounts, completed] = await Promise.all([
+  const [memberships, myTasks, mySubmissions, statusCounts, completed] = await Promise.all([
     db
       .select({ groupId: s.groupMembers.groupId, groupName: s.researchGroups.name })
       .from(s.groupMembers)
@@ -373,7 +382,6 @@ async function ResearcherDashboard({ ctx }: { ctx: TenantContext }) {
       .innerJoin(s.projects, eq(s.tasks.projectId, s.projects.id))
       .where(and(eq(s.projects.tenantId, tenantId), eq(s.tasks.assigneeId, ctx.user.id), ne(s.tasks.status, "done")))
       .orderBy(asc(s.tasks.dueDate)),
-    getTenantPendingGroupInvites(tenantId, ctx.user.email),
     db
       .select({ id: s.submissions.id, title: s.submissions.title, status: s.submissions.status })
       .from(s.submissionAuthors)
@@ -395,14 +403,6 @@ async function ResearcherDashboard({ ctx }: { ctx: TenantContext }) {
 
   return (
     <>
-      {invites.length > 0 && (
-        <Link
-          href={`${ctx.basePath}/groups`}
-          className="mb-6 block rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 hover:bg-amber-100"
-        >
-          You have {invites.length} pending group invitation{invites.length === 1 ? "" : "s"}. View and answer them →
-        </Link>
-      )}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
         <Stat label="Your groups" value={memberships.length} />
         <Stat label="Open tasks" value={myTasks.length} />
@@ -456,7 +456,9 @@ async function ResearcherDashboard({ ctx }: { ctx: TenantContext }) {
         <ListCard title="Your groups" empty="You haven't joined a group yet.">
           {memberships.map((m) => (
             <li key={m.groupId} className="py-3 text-sm font-medium text-slate-900">
-              {m.groupName}
+              <Link href={`${ctx.basePath}/groups/${m.groupId}`} className="hover:text-indigo-700">
+                {m.groupName}
+              </Link>
             </li>
           ))}
         </ListCard>
@@ -520,7 +522,7 @@ async function UpcomingDeadlines({ ctx }: { ctx: TenantContext }) {
     <ListCard title="Upcoming deadlines" empty={`No venue deadlines in the next ${days} days.`}>
       {soon.map((v) => (
         <li key={v.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-          <Link href={`${ctx.basePath}/venues`} className="min-w-0 text-sm font-medium text-slate-900 hover:text-indigo-700">
+          <Link href={`${ctx.basePath}/venues/${v.id}`} className="min-w-0 text-sm font-medium text-slate-900 hover:text-indigo-700">
             {v.name}
           </Link>
           <span className="text-sm">

@@ -56,13 +56,20 @@ export default async function SubmissionsPage(props: PageProps<"/t/[slug]/submis
         .orderBy(desc(submissions.updatedAt))
     : [];
 
-  // Anyone in a group inside this tenant can start a paper in it
-  const [membership] = await db
-    .select({ g: groupMembers.groupId })
-    .from(groupMembers)
-    .innerJoin(researchGroups, eq(groupMembers.groupId, researchGroups.id))
-    .where(and(eq(groupMembers.userId, ctx.user.id), eq(researchGroups.tenantId, ctx.tenant.id)))
-    .limit(1);
+  // Anyone in a group inside this tenant, or a tenant admin when at least one group exists, can start a paper
+  const [allowedGroup] =
+    ctx.membership.role === "admin"
+      ? await db
+          .select({ g: researchGroups.id })
+          .from(researchGroups)
+          .where(eq(researchGroups.tenantId, ctx.tenant.id))
+          .limit(1)
+      : await db
+          .select({ g: groupMembers.groupId })
+          .from(groupMembers)
+          .innerJoin(researchGroups, eq(groupMembers.groupId, researchGroups.id))
+          .where(and(eq(groupMembers.userId, ctx.user.id), eq(researchGroups.tenantId, ctx.tenant.id)))
+          .limit(1);
 
   return (
     <>
@@ -70,7 +77,7 @@ export default async function SubmissionsPage(props: PageProps<"/t/[slug]/submis
         title="Submissions"
         description="Papers moving through internal review and on to journals and conferences."
         actions={
-          membership && (
+          allowedGroup && (
             <Link href={`${ctx.basePath}/submissions/new`} className={primaryLinkClass}>
               New submission
             </Link>

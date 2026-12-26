@@ -18,12 +18,13 @@ import {
   PROJECT_STATUSES,
   projectMembers,
   projects,
+  researchGroups,
   submissions,
   tasks,
   tenantMemberships,
   users,
 } from "@/db/schema";
-import { requireTenantAccess } from "@/lib/tenant";
+import { requireTenantAccess, requireTenantRole } from "@/lib/tenant";
 import { logActivity } from "@/lib/activity";
 import { parseDateInput } from "@/lib/dates";
 import { getTenantProjectAccess, managedTenantGroups } from "@/lib/projects";
@@ -194,6 +195,80 @@ export async function updateProject(_prev: FormState, formData: FormData): Promi
 
   refreshProjectPages(ctx.basePath, access.project.id);
   redirect(`${ctx.basePath}/projects/${access.project.id}`);
+}
+
+// ---------------- MOVE PROJECT TO ANOTHER GROUP (admin only) ----------------
+
+export async function moveProjectGroup(_prev: FormState, formData: FormData): Promise<FormState> {
+  const ctx = await requireTenantRole(String(formData.get("tenantSlug") ?? ""), "admin");
+  const projectId = String(formData.get("projectId") ?? "");
+  const targetGroupId = String(formData.get("targetGroupId") ?? "");
+
+  const [project] = await db
+    .select()
+    .from(projects)
+    .where(and(eq(projects.id, projectId), eq(projects.tenantId, ctx.tenant.id)));
+  if (!project) notFound();
+  if (!targetGroupId || targetGroupId === project.groupId) {
+    return { errors: { targetGroupId: ["Choose a different group"] } };
+  }
+
+  const [targetGroup] = await db
+    .select({ id: researchGroups.id, name: researchGroups.name, supervisorId: researchGroups.supervisorId })
+    .from(researchGroups)
+    .where(and(eq(researchGroups.id, targetGroupId), eq(researchGroups.tenantId, ctx.tenant.id)));
+  if (!targetGroup) {
+    return { errors: { targetGroupId: ["Choose a valid group in this workspace"] } };
+  }
+
+  const [linked] = await db
+    .select({ n: count() })
+    .from(submissions)
+    .where(and(eq(submissions.tenantId, ctx.tenant.id), eq(submissions.projectId, project.id)));
+  if (linked.n > 0) {
+    return { message: "Unlink or delete linked submissions before moving this project to another group." };
+  }
+
+  await db.transaction(async (tx) => {
+    const existingMembers = await tx
+      .select({ userId: projectMembers.userId })
+      .from(projectMembers)
+      .where(eq(projectMembers.projectId, project.id));
+
+    await tx
+      .update(projects)
+      .set({ groupId: targetGroup.id })
+      .where(and(eq(projects.id, project.id), eq(projects.tenantId, ctx.tenant.id)));
+
+    if (existingMembers.length) {
+      await tx
+        .insert(groupMembers)
+        .values(existingMembers.map((m) => ({ groupId: targetGroup.id, userId: m.userId, role: "member" as const })))
+        .onConflictDoNothing();
+    }
+    await tx
+      .insert(projectMembers)
+      .values({ projectId: project.id, userId: targetGroup.supervisorId })
+      .onConflictDoNothing();
+
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `moved project ${project.title} to ${targetGroup.name}`,
+        entityType: "project",
+        entityId: project.id,
+        groupId: targetGroup.id,
+        projectId: project.id,
+      },
+      tx,
+    );
+  });
+
+  revalidatePath(`${ctx.basePath}/groups/${project.groupId}`);
+  revalidatePath(`${ctx.basePath}/groups/${targetGroup.id}`);
+  refreshProjectPages(ctx.basePath, project.id);
+  return { success: `Moved project to ${targetGroup.name}` };
 }
 
 // ---------------- DELETE ----------------

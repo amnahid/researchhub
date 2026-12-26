@@ -67,6 +67,13 @@ export function PipelineActionButton({
             defaultValue={state?.values?.reviewerComments}
             errors={state?.errors?.reviewerComments}
           />
+          <Field
+            label="Date received (optional)"
+            name="receivedAt"
+            type="date"
+            defaultValue={state?.values?.receivedAt ?? ""}
+            errors={state?.errors?.receivedAt}
+          />
         </>
       )}
       {action === "mark_published" && (
