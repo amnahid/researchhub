@@ -75,6 +75,45 @@ export const REVIEW_CHECKLIST_KINDS = [
   "prisma_2020",
   "submission_package",
 ] as const;
+export const REVIEW_SEARCH_PHASES = ["exploratory", "formal"] as const;
+export const REVIEW_STUDY_POOLS = ["exploratory", "formal"] as const;
+export const REVIEW_DISCOVERY_METHODS = [
+  "database",
+  "backward_citation",
+  "forward_citation",
+  "related",
+  "manual",
+] as const;
+export const REVIEW_READING_STATUSES = [
+  "not_screened",
+  "title_screened",
+  "abstract_screened",
+  "full_text_needed",
+  "full_text_read",
+  "included",
+  "excluded",
+  "background_only",
+] as const;
+export const REVIEW_SCREENING_STAGES = ["title_abstract", "full_text"] as const;
+export const REVIEW_STUDY_DECISIONS = [
+  "pending",
+  "included",
+  "excluded_ta",
+  "excluded_ft",
+  "background_only",
+] as const;
+export const REVIEW_FULL_TEXT_STATUSES = [
+  "unknown",
+  "sought",
+  "retrieved",
+  "not_retrieved",
+] as const;
+export const REVIEW_VOTE_CHOICES = ["include", "exclude", "maybe"] as const;
+
+export type ReviewSearchConcept = {
+  concept: string;
+  synonyms: string[];
+};
 
 export type ReviewFrameworkData = {
   population?: string;
@@ -1006,6 +1045,107 @@ export const reviewChecklists = sqliteTable(
   ],
 );
 
+// Phase 2: searches, study pool, and screening votes
+export const reviewSearches = sqliteTable(
+  "review_searches",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    phase: text("phase", { enum: REVIEW_SEARCH_PHASES }).notNull().default("formal"),
+    databaseName: text("database_name").notNull(),
+    queryString: text("query_string").notNull(),
+    concepts: text("concepts", { mode: "json" }).$type<ReviewSearchConcept[]>().notNull().default([]),
+    filtersNote: text("filters_note"),
+    searchedAt: integer("searched_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+    recordsRetrieved: integer("records_retrieved").notNull().default(0),
+    duplicatesRemoved: integer("duplicates_removed").notNull().default(0),
+    pilotCheckNote: text("pilot_check_note"),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [index("review_searches_tenant_review_idx").on(t.tenantId, t.reviewId, t.searchedAt)],
+);
+
+export const reviewStudies = sqliteTable(
+  "review_studies",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    referenceId: text("reference_id")
+      .notNull()
+      .references(() => libraryReferences.id, { onDelete: "cascade" }),
+    paperCode: text("paper_code").notNull(),
+    pool: text("pool", { enum: REVIEW_STUDY_POOLS }).notNull().default("formal"),
+    sourceSearchId: text("source_search_id").references(() => reviewSearches.id, { onDelete: "set null" }),
+    discoveryMethod: text("discovery_method", { enum: REVIEW_DISCOVERY_METHODS }).notNull().default("database"),
+    seededFromStudyId: text("seeded_from_study_id"),
+    isReview: integer("is_review", { mode: "boolean" }).notNull().default(false),
+    isFoundational: integer("is_foundational", { mode: "boolean" }).notNull().default(false),
+    isPrimary: integer("is_primary", { mode: "boolean" }).notNull().default(true),
+    abstract: text("abstract"),
+    readingStatus: text("reading_status", { enum: REVIEW_READING_STATUSES }).notNull().default("not_screened"),
+    screeningStage: text("screening_stage", { enum: REVIEW_SCREENING_STAGES }).notNull().default("title_abstract"),
+    finalDecision: text("final_decision", { enum: REVIEW_STUDY_DECISIONS }).notNull().default("pending"),
+    fullTextStatus: text("full_text_status", { enum: REVIEW_FULL_TEXT_STATUSES }).notNull().default("unknown"),
+    exclusionCriterionId: text("exclusion_criterion_id").references(() => reviewCriteria.id, { onDelete: "set null" }),
+    exclusionReason: text("exclusion_reason"),
+    rqIds: text("rq_ids", { mode: "json" }).$type<string[]>().notNull().default([]),
+    addedById: text("added_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("review_studies_review_ref_idx").on(t.reviewId, t.referenceId),
+    uniqueIndex("review_studies_review_code_idx").on(t.reviewId, t.paperCode),
+    index("review_studies_tenant_review_pool_idx").on(t.tenantId, t.reviewId, t.pool, t.finalDecision),
+  ],
+);
+
+export const reviewScreeningVotes = sqliteTable(
+  "review_screening_votes",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    studyId: text("study_id")
+      .notNull()
+      .references(() => reviewStudies.id, { onDelete: "cascade" }),
+    stage: text("stage", { enum: REVIEW_SCREENING_STAGES }).notNull(),
+    reviewerId: text("reviewer_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    vote: text("vote", { enum: REVIEW_VOTE_CHOICES }).notNull(),
+    criterionId: text("criterion_id").references(() => reviewCriteria.id, { onDelete: "set null" }),
+    reason: text("reason"),
+    decidedAt: integer("decided_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("review_screening_votes_unique_idx").on(t.studyId, t.stage, t.reviewerId),
+    index("review_screening_votes_tenant_review_idx").on(t.tenantId, t.reviewId, t.stage),
+  ],
+);
+
 // =============================================================
 // RELATIONS
 // These don't change the database. They tell Drizzle how tables
@@ -1244,6 +1384,9 @@ export const literatureReviewsRelations = relations(literatureReviews, ({ one, m
   criteria: many(reviewCriteria),
   protocolChanges: many(reviewProtocolChanges),
   checklists: many(reviewChecklists),
+  searches: many(reviewSearches),
+  studies: many(reviewStudies),
+  screeningVotes: many(reviewScreeningVotes),
 }));
 
 export const reviewQuestionsRelations = relations(reviewQuestions, ({ one }) => ({
@@ -1264,6 +1407,31 @@ export const reviewChecklistsRelations = relations(reviewChecklists, ({ one }) =
   updatedBy: one(users, { fields: [reviewChecklists.updatedById], references: [users.id] }),
 }));
 
+export const reviewSearchesRelations = relations(reviewSearches, ({ one, many }) => ({
+  tenant: one(tenants, { fields: [reviewSearches.tenantId], references: [tenants.id] }),
+  review: one(literatureReviews, { fields: [reviewSearches.reviewId], references: [literatureReviews.id] }),
+  createdBy: one(users, { fields: [reviewSearches.createdById], references: [users.id] }),
+  studies: many(reviewStudies),
+}));
+
+export const reviewStudiesRelations = relations(reviewStudies, ({ one, many }) => ({
+  tenant: one(tenants, { fields: [reviewStudies.tenantId], references: [tenants.id] }),
+  review: one(literatureReviews, { fields: [reviewStudies.reviewId], references: [literatureReviews.id] }),
+  reference: one(libraryReferences, { fields: [reviewStudies.referenceId], references: [libraryReferences.id] }),
+  sourceSearch: one(reviewSearches, { fields: [reviewStudies.sourceSearchId], references: [reviewSearches.id] }),
+  exclusionCriterion: one(reviewCriteria, { fields: [reviewStudies.exclusionCriterionId], references: [reviewCriteria.id] }),
+  addedBy: one(users, { fields: [reviewStudies.addedById], references: [users.id] }),
+  votes: many(reviewScreeningVotes),
+}));
+
+export const reviewScreeningVotesRelations = relations(reviewScreeningVotes, ({ one }) => ({
+  tenant: one(tenants, { fields: [reviewScreeningVotes.tenantId], references: [tenants.id] }),
+  review: one(literatureReviews, { fields: [reviewScreeningVotes.reviewId], references: [literatureReviews.id] }),
+  study: one(reviewStudies, { fields: [reviewScreeningVotes.studyId], references: [reviewStudies.id] }),
+  reviewer: one(users, { fields: [reviewScreeningVotes.reviewerId], references: [users.id] }),
+  criterion: one(reviewCriteria, { fields: [reviewScreeningVotes.criterionId], references: [reviewCriteria.id] }),
+}));
+
 // Handy TypeScript types, e.g. `User` = one row of the users table
 export type Tenant = typeof tenants.$inferSelect;
 export type TenantMembership = typeof tenantMemberships.$inferSelect;
@@ -1280,3 +1448,6 @@ export type ReviewQuestion = typeof reviewQuestions.$inferSelect;
 export type ReviewCriterion = typeof reviewCriteria.$inferSelect;
 export type ReviewProtocolChange = typeof reviewProtocolChanges.$inferSelect;
 export type ReviewChecklistItem = typeof reviewChecklists.$inferSelect;
+export type ReviewSearch = typeof reviewSearches.$inferSelect;
+export type ReviewStudy = typeof reviewStudies.$inferSelect;
+export type ReviewScreeningVote = typeof reviewScreeningVotes.$inferSelect;

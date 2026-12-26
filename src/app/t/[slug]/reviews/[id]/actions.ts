@@ -53,6 +53,8 @@ function refreshReview(basePath: string, reviewId: string, groupId?: string) {
   revalidatePath(`${basePath}/reviews`);
   revalidatePath(`${basePath}/reviews/${reviewId}`);
   revalidatePath(`${basePath}/reviews/${reviewId}/protocol`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
   if (groupId) revalidatePath(`${basePath}/groups/${groupId}`);
 }
 

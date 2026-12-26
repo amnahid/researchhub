@@ -13,6 +13,7 @@ import { drizzle } from "drizzle-orm/libsql";
 import * as s from "./schema";
 import { removeFolder, saveFile } from "../lib/storage";
 import { DEMO_ADMIN_TOTP_SECRET } from "../lib/demo";
+import { prismaChecklistRows } from "../lib/prisma";
 import { initialChecklistRows } from "../lib/review-templates";
 import { encryptTotpSecret } from "../lib/totp";
 
@@ -141,12 +142,15 @@ export async function seedDatabase(options: SeedOptions = {}) {
     await tx.delete(s.notifications);
     await tx.delete(s.submissionReferences);
     await tx.delete(s.projectReferences);
-    await tx.delete(s.libraryReferences);
+    await tx.delete(s.reviewScreeningVotes);
+    await tx.delete(s.reviewStudies);
+    await tx.delete(s.reviewSearches);
     await tx.delete(s.reviewChecklists);
     await tx.delete(s.reviewProtocolChanges);
     await tx.delete(s.reviewCriteria);
     await tx.delete(s.reviewQuestions);
     await tx.delete(s.literatureReviews);
+    await tx.delete(s.libraryReferences);
     await tx.delete(s.taskAttachments);
     await tx.delete(s.taskChecklistItems);
     await tx.delete(s.pushOutbox);
@@ -253,11 +257,12 @@ export async function seedDatabase(options: SeedOptions = {}) {
 
     // ---------- GROUPS ----------
     log("👥 Creating research groups...");
-    const [netsec, ai, genomics] = await tx
+    const [netsec, ai, robotics, genomics] = await tx
       .insert(s.researchGroups)
       .values([
         { tenantId, name: "Network Security Lab", description: "Intrusion detection, IoT security and secure networking.", supervisorId: kamal.id },
         { tenantId, name: "Applied AI Lab", description: "NLP and machine learning for Bangla language and social good.", supervisorId: nusrat.id },
+        { tenantId, name: "Robotics & Embedded Systems", description: "Autonomous UAV navigation, visual-inertial odometry and embedded sensing.", supervisorId: kamal.id },
         { tenantId: bioTenantId, name: "Genomics Group", description: "Protein structure prediction and variant analysis.", supervisorId: bioSup.id },
       ])
       .returning();
@@ -270,6 +275,8 @@ export async function seedDatabase(options: SeedOptions = {}) {
       { groupId: ai.id, userId: sadia.id },
       { groupId: ai.id, userId: mim.id },
       { groupId: ai.id, userId: tanvir.id },
+      { groupId: robotics.id, userId: kamal.id, role: "lead" },
+      { groupId: robotics.id, userId: arif.id },
       // bio-lab
       { groupId: genomics.id, userId: bioSup.id, role: "lead" },
       { groupId: genomics.id, userId: bioRes.id },
@@ -510,7 +517,7 @@ export async function seedDatabase(options: SeedOptions = {}) {
       { taskId: reviewTask.id, text: "Normalise features", done: true, position: 1, createdById: arif.id },
       { taskId: reviewTask.id, text: "Report class distribution", done: false, position: 2, createdById: kamal.id },
     ]);
-    const [refFl, , refBert] = await tx
+    const [refFl, , refBert, refBioFold] = await tx
       .insert(s.libraryReferences)
       .values([
         { tenantId, groupId: netsec.id, citationKey: "mcmahan2017communication", entryType: "inproceedings", title: "Communication-Efficient Learning of Deep Networks from Decentralized Data", authors: "McMahan, Brendan and Moore, Eider and Ramage, Daniel and Hampson, Seth and Arcas, Blaise Aguera y", year: 2017, venue: "Proceedings of AISTATS", pages: "1273-1282", addedById: kamal.id },
@@ -568,7 +575,7 @@ export async function seedDatabase(options: SeedOptions = {}) {
         {
           id: "review-uav-vio",
           tenantId,
-          groupId: netsec.id,
+          groupId: robotics.id,
           title: "Visual-Inertial Odometry for Resource-Constrained UAV Navigation: A Systematic Review",
           topic: "Evaluating computationally efficient visual-inertial state-estimation methods for small aerial robots operating in GPS-denied environments.",
           titleStyle: "descriptive",
@@ -622,21 +629,27 @@ export async function seedDatabase(options: SeedOptions = {}) {
       ])
       .returning();
 
-    await tx.insert(s.reviewQuestions).values([
-      { reviewId: uavReview.id, code: "RQ1", question: "What VIO approaches are used for UAV autonomous navigation?", position: 0 },
-      { reviewId: uavReview.id, code: "RQ2", question: "How are localization accuracy, robustness, and efficiency evaluated?", position: 1 },
-      { reviewId: uavReview.id, code: "RQ3", question: "How are these approaches validated on real UAV platforms?", position: 2 },
-      { reviewId: bioReview.id, code: "RQ1", question: "Which benchmark datasets are most frequently used to evaluate folding models?", position: 0 },
-      { reviewId: bioReview.id, code: "RQ2", question: "How consistently is inference compute cost reported across studies?", position: 1 },
-    ]);
+    const [uavRq1, uavRq2] = await tx
+      .insert(s.reviewQuestions)
+      .values([
+        { reviewId: uavReview.id, code: "RQ1", question: "What VIO approaches are used for UAV autonomous navigation?", position: 0 },
+        { reviewId: uavReview.id, code: "RQ2", question: "How are localization accuracy, robustness, and efficiency evaluated?", position: 1 },
+        { reviewId: uavReview.id, code: "RQ3", question: "How are these approaches validated on real UAV platforms?", position: 2 },
+        { reviewId: bioReview.id, code: "RQ1", question: "Which benchmark datasets are most frequently used to evaluate folding models?", position: 0 },
+        { reviewId: bioReview.id, code: "RQ2", question: "How consistently is inference compute cost reported across studies?", position: 1 },
+      ])
+      .returning();
 
-    await tx.insert(s.reviewCriteria).values([
-      { reviewId: uavReview.id, kind: "inclusion", code: "IC1", description: "Addresses UAVs or small aerial robots using visual-inertial estimation.", position: 0 },
-      { reviewId: uavReview.id, kind: "inclusion", code: "IC2", description: "Reports quantitative localization, robustness, or computational outcomes.", position: 1 },
-      { reviewId: uavReview.id, kind: "inclusion", code: "IC3", description: "Peer-reviewed study published between 2018 and 2026.", position: 2 },
-      { reviewId: uavReview.id, kind: "exclusion", code: "EC1", description: "Exclusively addresses non-aerial robots with no aerial applicability.", position: 0 },
-      { reviewId: uavReview.id, kind: "exclusion", code: "EC2", description: "Editorials, blog posts, or non-peer-reviewed summaries.", position: 1 },
-    ]);
+    const [, , , uavEc1] = await tx
+      .insert(s.reviewCriteria)
+      .values([
+        { reviewId: uavReview.id, kind: "inclusion", code: "IC1", description: "Addresses UAVs or small aerial robots using visual-inertial estimation.", position: 0 },
+        { reviewId: uavReview.id, kind: "inclusion", code: "IC2", description: "Reports quantitative localization, robustness, or computational outcomes.", position: 1 },
+        { reviewId: uavReview.id, kind: "inclusion", code: "IC3", description: "Peer-reviewed study published between 2018 and 2026.", position: 2 },
+        { reviewId: uavReview.id, kind: "exclusion", code: "EC1", description: "Exclusively addresses non-aerial robots with no aerial applicability.", position: 0 },
+        { reviewId: uavReview.id, kind: "exclusion", code: "EC2", description: "Editorials, blog posts, or non-peer-reviewed summaries.", position: 1 },
+      ])
+      .returning();
 
     const uavChecklist = initialChecklistRows(uavReview.id).map((row) =>
       row.kind === "preliminary" && row.position < 5
@@ -645,8 +658,226 @@ export async function seedDatabase(options: SeedOptions = {}) {
     );
     await tx.insert(s.reviewChecklists).values([
       ...uavChecklist,
+      ...prismaChecklistRows(uavReview.id),
       ...initialChecklistRows(bioReview.id),
+      ...prismaChecklistRows(bioReview.id),
     ]);
+
+    // Phase 2 seeded searches, VIO library refs, studies & a dual-blind vote
+    const [uavSearchIeee, , bioSearch] = await tx
+      .insert(s.reviewSearches)
+      .values([
+        {
+          tenantId,
+          reviewId: uavReview.id,
+          phase: "formal",
+          databaseName: "IEEE Xplore",
+          queryString: '("UAV" OR "drone") AND ("visual-inertial odometry" OR "visual-inertial SLAM")',
+          concepts: [
+            { concept: "Population", synonyms: ["UAV", "drone"] },
+            { concept: "Method", synonyms: ["visual-inertial odometry", "visual-inertial SLAM"] },
+          ],
+          filtersNote: "2018–2026, English, journals and conferences",
+          searchedAt: daysFromNow(-4),
+          recordsRetrieved: 120,
+          duplicatesRemoved: 18,
+          pilotCheckNote: "Retrieved VINS-Mono and ORB-SLAM3 baseline papers.",
+          createdById: arif.id,
+        },
+        {
+          tenantId,
+          reviewId: uavReview.id,
+          phase: "formal",
+          databaseName: "Scopus",
+          queryString: 'TITLE-ABS-KEY(("UAV" OR "aerial robot") AND ("VIO" OR "visual-inertial"))',
+          filtersNote: "2018–2026, Computer Science & Engineering",
+          searchedAt: daysFromNow(-3),
+          recordsRetrieved: 95,
+          duplicatesRemoved: 24,
+          createdById: arif.id,
+        },
+        {
+          tenantId: bioTenantId,
+          reviewId: bioReview.id,
+          phase: "formal",
+          databaseName: "PubMed",
+          queryString: '("protein structure prediction") AND ("benchmark" OR "AlphaFold")',
+          searchedAt: daysFromNow(-2),
+          recordsRetrieved: 40,
+          duplicatesRemoved: 5,
+          createdById: bioRes.id,
+        },
+      ])
+      .returning();
+
+    const [refVins, refOrb, refOkvis, refBench] = await tx
+      .insert(s.libraryReferences)
+      .values([
+        {
+          tenantId,
+          groupId: robotics.id,
+          citationKey: "qin2018vinsmono",
+          entryType: "article",
+          title: "VINS-Mono: A Robust and Versatile Monocular Visual-Inertial State Estimator",
+          authors: "Qin, Tong and Li, Peiliang and Shen, Shaojie",
+          year: 2018,
+          venue: "IEEE Transactions on Robotics",
+          volume: "34",
+          pages: "1004-1020",
+          doi: "10.1109/TRO.2018.2853729",
+          addedById: arif.id,
+        },
+        {
+          tenantId,
+          groupId: robotics.id,
+          citationKey: "campos2021orbslam3",
+          entryType: "article",
+          title: "ORB-SLAM3: An Accurate Open-Source Library for Visual, Visual-Inertial, and Multimap SLAM",
+          authors: "Campos, Carlos and Elvira, Richard and Rodriguez, Juan J. Gomez and Montiel, Jose M. M. and Tardos, Juan D.",
+          year: 2021,
+          venue: "IEEE Transactions on Robotics",
+          volume: "37",
+          pages: "1874-1890",
+          doi: "10.1109/TRO.2021.3075644",
+          addedById: arif.id,
+        },
+        {
+          tenantId,
+          groupId: robotics.id,
+          citationKey: "leutenegger2015okvis",
+          entryType: "article",
+          title: "Keyframe-Based Visual-Inertial Odometry Using Nonlinear Optimization",
+          authors: "Leutenegger, Stefan and Lynen, Simon and Bosse, Michael and Siegwart, Roland and Furgale, Paul",
+          year: 2015,
+          venue: "International Journal of Robotics Research",
+          volume: "34",
+          pages: "314-334",
+          doi: "10.1177/0278364914554813",
+          addedById: kamal.id,
+        },
+        {
+          tenantId,
+          groupId: robotics.id,
+          citationKey: "delmerico2018benchmark",
+          entryType: "inproceedings",
+          title: "A Benchmark Comparison of Monocular Visual-Inertial Odometry Algorithms for Flying Robots",
+          authors: "Delmerico, Jeffrey and Scaramuzza, Davide",
+          year: 2018,
+          venue: "IEEE International Conference on Robotics and Automation",
+          pages: "2502-2509",
+          doi: "10.1109/ICRA.2018.8460664",
+          addedById: arif.id,
+        },
+      ])
+      .returning();
+
+    const [, uavP2] = await tx
+      .insert(s.reviewStudies)
+      .values([
+        {
+          tenantId,
+          reviewId: uavReview.id,
+          referenceId: refVins.id,
+          paperCode: "P001",
+          pool: "formal",
+          sourceSearchId: uavSearchIeee.id,
+          discoveryMethod: "database",
+          isPrimary: true,
+          isFoundational: true,
+          isReview: false,
+          abstract: "A tightly coupled, nonlinear optimization-based monocular visual-inertial state estimator validated on MAV flight.",
+          readingStatus: "included",
+          screeningStage: "full_text",
+          finalDecision: "included",
+          fullTextStatus: "retrieved",
+          rqIds: [uavRq1.id, uavRq2.id],
+          addedById: arif.id,
+        },
+        {
+          tenantId,
+          reviewId: uavReview.id,
+          referenceId: refOrb.id,
+          paperCode: "P002",
+          pool: "formal",
+          sourceSearchId: uavSearchIeee.id,
+          discoveryMethod: "database",
+          isPrimary: true,
+          isFoundational: true,
+          isReview: false,
+          abstract: "An accurate open-source library for visual, visual-inertial, and multimap SLAM with monocular, stereo, and RGB-D cameras.",
+          readingStatus: "not_screened",
+          screeningStage: "title_abstract",
+          finalDecision: "pending",
+          fullTextStatus: "unknown",
+          addedById: arif.id,
+        },
+        {
+          tenantId,
+          reviewId: uavReview.id,
+          referenceId: refOkvis.id,
+          paperCode: "P003",
+          pool: "formal",
+          sourceSearchId: uavSearchIeee.id,
+          discoveryMethod: "database",
+          isPrimary: true,
+          isFoundational: true,
+          isReview: false,
+          abstract: "Keyframe-based visual-inertial odometry evaluated on non-aerial platforms prior to the 2018 window.",
+          readingStatus: "excluded",
+          screeningStage: "full_text",
+          finalDecision: "excluded_ft",
+          fullTextStatus: "retrieved",
+          exclusionCriterionId: uavEc1.id,
+          exclusionReason: "Published before 2018 window and not UAV-specific.",
+          addedById: kamal.id,
+        },
+        {
+          tenantId,
+          reviewId: uavReview.id,
+          referenceId: refBench.id,
+          paperCode: "P004",
+          pool: "exploratory",
+          discoveryMethod: "related",
+          isPrimary: false,
+          isFoundational: false,
+          isReview: true,
+          abstract: "Benchmark comparison of monocular VIO algorithms on flying robots.",
+          readingStatus: "background_only",
+          screeningStage: "title_abstract",
+          finalDecision: "background_only",
+          fullTextStatus: "retrieved",
+          addedById: arif.id,
+        },
+        {
+          tenantId: bioTenantId,
+          reviewId: bioReview.id,
+          referenceId: refBioFold.id,
+          paperCode: "P001",
+          pool: "formal",
+          sourceSearchId: bioSearch.id,
+          discoveryMethod: "database",
+          isPrimary: true,
+          isFoundational: true,
+          isReview: false,
+          readingStatus: "not_screened",
+          screeningStage: "title_abstract",
+          finalDecision: "pending",
+          fullTextStatus: "unknown",
+          addedById: bioRes.id,
+        },
+      ])
+      .returning();
+
+    // Seed 1 blinded Stage 1 vote from Arif on P002 so dual-blind blinding & conflicts work immediately
+    await tx.insert(s.reviewScreeningVotes).values({
+      tenantId,
+      reviewId: uavReview.id,
+      studyId: uavP2.id,
+      stage: "title_abstract",
+      reviewerId: arif.id,
+      vote: "include",
+      reason: "Directly compares visual-inertial SLAM on aerial datasets.",
+    });
   });
 
   log("\n✅ Done! Sample logins (password for all: password123):");

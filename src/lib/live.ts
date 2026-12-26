@@ -6,7 +6,15 @@
 import "server-only";
 import { and, count, desc, eq, isNull, max, or } from "drizzle-orm";
 import { db } from "@/db";
-import { activityLogs, comments, manuscriptVersions, notifications, tasks } from "@/db/schema";
+import {
+  activityLogs,
+  comments,
+  manuscriptVersions,
+  notifications,
+  reviewScreeningVotes,
+  reviewStudies,
+  tasks,
+} from "@/db/schema";
 import { canViewTenantGroup } from "./groups";
 import { getTenantProjectAccess } from "./projects";
 import { getTenantReviewAccess } from "./reviews";
@@ -81,16 +89,26 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
   if (kind === "review") {
     const access = await getTenantReviewAccess(scope, id);
     if (!access?.canView) return null;
-    const [row] = await db
-      .select({ n: count(), at: max(activityLogs.createdAt) })
-      .from(activityLogs)
-      .where(
-        and(
-          eq(activityLogs.tenantId, scope.tenantId),
-          eq(activityLogs.entityType, "review"),
-          eq(activityLogs.entityId, id),
+    const [[row], [st], [vt]] = await Promise.all([
+      db
+        .select({ n: count(), at: max(activityLogs.createdAt) })
+        .from(activityLogs)
+        .where(
+          and(
+            eq(activityLogs.tenantId, scope.tenantId),
+            eq(activityLogs.entityType, "review"),
+            eq(activityLogs.entityId, id),
+          ),
         ),
-      );
+      db
+        .select({ n: count(), at: max(reviewStudies.updatedAt) })
+        .from(reviewStudies)
+        .where(and(eq(reviewStudies.tenantId, scope.tenantId), eq(reviewStudies.reviewId, id))),
+      db
+        .select({ n: count(), at: max(reviewScreeningVotes.decidedAt) })
+        .from(reviewScreeningVotes)
+        .where(and(eq(reviewScreeningVotes.tenantId, scope.tenantId), eq(reviewScreeningVotes.reviewId, id))),
+    ]);
     const { review } = access;
     return hash([
       review.updatedAt,
@@ -99,6 +117,10 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
       review.topicApprovedAt,
       row.n,
       row.at,
+      st.n,
+      st.at,
+      vt.n,
+      vt.at,
     ]);
   }
 

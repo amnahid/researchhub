@@ -18,6 +18,7 @@ import {
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
+import { prismaChecklistRows } from "@/lib/prisma";
 import { initialChecklistRows } from "@/lib/review-templates";
 import { getTenantReviewAccess, reviewableTenantGroups } from "@/lib/reviews";
 import { denyAccess } from "@/lib/security-log";
@@ -90,7 +91,10 @@ export async function createReview(_prev: FormState, formData: FormData): Promis
       })
       .returning({ id: literatureReviews.id });
 
-    await tx.insert(reviewChecklists).values(initialChecklistRows(created.id));
+    await tx
+      .insert(reviewChecklists)
+      .values([...initialChecklistRows(created.id), ...prismaChecklistRows(created.id)])
+      .onConflictDoNothing();
 
     await logActivity(
       {

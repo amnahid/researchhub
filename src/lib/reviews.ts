@@ -9,12 +9,14 @@
 
 import "server-only";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
-import { db } from "@/db";
+import { db, type DbOrTx } from "@/db";
 import {
   groupMembers,
+  libraryReferences,
   literatureReviews,
   projects,
   researchGroups,
+  reviewStudies,
   submissions,
 } from "@/db/schema";
 import { viewableTenantGroupIds } from "./projects";
@@ -160,4 +162,46 @@ export async function validateReviewSubmissionLink(
     .from(submissions)
     .where(and(eq(submissions.id, submissionId), eq(submissions.tenantId, tenantId), eq(submissions.groupId, groupId)));
   return !!row;
+}
+
+// Verify a linked library reference belongs to the exact same tenant AND group
+export async function validateReviewReferenceLink(
+  tenantId: string,
+  groupId: string,
+  referenceId: string,
+  database: DbOrTx = db,
+): Promise<boolean> {
+  const [row] = await database
+    .select({ id: libraryReferences.id })
+    .from(libraryReferences)
+    .where(
+      and(
+        eq(libraryReferences.id, referenceId),
+        eq(libraryReferences.tenantId, tenantId),
+        eq(libraryReferences.groupId, groupId),
+      ),
+    );
+  return !!row;
+}
+
+// Allocate sequential paper codes (P001, P002, ...) inside a review
+export async function nextPaperCodes(
+  reviewId: string,
+  countNeeded: number,
+  database: DbOrTx = db,
+): Promise<string[]> {
+  if (countNeeded <= 0) return [];
+  const rows = await database
+    .select({ paperCode: reviewStudies.paperCode })
+    .from(reviewStudies)
+    .where(eq(reviewStudies.reviewId, reviewId));
+  let maxNum = 0;
+  for (const r of rows) {
+    const m = /^P(\d+)$/i.exec(r.paperCode);
+    if (m) {
+      const n = Number.parseInt(m[1], 10);
+      if (n > maxNum) maxNum = n;
+    }
+  }
+  return Array.from({ length: countNeeded }, (_, i) => `P${String(maxNum + i + 1).padStart(3, "0")}`);
 }

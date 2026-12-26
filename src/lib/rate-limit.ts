@@ -54,6 +54,9 @@ export const LIMITS = {
   // Multi-tenant workspaces
   createTenant: { max: 3, windowMs: 24 * HOUR, env: "RATE_LIMIT_CREATE_TENANT", what: "workspace creations" },
   joinTenant: { max: 20, windowMs: HOUR, env: "RATE_LIMIT_JOIN_TENANT", what: "workspace join attempts" },
+  // Systematic literature reviews (Phase 2)
+  reviewImport: { max: 60, windowMs: HOUR, env: "RATE_LIMIT_REVIEW_IMPORT", what: "review imports" },
+  reviewExport: { max: 120, windowMs: HOUR, env: "RATE_LIMIT_REVIEW_EXPORT", what: "review exports" },
 } as const;
 
 export type LimitName = keyof typeof LIMITS;

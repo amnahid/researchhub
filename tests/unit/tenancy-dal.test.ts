@@ -67,12 +67,15 @@ async function clearAllTables() {
   await db.delete(s.notifications);
   await db.delete(s.submissionReferences);
   await db.delete(s.projectReferences);
-  await db.delete(s.libraryReferences);
+  await db.delete(s.reviewScreeningVotes);
+  await db.delete(s.reviewStudies);
+  await db.delete(s.reviewSearches);
   await db.delete(s.reviewChecklists);
   await db.delete(s.reviewProtocolChanges);
   await db.delete(s.reviewCriteria);
   await db.delete(s.reviewQuestions);
   await db.delete(s.literatureReviews);
+  await db.delete(s.libraryReferences);
   await db.delete(s.taskAttachments);
   await db.delete(s.taskChecklistItems);
   await db.delete(s.pushOutbox);
@@ -986,6 +989,187 @@ describe("6. Systematic Literature Review (SLR) multi-tenant DAL isolation", () 
     assert.equal(fpG2["review:slr-rev1"], undefined);
 
     // Foreign key integrity
+    const checkClient = createClient({ url: TEST_DB_URL, timeout: 5000 });
+    try {
+      const fk = await checkClient.execute("PRAGMA foreign_key_check;");
+      assert.equal(fk.rows.length, 0, `FK violations found: ${JSON.stringify(fk.rows)}`);
+    } finally {
+      checkClient.close();
+    }
+  });
+});
+
+describe("7. SLR Phase 2 parsers, deduplication, PRISMA 2020, Cohen's kappa & cross-tenant refs", () => {
+  it("parses RIS, CSV, and BibTeX (with abstracts), exports RIS, and deduplicates accurately", async () => {
+    const risMod = await import("../../src/lib/ris");
+    const prismaMod = await import("../../src/lib/prisma");
+
+    const risText = [
+      "TY  - JOUR",
+      "TI  - Lightweight VIO for Drones",
+      "AU  - Doe, Jane",
+      "AU  - Smith, John",
+      "PY  - 2024",
+      "JO  - IEEE Access",
+      "VL  - 12",
+      "SP  - 100",
+      "EP  - 115",
+      "DO  - 10.1109/ACCESS.2024.0001",
+      "AB  - Evaluates low-power drone odometry.",
+      "ER  - ",
+      "",
+      "TY  - CONF",
+      "TI  - Duplicate Entry by DOI",
+      "PY  - 2024",
+      "DO  - https://doi.org/10.1109/access.2024.0001",
+      "ER  - ",
+    ].join("\r\n");
+
+    const risParsed = risMod.parseImportText("ris", risText);
+    assert.equal(risParsed.ok, true);
+    if (!risParsed.ok) return;
+    assert.equal(risParsed.entries.length, 2);
+    assert.equal(risParsed.entries[0].pages, "100-115");
+    assert.equal(risParsed.entries[0].abstract, "Evaluates low-power drone odometry.");
+
+    const dedup = risMod.planStudyDeduplication(risParsed.entries, [
+      { doi: null, title: "Existing Paper!", year: 2022 },
+    ]);
+    assert.equal(dedup.fresh.length, 1);
+    assert.equal(dedup.duplicateCount, 1);
+    assert.equal(dedup.items[1].duplicateReason, "Duplicate DOI");
+
+    // Title+year dedup & RIS round-trip
+    const csvText = 'Title,Authors,Year,Journal,DOI,Abstract\n"Existing Paper","A. B.",2022,"Sensors","","Hello, world"';
+    const csvParsed = risMod.parseImportText("csv", csvText);
+    assert.equal(csvParsed.ok, true);
+    if (!csvParsed.ok) return;
+    const csvDedup = risMod.planStudyDeduplication(csvParsed.entries, [
+      { doi: null, title: "Existing Paper!", year: 2022 },
+    ]);
+    assert.equal(csvDedup.duplicateCount, 1);
+    assert.equal(csvDedup.items[0].duplicateReason, "Duplicate title & year");
+
+    const bibText = `@article{test2025vio,\n  title = {Fast VIO},\n  author = {Ali, Reza},\n  year = {2025},\n  abstract = {Real-time {UAV} state estimation.}\n}`;
+    const bibParsed = risMod.parseImportText("bibtex", bibText);
+    assert.equal(bibParsed.ok, true);
+    if (bibParsed.ok) {
+      assert.equal(bibParsed.entries[0].abstract, "Real-time UAV state estimation.");
+    }
+
+    const exportedRis = risMod.toRisFile(risParsed.entries.slice(0, 1));
+    assert.ok(exportedRis.includes("TY  - JOUR"));
+    assert.ok(exportedRis.includes("AB  - Evaluates low-power drone odometry."));
+    assert.ok(exportedRis.includes("ER  - "));
+
+    // PRISMA counts exclude exploratory pool and group exclusion reasons; SVG escapes XML
+    const criteriaMap = new Map([["ec-1", { code: "EC1", description: "Non-aerial <robot> & toy" }]]);
+    const counts = prismaMod.computePrismaCounts(
+      [{ phase: "formal", recordsRetrieved: 50, duplicatesRemoved: 10 }, { phase: "exploratory", recordsRetrieved: 99, duplicatesRemoved: 5 }],
+      [
+        { pool: "formal", discoveryMethod: "database", screeningStage: "full_text", finalDecision: "included", fullTextStatus: "retrieved", exclusionCriterionId: null, exclusionReason: null },
+        { pool: "formal", discoveryMethod: "database", screeningStage: "full_text", finalDecision: "excluded_ft", fullTextStatus: "retrieved", exclusionCriterionId: "ec-1", exclusionReason: null },
+        { pool: "formal", discoveryMethod: "database", screeningStage: "title_abstract", finalDecision: "excluded_ta", fullTextStatus: "unknown", exclusionCriterionId: null, exclusionReason: null },
+        { pool: "formal", discoveryMethod: "backward_citation", screeningStage: "full_text", finalDecision: "included", fullTextStatus: "retrieved", exclusionCriterionId: null, exclusionReason: null },
+        { pool: "exploratory", discoveryMethod: "database", screeningStage: "full_text", finalDecision: "included", fullTextStatus: "retrieved", exclusionCriterionId: null, exclusionReason: null },
+      ],
+      criteriaMap,
+    );
+    assert.equal(counts.dbRecordsIdentified, 50);
+    assert.equal(counts.dbDuplicatesRemoved, 10);
+    assert.equal(counts.dbRecordsScreened, 3);
+    assert.equal(counts.dbExcludedTA, 1);
+    assert.equal(counts.dbExcludedFT, 1);
+    assert.equal(counts.dbIncluded, 1);
+    assert.equal(counts.otherIncluded, 1);
+    assert.equal(counts.totalIncluded, 2);
+    assert.equal(counts.exploratoryCount, 1);
+
+    const svg = prismaMod.renderPrismaSvg(counts);
+    assert.ok(svg.startsWith("<?xml"));
+    assert.ok(svg.includes("&lt;robot&gt; &amp; toy"));
+    assert.ok(!svg.includes("<robot>"));
+
+    // Dual-blind evaluation & Cohen's kappa
+    assert.equal(prismaMod.evaluateDualBlindStage([{ reviewerId: "u1", vote: "include" }]).status, "awaiting_second");
+    assert.equal(
+      prismaMod.evaluateDualBlindStage([
+        { reviewerId: "u1", vote: "include" },
+        { reviewerId: "u2", vote: "exclude" },
+      ]).status,
+      "conflict",
+    );
+    assert.equal(
+      prismaMod.evaluateDualBlindStage([
+        { reviewerId: "u1", vote: "include" },
+        { reviewerId: "u2", vote: "include" },
+      ]).status,
+      "agreed_include",
+    );
+    const kappa = prismaMod.computeCohensKappa([
+      { a: "include", b: "include" },
+      { a: "exclude", b: "exclude" },
+      { a: "include", b: "include" },
+      { a: "exclude", b: "exclude" },
+    ]);
+    assert.equal(kappa.kappa, 1);
+    assert.equal(prismaMod.prismaChecklistRows("r1").length, 27);
+  });
+
+  it("enforces cross-tenant/group library ref checks, paper code sequencing, and live fingerprint updates", async () => {
+    await clearAllTables();
+    await db.insert(s.tenants).values([
+      { id: "p2-t1", slug: "p2-one", name: "P2 One", status: "active" },
+      { id: "p2-t2", slug: "p2-two", name: "P2 Two", status: "active" },
+    ]);
+    await db.insert(s.users).values([
+      { id: "p2-u1", name: "User One", email: "u1@p2.test", passwordHash: "h" },
+      { id: "p2-u2", name: "User Two", email: "u2@p2.test", passwordHash: "h" },
+    ]);
+    await db.insert(s.tenantMemberships).values([
+      { tenantId: "p2-t1", userId: "p2-u1", role: "admin" },
+      { tenantId: "p2-t2", userId: "p2-u2", role: "admin" },
+    ]);
+    await db.insert(s.researchGroups).values([
+      { id: "p2-g1", tenantId: "p2-t1", name: "G1", supervisorId: "p2-u1" },
+      { id: "p2-g2", tenantId: "p2-t1", name: "G2", supervisorId: "p2-u1" },
+      { id: "p2-g3", tenantId: "p2-t2", name: "G3", supervisorId: "p2-u2" },
+    ]);
+    await db.insert(s.libraryReferences).values([
+      { id: "p2-r1", tenantId: "p2-t1", groupId: "p2-g1", citationKey: "k1", title: "Ref 1" },
+      { id: "p2-r2", tenantId: "p2-t1", groupId: "p2-g2", citationKey: "k2", title: "Ref 2" },
+      { id: "p2-r3", tenantId: "p2-t2", groupId: "p2-g3", citationKey: "k3", title: "Ref 3" },
+    ]);
+    await db.insert(s.literatureReviews).values([
+      { id: "p2-rev1", tenantId: "p2-t1", groupId: "p2-g1", title: "R1", topic: "Topic 1", createdById: "p2-u1" },
+    ]);
+
+    assert.equal(await reviews.validateReviewReferenceLink("p2-t1", "p2-g1", "p2-r1"), true);
+    assert.equal(await reviews.validateReviewReferenceLink("p2-t1", "p2-g1", "p2-r2"), false);
+    assert.equal(await reviews.validateReviewReferenceLink("p2-t1", "p2-g1", "p2-r3"), false);
+
+    const scope1 = { tenantId: "p2-t1", tenantSlug: "p2-one", userId: "p2-u1", role: "admin" as const };
+    const scope2 = { tenantId: "p2-t2", tenantSlug: "p2-two", userId: "p2-u2", role: "admin" as const };
+    const fpBefore = await live.tenantFingerprints(scope1, ["review:p2-rev1"]);
+    assert.ok(fpBefore["review:p2-rev1"]);
+    assert.equal((await live.tenantFingerprints(scope2, ["review:p2-rev1"]))["review:p2-rev1"], undefined);
+
+    const codes = await reviews.nextPaperCodes("p2-rev1", 2);
+    assert.deepEqual(codes, ["P001", "P002"]);
+
+    await db.insert(s.reviewStudies).values({
+      id: "p2-st1",
+      tenantId: "p2-t1",
+      reviewId: "p2-rev1",
+      referenceId: "p2-r1",
+      paperCode: codes[0],
+      pool: "formal",
+      discoveryMethod: "database",
+    });
+    const fpAfter = await live.tenantFingerprints(scope1, ["review:p2-rev1"]);
+    assert.notEqual(fpAfter["review:p2-rev1"], fpBefore["review:p2-rev1"]);
+    assert.deepEqual(await reviews.nextPaperCodes("p2-rev1", 2), ["P002", "P003"]);
+
     const checkClient = createClient({ url: TEST_DB_URL, timeout: 5000 });
     try {
       const fk = await checkClient.execute("PRAGMA foreign_key_check;");
