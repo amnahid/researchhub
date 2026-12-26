@@ -51,6 +51,9 @@ export const LIMITS = {
   doiLookup: { max: 60, windowMs: HOUR, env: "RATE_LIMIT_DOI", what: "DOI lookups" },
   // A preview and its import count one each, so this allows about 30 imports an hour
   bibImport: { max: 60, windowMs: HOUR, env: "RATE_LIMIT_BIB_IMPORT", what: "BibTeX imports" },
+  // Multi-tenant workspaces
+  createTenant: { max: 3, windowMs: 24 * HOUR, env: "RATE_LIMIT_CREATE_TENANT", what: "workspace creations" },
+  joinTenant: { max: 20, windowMs: HOUR, env: "RATE_LIMIT_JOIN_TENANT", what: "workspace join attempts" },
 } as const;
 
 export type LimitName = keyof typeof LIMITS;
@@ -64,7 +67,12 @@ export type RateLimitResult = { ok: true } | { ok: false; message: string; retry
 
 // `subject` = who is limited: a user id, or an IP address for logged-out actions
 // { quiet: true } skips the security log (for limits that are normal, e.g. emails folded into the digest)
-export async function rateLimit(name: LimitName, subject: string, userId?: string, options?: { quiet?: boolean }): Promise<RateLimitResult> {
+export async function rateLimit(
+  name: LimitName,
+  subject: string,
+  userId?: string,
+  options?: { quiet?: boolean; tenantId?: string | null },
+): Promise<RateLimitResult> {
   const { windowMs, what } = LIMITS[name];
   const max = maxFor(name);
   const now = Date.now();
@@ -89,7 +97,7 @@ export async function rateLimit(name: LimitName, subject: string, userId?: strin
   const retryAfterSeconds = Math.ceil((windowStart + windowMs - now) / 1000);
   // Log only the first refusal in a window, so a flood doesn't flood the log too
   if (row.count === max + 1 && !options?.quiet) {
-    await logSecurityEvent({ type: "rate_limited", userId, detail: `Too many ${what} (${key})` });
+    await logSecurityEvent({ tenantId: options?.tenantId, type: "rate_limited", userId, detail: `Too many ${what} (${key})` });
   }
   const minutes = Math.max(1, Math.ceil(retryAfterSeconds / 60));
   return {

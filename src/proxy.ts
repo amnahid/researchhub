@@ -18,8 +18,8 @@ import { SESSION_COOKIE, decrypt } from "@/lib/session";
 
 // Logged-out pages. A logged-in visitor is sent from these to /dashboard.
 const PUBLIC_PAGES = ["/login", "/register", "/forgot-password"];
-// Pages that work logged in OR out: links from emails, and step 2 of logging in
-const OPEN_PREFIXES = ["/login/two-step", "/verify-email/", "/reset-password/", "/unsubscribe/"];
+// Pages that work logged in OR out: links from emails, join links, and step 2 of logging in
+const OPEN_PREFIXES = ["/login/two-step", "/verify-email/", "/reset-password/", "/unsubscribe/", "/join/"];
 
 function contentSecurityPolicy(nonce: string, req: NextRequest) {
   const isDev = process.env.NODE_ENV === "development";
@@ -68,7 +68,7 @@ export async function proxy(req: NextRequest) {
   }
 
   if (isPublic && session) {
-    return NextResponse.redirect(new URL("/dashboard", req.nextUrl));
+    return NextResponse.redirect(new URL("/", req.nextUrl));
   }
 
   // 128 random bits, base64-encoded

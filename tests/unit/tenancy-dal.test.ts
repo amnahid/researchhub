@@ -1,0 +1,871 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync, rmSync } from "node:fs";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { createClient } from "@libsql/client";
+import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/libsql";
+import { migrate } from "drizzle-orm/libsql/migrator";
+
+const TEST_DB_FILE = "test-tenancy.db";
+const TEST_DB_URL = `file:${TEST_DB_FILE}`;
+
+// Must be set BEFORE importing @/db/index so it connects to the isolated test DB
+process.env.DATABASE_URL = TEST_DB_URL;
+
+function removeTestDbFiles() {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    rmSync(`${TEST_DB_FILE}${suffix}`, { force: true });
+  }
+}
+
+type DbModule = typeof import("../../src/db/index");
+type SchemaModule = typeof import("../../src/db/schema");
+type BackfillModule = typeof import("../../src/db/backfill-multitenant");
+type TenantCoreModule = typeof import("../../src/lib/tenant-core");
+type GroupsModule = typeof import("../../src/lib/groups");
+type ProjectsModule = typeof import("../../src/lib/projects");
+type SubmissionsModule = typeof import("../../src/lib/submissions");
+type TasksModule = typeof import("../../src/lib/tasks");
+type LibraryModule = typeof import("../../src/lib/library");
+type CommentsModule = typeof import("../../src/lib/comments");
+type ReportsModule = typeof import("../../src/lib/reports");
+type CalendarModule = typeof import("../../src/lib/calendar");
+type StatsModule = typeof import("../../src/lib/stats");
+type LiveModule = typeof import("../../src/lib/live");
+type UploadsModule = typeof import("../../src/lib/uploads");
+type AttachmentsModule = typeof import("../../src/lib/attachments");
+
+let db: DbModule["db"];
+let s: SchemaModule;
+let backfill: BackfillModule;
+let tc: TenantCoreModule;
+let groups: GroupsModule;
+let projects: ProjectsModule;
+let submissions: SubmissionsModule;
+let tasks: TasksModule;
+let library: LibraryModule;
+let comments: CommentsModule;
+let reports: ReportsModule;
+let calendar: CalendarModule;
+let stats: StatsModule;
+let live: LiveModule;
+let uploads: UploadsModule;
+let attachments: AttachmentsModule;
+
+async function clearAllTables() {
+  await db.delete(s.emailOutbox);
+  await db.delete(s.emailTokens);
+  await db.delete(s.recoveryCodes);
+  await db.delete(s.sessions);
+  await db.delete(s.securityEvents);
+  await db.delete(s.loginAttempts);
+  await db.delete(s.rateLimits);
+  await db.delete(s.activityLogs);
+  await db.delete(s.notifications);
+  await db.delete(s.submissionReferences);
+  await db.delete(s.projectReferences);
+  await db.delete(s.libraryReferences);
+  await db.delete(s.taskAttachments);
+  await db.delete(s.taskChecklistItems);
+  await db.delete(s.pushOutbox);
+  await db.delete(s.pushSubscriptions);
+  await db.delete(s.commentMentions);
+  await db.delete(s.comments);
+  await db.delete(s.reviewDecisions);
+  await db.delete(s.manuscriptVersions);
+  await db.delete(s.submissionAuthors);
+  await db.delete(s.submissions);
+  await db.delete(s.venues);
+  await db.delete(s.tasks);
+  await db.delete(s.milestones);
+  await db.delete(s.projectMembers);
+  await db.delete(s.projects);
+  await db.delete(s.groupInvites);
+  await db.delete(s.groupMembers);
+  await db.delete(s.researchGroups);
+  await db.delete(s.tenantInvites);
+  await db.delete(s.tenantMemberships);
+  await db.delete(s.tenants);
+  await db.delete(s.users);
+}
+
+before(async () => {
+  removeTestDbFiles();
+  ({ db } = await import("../../src/db/index"));
+  s = await import("../../src/db/schema");
+  backfill = await import("../../src/db/backfill-multitenant");
+  tc = await import("../../src/lib/tenant-core");
+  groups = await import("../../src/lib/groups");
+  projects = await import("../../src/lib/projects");
+  submissions = await import("../../src/lib/submissions");
+  tasks = await import("../../src/lib/tasks");
+  library = await import("../../src/lib/library");
+  comments = await import("../../src/lib/comments");
+  reports = await import("../../src/lib/reports");
+  calendar = await import("../../src/lib/calendar");
+  stats = await import("../../src/lib/stats");
+  live = await import("../../src/lib/live");
+  uploads = await import("../../src/lib/uploads");
+  attachments = await import("../../src/lib/attachments");
+
+  await migrate(db, { migrationsFolder: "drizzle" });
+});
+
+after(() => {
+  removeTestDbFiles();
+});
+
+describe("1. Zero-data-loss multi-tenant backfill & idempotency", () => {
+  it("skips empty DB when forceCreateDefault is false", async () => {
+    await clearAllTables();
+    const res = await backfill.backfillMultiTenant(db);
+    assert.equal(res.skippedEmptyDb, true);
+    assert.equal(res.createdDefaultTenant, false);
+    assert.equal((await db.select().from(s.tenants)).length, 0);
+  });
+
+  it("migrates orphan users and legacy notification links losslessly on contracted schema and is idempotent", async () => {
+    await clearAllTables();
+
+    await db.insert(s.tenants).values({
+      id: "tenant-default",
+      slug: "default",
+      name: "Default Lab",
+      status: "active",
+    });
+
+    await db.insert(s.users).values([
+      {
+        id: "u-admin",
+        name: "Admin",
+        email: "admin@cse.edu",
+        passwordHash: "hash",
+        isSuperAdmin: true,
+        designation: "Office",
+        department: "CSE",
+      },
+      {
+        id: "u-sup",
+        name: "Supervisor",
+        email: "sup@cse.edu",
+        passwordHash: "hash",
+        designation: "Prof",
+        department: "CSE",
+      },
+      {
+        id: "u-res",
+        name: "Disabled Researcher",
+        email: "res@cse.edu",
+        passwordHash: "hash",
+        disabled: true,
+      },
+    ]);
+
+    const [legacyGroup] = await db
+      .insert(s.researchGroups)
+      .values({ id: "g-legacy", name: "Systems Group", supervisorId: "u-sup", tenantId: "tenant-default" })
+      .returning();
+
+    await db.insert(s.projects).values({
+      id: "p-legacy",
+      groupId: legacyGroup.id,
+      title: "Kernel Project",
+      createdById: "u-sup",
+      tenantId: "tenant-default",
+    });
+
+    await db.insert(s.notifications).values([
+      { id: "n-workspace", userId: "u-sup", message: "Task update", link: "/tasks/123", tenantId: null },
+      { id: "n-global-acct", userId: "u-sup", message: "New sign-in", link: "/account", tenantId: null },
+      { id: "n-global-2fa", userId: "u-sup", message: "2FA reset", link: "/account/two-step", tenantId: null },
+      { id: "n-global-null", userId: "u-sup", message: "System notice", link: null, tenantId: null },
+    ]);
+
+    await db.insert(s.securityEvents).values([
+      { id: "se-tenant", type: "role_changed", userId: "u-admin", detail: "changed role", tenantId: null },
+      { id: "se-global", type: "login_failed", email: "x@y.z", detail: "bad password", tenantId: null },
+    ]);
+
+    // First backfill run (no link rewrite yet)
+    const first = await backfill.backfillMultiTenant(db);
+    assert.equal(first.createdDefaultTenant, false);
+    assert.equal(first.tenantId, "tenant-default");
+    assert.equal(first.membershipsCreated, 3);
+
+    const memberships = await db.select().from(s.tenantMemberships);
+    assert.equal(memberships.length, 3);
+    assert.equal(memberships.find((m) => m.userId === "u-admin")?.role, "admin");
+    assert.equal(memberships.find((m) => m.userId === "u-res")?.disabled, true);
+
+    const notifs = await db.select().from(s.notifications);
+    const nById = new Map(notifs.map((n) => [n.id, n]));
+    assert.equal(nById.get("n-workspace")!.tenantId, "tenant-default");
+    assert.equal(nById.get("n-workspace")!.link, "/tasks/123");
+    assert.equal(nById.get("n-global-acct")!.tenantId, null);
+    assert.equal(nById.get("n-global-2fa")!.tenantId, null);
+    assert.equal(nById.get("n-global-null")!.tenantId, null);
+
+    const events = await db.select().from(s.securityEvents);
+    const eById = new Map(events.map((e) => [e.id, e]));
+    assert.equal(eById.get("se-tenant")!.tenantId, "tenant-default");
+    assert.equal(eById.get("se-global")!.tenantId, null);
+
+    // Second run with link rewrite — completely idempotent
+    const second = await backfill.backfillMultiTenant(db, { rewriteNotificationLinks: true });
+    assert.equal(second.createdDefaultTenant, false);
+    assert.equal(second.membershipsCreated, 0);
+    assert.equal(second.rowsUpdated.notifications, 0);
+    assert.equal(second.rowsUpdated.notificationLinksRewritten, 1);
+
+    const [wsNotif] = await db.select().from(s.notifications).where(eq(s.notifications.id, "n-workspace"));
+    const [acctNotif] = await db.select().from(s.notifications).where(eq(s.notifications.id, "n-global-acct"));
+    assert.equal(wsNotif.link, "/t/default/tasks/123");
+    assert.equal(acctNotif.link, "/account");
+  });
+});
+
+describe("2. Slug validation, tenant creation, join policies & group-invite auto-join", () => {
+  before(async () => {
+    await clearAllTables();
+    await db.insert(s.users).values([
+      { id: "u-creator", name: "Creator", email: "creator@uni.edu", passwordHash: "h" },
+      { id: "u-alice", name: "Alice", email: "alice@uni.edu", passwordHash: "h" },
+      { id: "u-bob", name: "Bob", email: "bob@other.org", passwordHash: "h" },
+      { id: "u-disabled", name: "Disabled", email: "disabled@uni.edu", passwordHash: "h" },
+    ]);
+  });
+
+  it("rejects reserved, invalid, and duplicate slugs", async () => {
+    for (const bad of ["admin", "platform", "api", "t", "ab", "a--b", "-abc", "ABC!"]) {
+      assert.equal(tc.isValidTenantSlug(bad), false, `expected ${bad} to be invalid`);
+      const res = await tc.createTenantWithAdmin({ name: "Bad", slug: bad, creatorId: "u-creator" }, db);
+      assert.equal(res.ok, false);
+      assert.equal(res.reason, "invalid_slug");
+    }
+
+    const ok = await tc.createTenantWithAdmin({ name: "AI Lab", slug: "ai-lab", creatorId: "u-creator" }, db);
+    assert.equal(ok.ok, true);
+
+    const dup = await tc.createTenantWithAdmin({ name: "AI Lab 2", slug: "ai-lab", creatorId: "u-alice" }, db);
+    assert.equal(dup.ok, false);
+    assert.equal(dup.reason, "slug_taken");
+
+    assert.equal(tc.extractTenantSlugFromPathname("/t/ai-lab/projects/1"), "ai-lab");
+    assert.equal(tc.extractTenantSlugFromPathname("/api/t/ai-lab/live"), "ai-lab");
+    assert.equal(tc.extractTenantSlugFromPathname("/join/ai-lab"), "ai-lab");
+    assert.equal(tc.extractTenantSlugFromPathname("/t/admin/settings"), null);
+  });
+
+  it("enforces open, domains, invite, and suspended join policies", async () => {
+    const [openT] = await db
+      .insert(s.tenants)
+      .values({ id: "t-open", slug: "open-lab", name: "Open Lab", registrationMode: "open" })
+      .returning();
+    const [domainT] = await db
+      .insert(s.tenants)
+      .values({ id: "t-dom", slug: "dom-lab", name: "Domain Lab", registrationMode: "domains", allowedDomains: ["uni.edu"] })
+      .returning();
+    const [inviteT] = await db
+      .insert(s.tenants)
+      .values({ id: "t-inv", slug: "inv-lab", name: "Invite Lab", registrationMode: "invite" })
+      .returning();
+    const [suspT] = await db
+      .insert(s.tenants)
+      .values({ id: "t-susp", slug: "susp-lab", name: "Suspended Lab", status: "suspended" })
+      .returning();
+
+    // Open
+    const jOpen = await tc.joinTenant(openT, { id: "u-bob", email: "bob@other.org", emailVerified: true }, { requireVerifiedEmail: true }, db);
+    assert.equal(jOpen.ok, true);
+
+    // Domain mismatch rejected; matching allowed
+    const jDomBad = await tc.joinTenant(domainT, { id: "u-bob", email: "bob@other.org", emailVerified: true }, { requireVerifiedEmail: true }, db);
+    assert.deepEqual(jDomBad, { ok: false, reason: "domain_not_allowed" });
+    const jDomOk = await tc.joinTenant(domainT, { id: "u-alice", email: "alice@uni.edu", emailVerified: true }, { requireVerifiedEmail: true }, db);
+    assert.equal(jDomOk.ok, true);
+
+    // Invite-only rejected without invite
+    const jInvBad = await tc.joinTenant(inviteT, { id: "u-bob", email: "bob@other.org", emailVerified: true }, { requireVerifiedEmail: true }, db);
+    assert.deepEqual(jInvBad, { ok: false, reason: "invite_required" });
+
+    // Pending group invite satisfies invite-only registration
+    const [invGroup] = await db
+      .insert(s.researchGroups)
+      .values({ id: "g-inv", tenantId: inviteT.id, name: "Inv Group", supervisorId: "u-creator" })
+      .returning();
+    const [gInvite] = await db
+      .insert(s.groupInvites)
+      .values({ id: "gi-bob", tenantId: inviteT.id, groupId: invGroup.id, email: "bob@other.org", invitedById: "u-creator" })
+      .returning();
+
+    const elig = await tc.evaluateJoinEligibility(inviteT, { id: "u-bob", email: "bob@other.org", emailVerified: true }, { requireVerifiedEmail: true }, db);
+    assert.deepEqual(elig, { allowed: true, role: "researcher" });
+
+    // acceptGroupInviteWithTenant auto-adds Bob as researcher in inviteT
+    const accepted = await tc.acceptGroupInviteWithTenant(
+      { id: "u-bob", email: "bob@other.org", emailVerified: true, name: "Bob" },
+      gInvite.id,
+      { requireVerifiedEmail: true },
+      db,
+    );
+    assert.equal(accepted.ok, true);
+    assert.equal(accepted.addedToTenant, true);
+    const bobMembership = await tc.getTenantMembership(inviteT.id, "u-bob", db);
+    assert.equal(bobMembership?.role, "researcher");
+
+    // Disabled membership MUST NOT be re-enabled by accepting a group invite
+    await db.insert(s.tenantMemberships).values({
+      tenantId: inviteT.id,
+      userId: "u-disabled",
+      role: "researcher",
+      disabled: true,
+    });
+    const [gInviteDis] = await db
+      .insert(s.groupInvites)
+      .values({ id: "gi-dis", tenantId: inviteT.id, groupId: invGroup.id, email: "disabled@uni.edu", invitedById: "u-creator" })
+      .returning();
+    const blocked = await tc.acceptGroupInviteWithTenant(
+      { id: "u-disabled", email: "disabled@uni.edu", emailVerified: true, name: "Disabled" },
+      gInviteDis.id,
+      { requireVerifiedEmail: true },
+      db,
+    );
+    assert.deepEqual(blocked, { ok: false, reason: "membership_disabled" });
+    assert.equal((await tc.getTenantMembership(inviteT.id, "u-disabled", db))?.disabled, true);
+
+    // Suspended tenant blocks joining
+    const jSusp = await tc.joinTenant(suspT, { id: "u-alice", email: "alice@uni.edu", emailVerified: true }, {}, db);
+    assert.deepEqual(jSusp, { ok: false, reason: "suspended" });
+  });
+});
+
+describe("3. Cross-tenant DAL isolation (Lab A vs. Lab B)", () => {
+  const now = new Date();
+  const soon = new Date(now.getTime() + 5 * 86_400_000);
+  const scopeA = (userId: string, role: "admin" | "supervisor" | "researcher") => ({
+    tenantId: "t-a",
+    tenantSlug: "lab-a",
+    userId,
+    role,
+  });
+  const scopeB = (userId: string, role: "admin" | "supervisor" | "researcher") => ({
+    tenantId: "t-b",
+    tenantSlug: "lab-b",
+    userId,
+    role,
+  });
+
+  before(async () => {
+    await clearAllTables();
+    await db.insert(s.tenants).values([
+      { id: "t-a", slug: "lab-a", name: "Lab A", status: "active" },
+      { id: "t-b", slug: "lab-b", name: "Lab B", status: "active" },
+    ]);
+    await db.insert(s.users).values([
+      { id: "u-admin-a", name: "Admin A", email: "admin@a.test", passwordHash: "h" },
+      { id: "u-admin-b", name: "Admin B", email: "admin@b.test", passwordHash: "h" },
+      { id: "u-sup-a", name: "Sup A", email: "sup@a.test", passwordHash: "h" },
+      { id: "u-sup-b", name: "Sup B", email: "sup@b.test", passwordHash: "h" },
+      { id: "u-shared", name: "Shared User", email: "shared@test", passwordHash: "h" },
+      { id: "u-dis-a", name: "DisInA", email: "dis@test", passwordHash: "h" },
+      { id: "u-super", name: "Super", email: "super@platform.test", passwordHash: "h", isSuperAdmin: true },
+    ]);
+    await db.insert(s.tenantMemberships).values([
+      { tenantId: "t-a", userId: "u-admin-a", role: "admin", calendarTokenHash: "tok-admin-a" },
+      { tenantId: "t-b", userId: "u-admin-b", role: "admin", calendarTokenHash: "tok-admin-b" },
+      { tenantId: "t-a", userId: "u-sup-a", role: "supervisor" },
+      { tenantId: "t-b", userId: "u-sup-b", role: "supervisor" },
+      // Shared user: researcher in Lab A, supervisor in Lab B
+      { tenantId: "t-a", userId: "u-shared", role: "researcher" },
+      { tenantId: "t-b", userId: "u-shared", role: "supervisor" },
+      // Disabled in Lab A, active in Lab B
+      { tenantId: "t-a", userId: "u-dis-a", role: "researcher", disabled: true, calendarTokenHash: "tok-dis-a" },
+      { tenantId: "t-b", userId: "u-dis-a", role: "researcher", disabled: false, calendarTokenHash: "tok-dis-b" },
+    ]);
+
+    await db.insert(s.researchGroups).values([
+      { id: "g-a", tenantId: "t-a", name: "Group A", supervisorId: "u-sup-a" },
+      { id: "g-b", tenantId: "t-b", name: "Group B", supervisorId: "u-sup-b" },
+    ]);
+    await db.insert(s.groupMembers).values([
+      { groupId: "g-a", userId: "u-sup-a", role: "lead" },
+      { groupId: "g-a", userId: "u-shared", role: "member" },
+      { groupId: "g-a", userId: "u-dis-a", role: "member" },
+      { groupId: "g-b", userId: "u-sup-b", role: "lead" },
+      { groupId: "g-b", userId: "u-shared", role: "member" },
+    ]);
+
+    await db.insert(s.projects).values([
+      { id: "p-a", tenantId: "t-a", groupId: "g-a", title: "Project A", createdById: "u-sup-a", endDate: soon },
+      { id: "p-b", tenantId: "t-b", groupId: "g-b", title: "Project B", createdById: "u-sup-b", endDate: soon },
+    ]);
+    await db.insert(s.tasks).values([
+      { id: "tk-a", projectId: "p-a", title: "Task A", createdById: "u-sup-a", assigneeId: "u-shared", dueDate: soon, status: "done", completedAt: now },
+      { id: "tk-b", projectId: "p-b", title: "Task B", createdById: "u-sup-b", assigneeId: "u-shared", dueDate: soon, status: "done", completedAt: now },
+    ]);
+    await db.insert(s.venues).values([
+      { id: "v-a", tenantId: "t-a", name: "Venue A", type: "journal", deadline: soon },
+      { id: "v-b", tenantId: "t-b", name: "Venue B", type: "conference", deadline: soon },
+    ]);
+    await db.insert(s.submissions).values([
+      { id: "sub-a", tenantId: "t-a", groupId: "g-a", projectId: "p-a", venueId: "v-a", title: "Paper A", correspondingAuthorId: "u-sup-a" },
+      { id: "sub-b", tenantId: "t-b", groupId: "g-b", projectId: "p-b", venueId: "v-b", title: "Paper B", correspondingAuthorId: "u-sup-b" },
+    ]);
+    await db.insert(s.libraryReferences).values([
+      { id: "ref-a", tenantId: "t-a", groupId: "g-a", citationKey: "refA2026", title: "Ref A" },
+      { id: "ref-b", tenantId: "t-b", groupId: "g-b", citationKey: "refB2026", title: "Ref B" },
+    ]);
+    await db.insert(s.activityLogs).values([
+      { id: "al-a", tenantId: "t-a", actorId: "u-sup-a", action: "did A", entityType: "project", entityId: "p-a", groupId: "g-a", projectId: "p-a", createdAt: now },
+      { id: "al-b", tenantId: "t-b", actorId: "u-sup-b", action: "did B", entityType: "project", entityId: "p-b", groupId: "g-b", projectId: "p-b", createdAt: now },
+    ]);
+    await db.insert(s.notifications).values([
+      { id: "n-a", tenantId: "t-a", userId: "u-shared", message: "Lab A notice", read: false },
+      { id: "n-global", tenantId: null, userId: "u-shared", message: "Global alert", read: false },
+      { id: "n-b", tenantId: "t-b", userId: "u-shared", message: "Lab B notice", read: false },
+    ]);
+  });
+
+  it("blocks Lab A admin from viewing/managing Lab B entities", async () => {
+    const adminA = scopeA("u-admin-a", "admin");
+    assert.equal(await groups.canViewTenantGroup(adminA, "g-a"), true);
+    assert.equal(await groups.canViewTenantGroup(adminA, "g-b"), false);
+    assert.equal(groups.canManageTenantGroup(adminA, { tenantId: "t-b", supervisorId: "u-sup-b" }), false);
+    assert.equal(await groups.getTenantGroup("t-a", "g-b"), undefined);
+    assert.deepEqual(await projects.viewableTenantGroupIds(adminA), ["g-a"]);
+    assert.equal(await projects.getTenantProjectAccess(adminA, "p-b"), undefined);
+    assert.equal(await tasks.loadTenantTaskAccess(adminA, "tk-b"), undefined);
+    assert.equal(await submissions.getTenantSubmissionAccess(adminA, "sub-b"), undefined);
+    assert.equal(await library.getTenantLibraryAccess(adminA, "g-b"), null);
+    assert.equal(await library.getTenantReferenceAccess(adminA, "ref-b"), null);
+    assert.equal(await comments.getTenantCommentTargetAccess(adminA, { taskId: "tk-b" }), undefined);
+    assert.equal(await comments.getTenantCommentTargetAccess(adminA, { submissionId: "sub-b" }), undefined);
+
+    const fp = await live.tenantFingerprints(adminA, ["group:g-a", "group:g-b", "project:p-b", "task:tk-b", "submission:sub-b"]);
+    assert.ok("group:g-a" in fp);
+    assert.ok(!("group:g-b" in fp));
+    assert.ok(!("project:p-b" in fp));
+    assert.ok(!("task:tk-b" in fp));
+    assert.ok(!("submission:sub-b" in fp));
+  });
+
+  it("prevents slug/entity mismatch even for a user who belongs to BOTH tenants", async () => {
+    const sharedAsA = scopeA("u-shared", "researcher");
+    const sharedAsB = scopeB("u-shared", "supervisor");
+
+    assert.equal(await projects.getTenantProjectAccess(sharedAsA, "p-b"), undefined);
+    assert.equal(await tasks.loadTenantTaskAccess(sharedAsA, "tk-b"), undefined);
+    assert.equal(await submissions.getTenantSubmissionAccess(sharedAsA, "sub-b"), undefined);
+    assert.equal(await library.getTenantReferenceAccess(sharedAsA, "ref-b"), null);
+    assert.ok(await projects.getTenantProjectAccess(sharedAsB, "p-b"));
+  });
+
+  it("scopes reports, CSV exports, calendar, stats, mentions, and FK validators strictly", async () => {
+    const adminA = scopeA("u-admin-a", "admin");
+    const range = { from: new Date(now.getTime() - 86_400_000), end: new Date(now.getTime() + 86_400_000) };
+
+    // Even with groupIds === null, tenantId MUST isolate Lab A
+    const rep = await reports.buildTenantReport("t-a", null, range);
+    assert.equal(rep.summary.projects, 1);
+    assert.equal(rep.summary.papers, 1);
+    assert.deepEqual(rep.perProject.map((p) => p.id), ["p-a"]);
+
+    const csvTasks = await reports.tenantTaskRowsForCsv("t-a", null);
+    assert.deepEqual(csvTasks.map((t) => t.task), ["Task A"]);
+    const csvSubs = await reports.tenantSubmissionRowsForCsv("t-a", null);
+    assert.deepEqual(csvSubs.map((r) => r.title), ["Paper A"]);
+    const csvMembers = await reports.tenantMemberRowsForCsv("t-a", null);
+    assert.ok(csvMembers.every((m) => m.group === "Group A"));
+
+    const events = await calendar.tenantCalendarEvents(adminA, {
+      from: new Date(now.getTime() - 86_400_000),
+      to: new Date(now.getTime() + 10 * 86_400_000),
+      allTasks: true,
+    });
+    assert.ok(events.every((e) => e.link.startsWith("/t/lab-a/")));
+    assert.ok(events.some((e) => e.title.includes("Venue A")));
+    assert.ok(!events.some((e) => e.title.includes("Venue B")));
+
+    const act = await stats.tenantActivityPerDay("t-a", 7);
+    assert.equal(act.values.reduce((a, b) => a + b, 0), 1);
+    const comp = await stats.tenantCompletedPerWeek("t-a", {}, 4);
+    assert.equal(comp.values.reduce((a, b) => a + b, 0), 1);
+
+    // groupViewers excludes Lab B users AND disabled Lab A member
+    const viewersA = await comments.tenantGroupViewers("t-a", "g-a");
+    const viewerIds = viewersA.map((v) => v.id);
+    assert.ok(viewerIds.includes("u-admin-a"));
+    assert.ok(viewerIds.includes("u-sup-a"));
+    assert.ok(viewerIds.includes("u-shared"));
+    assert.ok(!viewerIds.includes("u-admin-b"));
+    assert.ok(!viewerIds.includes("u-dis-a"));
+    assert.deepEqual(await comments.tenantGroupViewers("t-a", "g-b"), []);
+
+    // Cross-tenant FK validation helpers
+    assert.equal(await submissions.isTenantVenue("t-a", "v-a"), true);
+    assert.equal(await submissions.isTenantVenue("t-a", "v-b"), false);
+    assert.equal(await groups.isValidTenantSupervisor("t-a", "u-sup-a"), true);
+    assert.equal(await groups.isValidTenantSupervisor("t-a", "u-sup-b"), false);
+    assert.equal(await projects.validateTenantGroupMember("t-a", "g-a", "u-shared"), true);
+    assert.equal(await projects.validateTenantGroupMember("t-a", "g-a", "u-dis-a"), false);
+    assert.equal(await projects.validateTenantGroupMember("t-a", "g-a", "u-sup-b"), false);
+    assert.deepEqual(
+      await submissions.filterValidTenantUsers("t-a", ["u-sup-a", "u-sup-b", "u-dis-a", "u-shared"]),
+      ["u-sup-a", "u-shared"],
+    );
+  });
+
+  it("scopes notification fingerprints, calendar tokens, and admin 2FA check properly", async () => {
+    const sharedAsA = scopeA("u-shared", "researcher");
+    const beforeFp = await live.tenantFingerprints(sharedAsA, ["notifications"]);
+
+    // Adding a Lab B notification must NOT change Lab A's fingerprint
+    await db.insert(s.notifications).values({
+      id: "n-b-2",
+      tenantId: "t-b",
+      userId: "u-shared",
+      message: "Another B notice",
+      read: false,
+    });
+    const afterB = await live.tenantFingerprints(sharedAsA, ["notifications"]);
+    assert.equal(afterB.notifications, beforeFp.notifications);
+
+    // Adding a global notification MUST change Lab A's fingerprint
+    await db.insert(s.notifications).values({
+      id: "n-global-2",
+      tenantId: null,
+      userId: "u-shared",
+      message: "Security alert",
+      read: false,
+    });
+    const afterGlobal = await live.tenantFingerprints(sharedAsA, ["notifications"]);
+    assert.notEqual(afterGlobal.notifications, beforeFp.notifications);
+
+    // Calendar token disabled in Lab A still works in Lab B
+    assert.equal(await calendar.resolveTenantCalendarToken("tok-dis-a"), null);
+    const activeB = await calendar.resolveTenantCalendarToken("tok-dis-b");
+    assert.equal(activeB?.tenantId, "t-b");
+    assert.equal(activeB?.userId, "u-dis-a");
+
+    // Admin 2FA check
+    assert.equal(await tc.hasAnyActiveTenantAdminRole("u-admin-a"), true);
+    assert.equal(await tc.hasAnyActiveTenantAdminRole("u-shared"), false);
+
+    // Suspending Lab A disables admin role detection & calendar feed
+    await db.update(s.tenants).set({ status: "suspended" }).where(eq(s.tenants.id, "t-a"));
+    assert.equal(await tc.hasAnyActiveTenantAdminRole("u-admin-a"), false);
+    assert.equal(await calendar.resolveTenantCalendarToken("tok-admin-a"), null);
+  });
+});
+
+function splitStatements(sqlText: string) {
+  return sqlText
+    .split("--> statement-breakpoint")
+    .map((stmt) => stmt.trim())
+    .filter(Boolean);
+}
+
+describe("4. Real pre-0009 → 0009 → 0010 live-upgrade simulations", () => {
+  const removeDbFile = (dbFile: string) => {
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      rmSync(`${dbFile}${suffix}`, { force: true });
+    }
+  };
+
+  async function seedLegacyPre0009(client: ReturnType<typeof createClient>) {
+    const allMigrations = readdirSync("drizzle")
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
+    const pre0009 = allMigrations.filter((f) => !f.startsWith("0009_") && !f.startsWith("0010_"));
+    const mig0009 = allMigrations.find((f) => f.startsWith("0009_"));
+    const mig0010 = allMigrations.find((f) => f.startsWith("0010_"));
+    assert.ok(pre0009.length >= 9, "expected migrations 0000 through 0008");
+    assert.ok(mig0009, "expected migration 0009");
+    assert.ok(mig0010, "expected migration 0010");
+
+    for (const file of pre0009) {
+      const sqlText = readFileSync(path.join("drizzle", file), "utf8");
+      for (const stmt of splitStatements(sqlText)) {
+        await client.execute(stmt);
+      }
+    }
+
+    const ts = Math.floor(Date.now() / 1000);
+    await client.execute({
+      sql: `INSERT INTO app_settings (id, lab_name, lab_description, accent_color, registration_mode, allowed_domains, venue_types, research_areas, deadline_warning_days, week_starts_on, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: ["Prod CSE Lab", "Live Dept", "rose", "domains", '["uni.edu"]', '["journal","conference","workshop"]', '["AI"]', 21, 0, ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO users (id, name, email, password_hash, role, designation, department, disabled, must_change_password, session_version, digest_frequency, calendar_token_hash, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'weekly', ?, ?)`,
+      args: ["up-admin", "Prod Admin", "admin@uni.edu", "hash", "admin", "Director", "CSE", "up-cal-admin", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO users (id, name, email, password_hash, role, designation, department, disabled, must_change_password, session_version, digest_frequency, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'weekly', ?)`,
+      args: ["up-sup", "Prod Sup", "sup@uni.edu", "hash", "supervisor", "Prof", "CSE", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO users (id, name, email, password_hash, role, designation, department, disabled, must_change_password, session_version, digest_frequency, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'weekly', ?)`,
+      args: ["up-res", "Prod Res", "res@uni.edu", "hash", "researcher", "PhD", "CSE", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO research_groups (id, name, description, supervisor_id, created_at) VALUES (?, ?, ?, ?, ?)`,
+      args: ["up-g1", "Prod Group", "Main group", "up-sup", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO group_members (group_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)`,
+      args: ["up-g1", "up-sup", "lead", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO group_invites (id, group_id, email, invited_by_id, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)`,
+      args: ["up-gi1", "up-g1", "guest@uni.edu", "up-sup", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO projects (id, group_id, title, status, created_by_id, created_at) VALUES (?, ?, ?, 'active', ?, ?)`,
+      args: ["up-p1", "up-g1", "Prod Project", "up-sup", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO tasks (id, project_id, title, status, priority, assignee_id, created_by_id, position, created_at, updated_at) VALUES (?, ?, ?, 'todo', 'medium', ?, ?, 0, ?, ?)`,
+      args: ["up-t1", "up-p1", "Prod Task", "up-res", "up-sup", ts, ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO venues (id, name, type, created_at) VALUES (?, ?, ?, ?)`,
+      args: ["up-v1", "NeurIPS", "conference", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO submissions (id, group_id, project_id, venue_id, title, status, corresponding_author_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'drafting', ?, ?, ?)`,
+      args: ["up-s1", "up-g1", "up-p1", "up-v1", "Prod Paper", "up-res", ts, ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO library_references (id, group_id, citation_key, entry_type, title, created_at) VALUES (?, ?, ?, 'article', ?, ?)`,
+      args: ["up-r1", "up-g1", "prod2026", "Prod Ref", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO activity_logs (id, actor_id, action, entity_type, entity_id, group_id, project_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: ["up-a1", "up-sup", "created project", "project", "up-p1", "up-g1", "up-p1", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO notifications (id, user_id, message, link, read, created_at) VALUES (?, ?, ?, ?, 0, ?)`,
+      args: ["up-n-ws", "up-res", "Task assigned", "/tasks/up-t1", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO notifications (id, user_id, message, link, read, created_at) VALUES (?, ?, ?, ?, 0, ?)`,
+      args: ["up-n-acct", "up-res", "New login", "/account", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO security_events (id, type, user_id, email, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      args: ["up-se-tenant", "role_changed", "up-admin", "res@uni.edu", "promoted", ts],
+    });
+    await client.execute({
+      sql: `INSERT INTO security_events (id, type, email, detail, created_at) VALUES (?, ?, ?, ?, ?)`,
+      args: ["up-se-global", "login_failed", "bad@uni.edu", "wrong password", ts],
+    });
+
+    return { mig0009, mig0010 };
+  }
+
+  async function assertContractedState(client: ReturnType<typeof createClient>, expectLinksRewritten: boolean) {
+    // Zero FK violations
+    const fkCheck = await client.execute("PRAGMA foreign_key_check;");
+    assert.equal(fkCheck.rows.length, 0, `FK violations found: ${JSON.stringify(fkCheck.rows)}`);
+
+    // app_settings dropped
+    const appSettings = await client.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='app_settings'");
+    assert.equal(appSettings.rows.length, 0, "app_settings should be dropped");
+
+    // users.role & users.calendar_token_hash dropped
+    const userCols = new Set((await client.execute("PRAGMA table_info(users)")).rows.map((r) => String(r.name)));
+    assert.equal(userCols.has("role"), false, "users.role should be dropped");
+    assert.equal(userCols.has("calendar_token_hash"), false, "users.calendar_token_hash should be dropped");
+
+    // Default tenant copied app_settings
+    const [tenantRow] = (await client.execute("SELECT name, accent_color, registration_mode, deadline_warning_days, week_starts_on FROM tenants WHERE id = 'tenant-default'")).rows;
+    assert.equal(tenantRow.name, "Prod CSE Lab");
+    assert.equal(tenantRow.accent_color, "rose");
+    assert.equal(tenantRow.registration_mode, "domains");
+    assert.equal(Number(tenantRow.deadline_warning_days), 21);
+    assert.equal(Number(tenantRow.week_starts_on), 0);
+
+    // Memberships, calendar token hash & super-admin preserved
+    const adminRow = (await client.execute("SELECT is_super_admin FROM users WHERE id = 'up-admin'")).rows[0];
+    assert.equal(Number(adminRow.is_super_admin), 1);
+    assert.equal((await client.execute("SELECT count(*) as n FROM tenant_memberships WHERE tenant_id = 'tenant-default'")).rows[0].n, 3);
+    const adminCal = (await client.execute("SELECT calendar_token_hash FROM tenant_memberships WHERE user_id = 'up-admin'")).rows[0];
+    assert.equal(adminCal.calendar_token_hash, "up-cal-admin");
+
+    // Zero NULL tenant_id on domain tables
+    for (const table of ["research_groups", "group_invites", "projects", "venues", "submissions", "library_references", "activity_logs"]) {
+      const nullCount = Number((await client.execute(`SELECT count(*) as n FROM ${table} WHERE tenant_id IS NULL`)).rows[0].n);
+      assert.equal(nullCount, 0, `expected 0 NULL tenant_id rows in ${table}`);
+    }
+
+    // Notification scoping
+    const wsNotif = (await client.execute("SELECT tenant_id, link FROM notifications WHERE id = 'up-n-ws'")).rows[0];
+    const acctNotif = (await client.execute("SELECT tenant_id, link FROM notifications WHERE id = 'up-n-acct'")).rows[0];
+    assert.equal(wsNotif.tenant_id, "tenant-default");
+    assert.equal(wsNotif.link, expectLinksRewritten ? "/t/default/tasks/up-t1" : "/tasks/up-t1");
+    assert.equal(acctNotif.tenant_id, null);
+    assert.equal(acctNotif.link, "/account");
+  }
+
+  it("Path A: 0000..0008 → 0009 → backfillMultiTenant → 0010", async () => {
+    const dbFile = "test-upgrade-a.db";
+    removeDbFile(dbFile);
+    const client = createClient({ url: `file:${dbFile}`, timeout: 5000 });
+    try {
+      await client.execute("PRAGMA foreign_keys = ON;");
+      const { mig0009, mig0010 } = await seedLegacyPre0009(client);
+
+      for (const stmt of splitStatements(readFileSync(path.join("drizzle", mig0009), "utf8"))) {
+        await client.execute(stmt);
+      }
+
+      const upgradeDb = drizzle(client, { schema: s }) as unknown as DbModule["db"];
+      const res1 = await backfill.backfillMultiTenant(upgradeDb, { rewriteNotificationLinks: true });
+      assert.equal(res1.createdDefaultTenant, true);
+      assert.equal(res1.membershipsCreated, 3);
+      assert.equal(res1.superAdminsPromoted, 1);
+
+      for (const stmt of splitStatements(readFileSync(path.join("drizzle", mig0010), "utf8"))) {
+        await client.execute(stmt);
+      }
+
+      await assertContractedState(client, true);
+
+      const res2 = await backfill.backfillMultiTenant(upgradeDb, { rewriteNotificationLinks: true });
+      assert.equal(res2.createdDefaultTenant, false);
+      assert.equal(res2.membershipsCreated, 0);
+      assert.equal(res2.rowsUpdated.notificationLinksRewritten, 0);
+    } finally {
+      client.close();
+      removeDbFile(dbFile);
+    }
+  });
+
+  it("Path B: 0000..0008 → 0009 → 0010 directly (self-backfilling migration)", async () => {
+    const dbFile = "test-upgrade-b.db";
+    removeDbFile(dbFile);
+    const client = createClient({ url: `file:${dbFile}`, timeout: 5000 });
+    try {
+      await client.execute("PRAGMA foreign_keys = ON;");
+      const { mig0009, mig0010 } = await seedLegacyPre0009(client);
+
+      for (const stmt of splitStatements(readFileSync(path.join("drizzle", mig0009), "utf8"))) {
+        await client.execute(stmt);
+      }
+      for (const stmt of splitStatements(readFileSync(path.join("drizzle", mig0010), "utf8"))) {
+        await client.execute(stmt);
+      }
+
+      await assertContractedState(client, false);
+    } finally {
+      client.close();
+      removeDbFile(dbFile);
+    }
+  });
+});
+
+describe("5. Additional DAL helper & edge-case coverage", () => {
+  before(async () => {
+    await clearAllTables();
+    await db.insert(s.tenants).values([
+      { id: "t-1", slug: "lab-one", name: "Lab One", status: "active", registrationMode: "domains", allowedDomains: ["uni.edu"] },
+      { id: "t-2", slug: "lab-two", name: "Lab Two", status: "active" },
+      { id: "t-3", slug: "lab-three", name: "Lab Three", status: "suspended" },
+    ]);
+    await db.insert(s.users).values([
+      { id: "u-a1", name: "Admin One", email: "a1@uni.edu", passwordHash: "h" },
+      { id: "u-a2", name: "Admin Two", email: "a2@uni.edu", passwordHash: "h", disabled: true },
+      { id: "u-s1", name: "Sup One", email: "s1@uni.edu", passwordHash: "h" },
+      { id: "u-ext", name: "External", email: "ext@outside.org", passwordHash: "h" },
+    ]);
+    await db.insert(s.tenantMemberships).values([
+      { tenantId: "t-1", userId: "u-a1", role: "admin" },
+      { tenantId: "t-1", userId: "u-a2", role: "admin" }, // globally disabled -> must not count
+      { tenantId: "t-1", userId: "u-s1", role: "supervisor" },
+      { tenantId: "t-2", userId: "u-s1", role: "researcher" },
+      { tenantId: "t-3", userId: "u-s1", role: "admin" }, // suspended tenant -> excluded from getUserTenants
+    ]);
+    await db.insert(s.researchGroups).values([
+      { id: "g-1", tenantId: "t-1", name: "G1", supervisorId: "u-s1" },
+      { id: "g-2", tenantId: "t-2", name: "G2", supervisorId: "u-s1" },
+    ]);
+    await db.insert(s.projects).values([
+      { id: "p-1", tenantId: "t-1", groupId: "g-1", title: "P1", createdById: "u-s1" },
+      { id: "p-2", tenantId: "t-2", groupId: "g-2", title: "P2", createdById: "u-s1" },
+    ]);
+    await db.insert(s.submissions).values([
+      { id: "sub-1", tenantId: "t-1", groupId: "g-1", projectId: "p-1", title: "Sub1", correspondingAuthorId: "u-s1" },
+      { id: "sub-2", tenantId: "t-2", groupId: "g-2", title: "Sub2", correspondingAuthorId: "u-s1" },
+    ]);
+    await db.insert(s.tenantInvites).values([
+      { id: "ti-ext", tenantId: "t-2", email: "ext@outside.org", role: "researcher", invitedById: "u-s1", status: "pending" },
+    ]);
+    await db.insert(s.groupInvites).values([
+      { id: "gi-ext", tenantId: "t-1", groupId: "g-1", email: "ext@outside.org", invitedById: "u-s1", status: "pending" },
+    ]);
+  });
+
+  it("covers membership, invite, project/submission, prefix, and domains+groupInvite helpers", async () => {
+    // Admin count ignores globally disabled admin
+    assert.equal(await tc.countActiveTenantAdmins("t-1"), 1);
+
+    // getUserTenants excludes suspended tenant t-3
+    const s1Tenants = await tc.getUserTenants("u-s1");
+    assert.deepEqual(s1Tenants.map((r) => r.tenant.id), ["t-1", "t-2"]);
+
+    // Membership status helpers
+    assert.equal(await tc.isActiveTenantMember("t-1", "u-a1"), true);
+    assert.equal(await tc.isActiveTenantMember("t-1", "u-a2"), false);
+    assert.equal(await tc.isActiveTenantMember("t-2", "u-a1"), false);
+    assert.equal(await tc.getActiveTenantMemberRole("t-1", "u-s1"), "supervisor");
+    assert.equal(await tc.getActiveTenantMemberRole("t-2", "u-s1"), "researcher");
+    assert.equal(await tc.getActiveTenantMemberRole("t-1", "u-a2"), null);
+
+    // Pending invite lookups
+    const allInvites = await groups.getAllPendingInvitesForEmail("EXT@outside.org");
+    assert.deepEqual(allInvites.tenantInvites.map((i) => i.id), ["ti-ext"]);
+    assert.deepEqual(allInvites.groupInvites.map((i) => i.id), ["gi-ext"]);
+    const t1GroupInvites = await groups.getTenantPendingGroupInvites("t-1", "ext@outside.org");
+    assert.deepEqual(t1GroupInvites.map((i) => i.id), ["gi-ext"]);
+    assert.deepEqual(await groups.getTenantPendingGroupInvites("t-2", "ext@outside.org"), []);
+
+    // domains registration mode + pending group invite allows joining
+    const [domTenant] = await db.select().from(s.tenants).where(eq(s.tenants.id, "t-1"));
+    const elig = await tc.evaluateJoinEligibility(
+      domTenant,
+      { id: "u-ext", email: "ext@outside.org", emailVerified: true },
+      { requireVerifiedEmail: true },
+      db,
+    );
+    assert.deepEqual(elig, { allowed: true, role: "researcher" });
+
+    // managedTenantGroups, canManageTenantProject, canViewTenantProject, canViewTenantSubmission
+    const scopeOne = { tenantId: "t-1", tenantSlug: "lab-one", userId: "u-a1", role: "admin" as const };
+    assert.deepEqual((await projects.managedTenantGroups(scopeOne)).map((g) => g.id), ["g-1"]);
+    assert.equal(await projects.canManageTenantProject(scopeOne, { id: "p-1", groupId: "g-1", tenantId: "t-1" }), true);
+    assert.equal(await projects.canManageTenantProject(scopeOne, { id: "p-2", groupId: "g-2", tenantId: "t-2" }), false);
+    assert.equal(await projects.canViewTenantProject(scopeOne, { id: "p-1", groupId: "g-1", tenantId: "t-1" }), true);
+    assert.equal(await projects.canViewTenantProject(scopeOne, { id: "p-2", groupId: "g-2", tenantId: "t-2" }), false);
+    assert.equal(await submissions.canViewTenantSubmission(scopeOne, { groupId: "g-1", tenantId: "t-1" }), true);
+    assert.equal(await submissions.canViewTenantSubmission(scopeOne, { groupId: "g-2", tenantId: "t-2" }), false);
+
+    // Storage prefixes
+    assert.equal(uploads.tenantUploadPrefix("t-1", "sub-1"), "tenants/t-1/submissions/sub-1/");
+    assert.equal(uploads.tenantLogoPrefix("t-1"), "tenants/t-1/settings/");
+    assert.equal(attachments.tenantAttachmentPrefix("t-1", "tk-1"), "tenants/t-1/tasks/tk-1/");
+
+    // PRAGMA foreign_key_check on test-tenancy.db
+    const checkClient = createClient({ url: TEST_DB_URL, timeout: 5000 });
+    try {
+      const fk = await checkClient.execute("PRAGMA foreign_key_check;");
+      assert.equal(fk.rows.length, 0, `FK violations found: ${JSON.stringify(fk.rows)}`);
+    } finally {
+      checkClient.close();
+    }
+  });
+});

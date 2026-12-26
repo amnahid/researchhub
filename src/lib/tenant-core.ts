@@ -1,0 +1,558 @@
+// =============================================================
+// TENANT CORE — pure server/DB multi-tenant helpers (no next/* or
+// react imports, so scripts and Node unit tests can import it
+// directly with --conditions=react-server).
+// =============================================================
+
+import "server-only";
+import { and, asc, count, eq, gt, isNull, or } from "drizzle-orm";
+import { z } from "zod";
+import { db, type DbOrTx } from "@/db";
+import {
+  activityLogs,
+  groupInvites,
+  groupMembers,
+  researchGroups,
+  tenantInvites,
+  tenantMemberships,
+  tenants,
+  users,
+  type Tenant,
+  type USER_ROLES,
+} from "@/db/schema";
+
+type Role = (typeof USER_ROLES)[number];
+
+export const DEFAULT_TENANT_ID = "tenant-default";
+
+export const RESERVED_TENANT_SLUGS = new Set([
+  "api",
+  "admin",
+  "platform",
+  "login",
+  "register",
+  "logout",
+  "forgot-password",
+  "reset-password",
+  "verify-email",
+  "unsubscribe",
+  "account",
+  "workspaces",
+  "workspace",
+  "new",
+  "join",
+  "invite",
+  "invites",
+  "t",
+  "auth",
+  "static",
+  "public",
+  "assets",
+  "_next",
+  "forbidden",
+  "dashboard",
+  "groups",
+  "projects",
+  "tasks",
+  "calendar",
+  "submissions",
+  "library",
+  "venues",
+  "notifications",
+  "settings",
+  "security",
+  "health",
+  "status",
+  "www",
+  "app",
+  "root",
+  "system",
+  "support",
+  "help",
+]);
+
+export const TENANT_SLUG_REGEX = /^[a-z0-9](?:[a-z0-9-]{1,48}[a-z0-9])$/;
+
+export function isValidTenantSlug(slug: string): boolean {
+  if (!TENANT_SLUG_REGEX.test(slug)) return false;
+  if (slug.includes("--")) return false;
+  if (RESERVED_TENANT_SLUGS.has(slug)) return false;
+  return true;
+}
+
+export const TenantSlugSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .refine(
+    (s) => TENANT_SLUG_REGEX.test(s) && !s.includes("--"),
+    "Use 3–50 lowercase letters, numbers, or single hyphens",
+  )
+  .refine((s) => !RESERVED_TENANT_SLUGS.has(s), "That workspace URL is reserved");
+
+export function extractTenantSlugFromPathname(pathname: string): string | null {
+  const match = pathname.match(/^\/(?:api\/)?(?:t|join)\/([a-z0-9-]+)(?:\/|$)/i);
+  if (!match) return null;
+  const slug = match[1].toLowerCase();
+  return isValidTenantSlug(slug) ? slug : null;
+}
+
+export function tenantPath(slug: string, path = ""): string {
+  const suffix = path ? (path.startsWith("/") ? path : `/${path}`) : "";
+  return `/t/${slug}${suffix}`;
+}
+
+export function tenantApiPath(slug: string, path: string): string {
+  const suffix = path.startsWith("/") ? path : `/${path}`;
+  return `/api/t/${slug}${suffix}`;
+}
+
+// ---------- Scope types passed to tenant-scoped DAL functions ----------
+
+export type TenantScope = {
+  tenantId: string;
+  userId: string;
+  role: Role;
+  tenantSlug?: string;
+  email?: string;
+};
+
+export type TenantContextUser = {
+  id: string;
+  name: string;
+  email: string;
+  isSuperAdmin: boolean;
+  emailVerified: boolean;
+};
+
+export type TenantContext<U extends TenantContextUser = TenantContextUser> = {
+  tenant: Tenant;
+  user: U;
+  membership: {
+    role: Role;
+    designation: string | null;
+    department: string | null;
+    joinedAt: Date;
+  };
+  basePath: `/t/${string}`;
+};
+
+export function toTenantScope(ctx: TenantContext | TenantScope): TenantScope {
+  if ("tenant" in ctx) {
+    return {
+      tenantId: ctx.tenant.id,
+      tenantSlug: ctx.tenant.slug,
+      userId: ctx.user.id,
+      role: ctx.membership.role,
+      email: ctx.user.email,
+    };
+  }
+  return ctx;
+}
+
+// ---------- Tenant & membership lookups ----------
+
+export async function getTenantBySlug(slug: string, database: DbOrTx = db): Promise<Tenant | undefined> {
+  const normalized = slug.trim().toLowerCase();
+  if (!normalized || normalized.length > 64) return undefined;
+  const [row] = await database.select().from(tenants).where(eq(tenants.slug, normalized));
+  return row;
+}
+
+export async function getTenantById(tenantId: string, database: DbOrTx = db): Promise<Tenant | undefined> {
+  const [row] = await database.select().from(tenants).where(eq(tenants.id, tenantId));
+  return row;
+}
+
+export async function getTenantMembership(tenantId: string, userId: string, database: DbOrTx = db) {
+  const [row] = await database
+    .select()
+    .from(tenantMemberships)
+    .where(and(eq(tenantMemberships.tenantId, tenantId), eq(tenantMemberships.userId, userId)));
+  return row;
+}
+
+export async function isActiveTenantMember(
+  tenantId: string,
+  userId: string,
+  database: DbOrTx = db,
+): Promise<boolean> {
+  const [row] = await database
+    .select({ userId: tenantMemberships.userId })
+    .from(tenantMemberships)
+    .innerJoin(users, eq(tenantMemberships.userId, users.id))
+    .where(
+      and(
+        eq(tenantMemberships.tenantId, tenantId),
+        eq(tenantMemberships.userId, userId),
+        eq(tenantMemberships.disabled, false),
+        eq(users.disabled, false),
+      ),
+    );
+  return !!row;
+}
+
+export async function getActiveTenantMemberRole(
+  tenantId: string,
+  userId: string,
+  database: DbOrTx = db,
+): Promise<Role | null> {
+  const [row] = await database
+    .select({ role: tenantMemberships.role })
+    .from(tenantMemberships)
+    .innerJoin(users, eq(tenantMemberships.userId, users.id))
+    .where(
+      and(
+        eq(tenantMemberships.tenantId, tenantId),
+        eq(tenantMemberships.userId, userId),
+        eq(tenantMemberships.disabled, false),
+        eq(users.disabled, false),
+      ),
+    );
+  return row?.role ?? null;
+}
+
+export async function getUserTenants(userId: string, database: DbOrTx = db) {
+  return database
+    .select({
+      tenant: tenants,
+      role: tenantMemberships.role,
+      designation: tenantMemberships.designation,
+      department: tenantMemberships.department,
+      joinedAt: tenantMemberships.joinedAt,
+    })
+    .from(tenantMemberships)
+    .innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
+    .where(
+      and(
+        eq(tenantMemberships.userId, userId),
+        eq(tenantMemberships.disabled, false),
+        eq(tenants.status, "active"),
+      ),
+    )
+    .orderBy(asc(tenants.name));
+}
+
+export async function hasAnyActiveTenantAdminRole(userId: string, database: DbOrTx = db): Promise<boolean> {
+  const [row] = await database
+    .select({ tenantId: tenantMemberships.tenantId })
+    .from(tenantMemberships)
+    .innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
+    .where(
+      and(
+        eq(tenantMemberships.userId, userId),
+        eq(tenantMemberships.role, "admin"),
+        eq(tenantMemberships.disabled, false),
+        eq(tenants.status, "active"),
+      ),
+    )
+    .limit(1);
+  return !!row;
+}
+
+export async function countActiveTenantAdmins(tenantId: string, database: DbOrTx = db): Promise<number> {
+  const [row] = await database
+    .select({ n: count() })
+    .from(tenantMemberships)
+    .innerJoin(users, eq(tenantMemberships.userId, users.id))
+    .where(
+      and(
+        eq(tenantMemberships.tenantId, tenantId),
+        eq(tenantMemberships.role, "admin"),
+        eq(tenantMemberships.disabled, false),
+        eq(users.disabled, false),
+      ),
+    );
+  return row.n;
+}
+
+// ---------- Self-serve tenant creation ----------
+
+export async function createTenantWithAdmin(
+  input: {
+    name: string;
+    slug: string;
+    description?: string | null;
+    creatorId: string;
+    designation?: string | null;
+    department?: string | null;
+  },
+  database: typeof db = db,
+): Promise<{ ok: true; tenant: Tenant } | { ok: false; reason: "invalid_slug" | "slug_taken" }> {
+  const parsedSlug = TenantSlugSchema.safeParse(input.slug);
+  if (!parsedSlug.success) {
+    return { ok: false, reason: "invalid_slug" };
+  }
+  const slug = parsedSlug.data;
+
+  return database.transaction(async (tx) => {
+    const [tenant] = await tx
+      .insert(tenants)
+      .values({
+        slug,
+        name: input.name.trim(),
+        description: input.description?.trim() || null,
+        status: "active",
+        createdById: input.creatorId,
+      })
+      .onConflictDoNothing({ target: tenants.slug })
+      .returning();
+
+    if (!tenant) {
+      return { ok: false, reason: "slug_taken" };
+    }
+
+    await tx.insert(tenantMemberships).values({
+      tenantId: tenant.id,
+      userId: input.creatorId,
+      role: "admin",
+      designation: input.designation ?? null,
+      department: input.department ?? null,
+    });
+
+    await tx.insert(activityLogs).values({
+      tenantId: tenant.id,
+      actorId: input.creatorId,
+      action: `created workspace ${tenant.name}`,
+      entityType: "tenant",
+      entityId: tenant.id,
+    });
+
+    return { ok: true, tenant };
+  });
+}
+
+// ---------- Join policies & invites ----------
+
+export type JoinEligibility =
+  | {
+      allowed: false;
+      reason:
+        | "suspended"
+        | "already_member"
+        | "membership_disabled"
+        | "email_unverified"
+        | "invite_required"
+        | "domain_not_allowed";
+    }
+  | {
+      allowed: true;
+      role: Role;
+      tenantInviteId?: string;
+    };
+
+export async function evaluateJoinEligibility(
+  tenant: Tenant,
+  user: { id: string; email: string; emailVerified: boolean },
+  options: { requireVerifiedEmail?: boolean } = {},
+  database: DbOrTx = db,
+): Promise<JoinEligibility> {
+  if (tenant.status !== "active") {
+    return { allowed: false, reason: "suspended" };
+  }
+
+  const existing = await getTenantMembership(tenant.id, user.id, database);
+  if (existing) {
+    return existing.disabled
+      ? { allowed: false, reason: "membership_disabled" }
+      : { allowed: false, reason: "already_member" };
+  }
+
+  if (options.requireVerifiedEmail && !user.emailVerified) {
+    return { allowed: false, reason: "email_unverified" };
+  }
+
+  const email = user.email.trim().toLowerCase();
+  const now = new Date();
+
+  const [[tenantInvite], [groupInvite]] = await Promise.all([
+    database
+      .select({ id: tenantInvites.id, role: tenantInvites.role })
+      .from(tenantInvites)
+      .where(
+        and(
+          eq(tenantInvites.tenantId, tenant.id),
+          eq(tenantInvites.email, email),
+          eq(tenantInvites.status, "pending"),
+          or(isNull(tenantInvites.expiresAt), gt(tenantInvites.expiresAt, now)),
+        ),
+      )
+      .limit(1),
+    database
+      .select({ id: groupInvites.id })
+      .from(groupInvites)
+      .where(
+        and(
+          eq(groupInvites.tenantId, tenant.id),
+          eq(groupInvites.email, email),
+          eq(groupInvites.status, "pending"),
+        ),
+      )
+      .limit(1),
+  ]);
+
+  if (tenant.registrationMode === "invite") {
+    if (tenantInvite) {
+      return { allowed: true, role: tenantInvite.role, tenantInviteId: tenantInvite.id };
+    }
+    if (groupInvite) {
+      return { allowed: true, role: "researcher" };
+    }
+    return { allowed: false, reason: "invite_required" };
+  }
+
+  if (tenant.registrationMode === "domains") {
+    const domain = email.split("@")[1] ?? "";
+    const allowed = tenant.allowedDomains.map((d) => d.trim().toLowerCase());
+    if (!allowed.includes(domain)) {
+      // Explicit direct tenant invite or pending group invite still grants access
+      if (tenantInvite) {
+        return { allowed: true, role: tenantInvite.role, tenantInviteId: tenantInvite.id };
+      }
+      if (groupInvite) {
+        return { allowed: true, role: "researcher" };
+      }
+      return { allowed: false, reason: "domain_not_allowed" };
+    }
+  }
+
+  return {
+    allowed: true,
+    role: tenantInvite?.role ?? "researcher",
+    tenantInviteId: tenantInvite?.id,
+  };
+}
+
+export async function joinTenant(
+  tenant: Tenant,
+  user: { id: string; email: string; emailVerified: boolean; name?: string },
+  opts: { requireVerifiedEmail?: boolean } = {},
+  database: typeof db = db,
+): Promise<
+  | { ok: true; role: Role; tenantInviteId?: string }
+  | { ok: false; reason: Extract<JoinEligibility, { allowed: false }>["reason"] }
+> {
+  return database.transaction(async (tx) => {
+    const eligibility = await evaluateJoinEligibility(tenant, user, opts, tx);
+    if (!eligibility.allowed) {
+      return { ok: false, reason: eligibility.reason };
+    }
+
+    await tx
+      .insert(tenantMemberships)
+      .values({
+        tenantId: tenant.id,
+        userId: user.id,
+        role: eligibility.role,
+      })
+      .onConflictDoNothing({ target: [tenantMemberships.tenantId, tenantMemberships.userId] });
+
+    if (eligibility.tenantInviteId) {
+      await tx
+        .update(tenantInvites)
+        .set({ status: "accepted" })
+        .where(eq(tenantInvites.id, eligibility.tenantInviteId));
+    }
+
+    await tx.insert(activityLogs).values({
+      tenantId: tenant.id,
+      actorId: user.id,
+      action: `joined workspace ${tenant.name}`,
+      entityType: "tenant",
+      entityId: tenant.id,
+    });
+
+    return { ok: true, role: eligibility.role, tenantInviteId: eligibility.tenantInviteId };
+  });
+}
+
+// Accepting a group invite auto-adds the user as a researcher in that tenant
+// ONLY if they do not already have a disabled membership in the tenant.
+export async function acceptGroupInviteWithTenant(
+  user: { id: string; email: string; emailVerified: boolean; name: string },
+  inviteId: string,
+  opts: { requireVerifiedEmail?: boolean } = {},
+  database: typeof db = db,
+): Promise<
+  | { ok: true; group: typeof researchGroups.$inferSelect; tenant: Tenant; addedToTenant: boolean }
+  | { ok: false; reason: "not_found" | "email_unverified" | "tenant_suspended" | "membership_disabled" }
+> {
+  if (opts.requireVerifiedEmail && !user.emailVerified) {
+    return { ok: false, reason: "email_unverified" };
+  }
+
+  return database.transaction(async (tx) => {
+    const [invite] = await tx
+      .select()
+      .from(groupInvites)
+      .where(eq(groupInvites.id, inviteId));
+
+    if (
+      !invite ||
+      invite.status !== "pending" ||
+      invite.email.trim().toLowerCase() !== user.email.trim().toLowerCase()
+    ) {
+      return { ok: false, reason: "not_found" };
+    }
+
+    const [group] = await tx
+      .select()
+      .from(researchGroups)
+      .where(eq(researchGroups.id, invite.groupId));
+    if (!group || !group.tenantId) {
+      return { ok: false, reason: "not_found" };
+    }
+
+    if (invite.tenantId && invite.tenantId !== group.tenantId) {
+      return { ok: false, reason: "not_found" };
+    }
+
+    const [tenant] = await tx.select().from(tenants).where(eq(tenants.id, group.tenantId));
+    if (!tenant) {
+      return { ok: false, reason: "not_found" };
+    }
+    if (tenant.status !== "active") {
+      return { ok: false, reason: "tenant_suspended" };
+    }
+
+    // Check existing tenant membership — NEVER re-enable a disabled membership!
+    const existingMembership = await getTenantMembership(tenant.id, user.id, tx);
+    if (existingMembership?.disabled) {
+      return { ok: false, reason: "membership_disabled" };
+    }
+
+    let addedToTenant = false;
+    if (!existingMembership) {
+      await tx
+        .insert(tenantMemberships)
+        .values({
+          tenantId: tenant.id,
+          userId: user.id,
+          role: "researcher",
+        })
+        .onConflictDoNothing({ target: [tenantMemberships.tenantId, tenantMemberships.userId] });
+      addedToTenant = true;
+    }
+
+    await tx
+      .insert(groupMembers)
+      .values({ groupId: group.id, userId: user.id, role: "member" })
+      .onConflictDoNothing();
+
+    await tx
+      .update(groupInvites)
+      .set({ status: "accepted" })
+      .where(eq(groupInvites.id, invite.id));
+
+    await tx.insert(activityLogs).values({
+      tenantId: tenant.id,
+      actorId: user.id,
+      action: `joined group ${group.name}`,
+      entityType: "group",
+      entityId: group.id,
+      groupId: group.id,
+    });
+
+    return { ok: true, group, tenant, addedToTenant };
+  });
+}

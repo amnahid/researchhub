@@ -1,28 +1,35 @@
 // =============================================================
-// LIBRARY PERMISSIONS
-//   view + add      → anyone who can view the group (members, its supervisor, admins)
-//   edit + delete   → whoever added the reference, or a manager (supervisor / admin)
-// Outsiders get nothing: pages say 404/forbidden, the API 404/403.
+// LIBRARY PERMISSIONS (tenant-scoped)
 // =============================================================
 
 import "server-only";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { libraryReferences } from "@/db/schema";
-import type { CurrentUser } from "./auth";
-import { canManageGroup, canViewGroup, getGroup } from "./groups";
+import { canManageTenantGroup, canViewTenantGroup, getTenantGroup } from "./groups";
+import { toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
 
-export async function getLibraryAccess(user: CurrentUser, groupId: string) {
-  const group = await getGroup(groupId.slice(0, 100));
+export async function getTenantLibraryAccess(ctx: TenantContext | TenantScope, groupId: string) {
+  const scope = toTenantScope(ctx);
+  const group = await getTenantGroup(scope.tenantId, groupId.slice(0, 100));
   if (!group) return null;
-  const canView = await canViewGroup(user, group.id);
-  return { group, canView, canAdd: canView, canManage: canView && canManageGroup(user, group) };
+  const canView = await canViewTenantGroup(scope, group.id);
+  return {
+    group,
+    canView,
+    canAdd: canView,
+    canManage: canView && canManageTenantGroup(scope, group),
+  };
 }
 
-export async function getReferenceAccess(user: CurrentUser, referenceId: string) {
-  const [ref] = await db.select().from(libraryReferences).where(eq(libraryReferences.id, referenceId.slice(0, 100)));
+export async function getTenantReferenceAccess(ctx: TenantContext | TenantScope, referenceId: string) {
+  const scope = toTenantScope(ctx);
+  const [ref] = await db
+    .select()
+    .from(libraryReferences)
+    .where(and(eq(libraryReferences.id, referenceId.slice(0, 100)), eq(libraryReferences.tenantId, scope.tenantId)));
   if (!ref) return null;
-  const access = await getLibraryAccess(user, ref.groupId);
-  if (!access?.canView) return null; // outsiders: as if it didn't exist
-  return { ref, ...access, canEdit: access.canManage || ref.addedById === user.id };
+  const access = await getTenantLibraryAccess(scope, ref.groupId);
+  if (!access?.canView) return null;
+  return { ref, ...access, canEdit: access.canManage || ref.addedById === scope.userId };
 }

@@ -8,10 +8,10 @@
 import "server-only";
 import { and, asc, eq, exists, or } from "drizzle-orm";
 import { db } from "@/db";
-import { groupMembers, researchGroups, tasks, users } from "@/db/schema";
-import type { CurrentUser } from "./auth";
-import { getProjectAccess } from "./projects";
-import { getAuthorIds, getSubmissionAccess } from "./submissions";
+import { groupMembers, researchGroups, tasks, tenantMemberships, users } from "@/db/schema";
+import { getTenantProjectAccess } from "./projects";
+import { getAuthorIds, getTenantSubmissionAccess } from "./submissions";
+import { tenantPath, toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
 
 export type CommentTarget = { taskId: string } | { submissionId: string };
 
@@ -36,42 +36,43 @@ export function targetFromForm(formData: FormData): CommentTarget | undefined {
   return undefined;
 }
 
-// undefined = the task/submission doesn't exist
-export async function getCommentTargetAccess(
-  user: CurrentUser,
+// =============================================================
+// MULTI-TENANT COMMENT HELPERS
+// =============================================================
+
+export async function getTenantCommentTargetAccess(
+  ctx: TenantContext | TenantScope,
   target: CommentTarget,
 ): Promise<CommentTargetAccess | undefined> {
+  const scope = toTenantScope(ctx);
+  const prefix = (path: string) => (scope.tenantSlug ? tenantPath(scope.tenantSlug, path) : path);
+
   if ("taskId" in target) {
     const [task] = await db.select().from(tasks).where(eq(tasks.id, target.taskId));
     if (!task) return undefined;
-    const access = await getProjectAccess(user, task.projectId);
+    const access = await getTenantProjectAccess(scope, task.projectId);
     if (!access) return undefined;
-    const [group] = await db
-      .select({ supervisorId: researchGroups.supervisorId })
-      .from(researchGroups)
-      .where(eq(researchGroups.id, access.project.groupId));
     return {
       canView: access.canView,
       canModerate: access.canManage,
       label: task.title,
-      link: `/tasks/${task.id}`,
-      // The assignee, the task's creator and the group supervisor
-      notifyUserIds: [task.assigneeId, task.createdById, group.supervisorId],
+      link: prefix(`/tasks/${task.id}`),
+      notifyUserIds: [task.assigneeId, task.createdById, access.supervisorId],
       entityType: "task",
       entityId: task.id,
       groupId: access.project.groupId,
       projectId: access.project.id,
     };
   }
-  const access = await getSubmissionAccess(user, target.submissionId);
+
+  const access = await getTenantSubmissionAccess(scope, target.submissionId);
   if (!access) return undefined;
   const { submission, group } = access;
   return {
     canView: access.canView,
     canModerate: access.isManager,
     label: submission.title,
-    link: `/submissions/${submission.id}`,
-    // The authors and the group supervisor
+    link: prefix(`/submissions/${submission.id}`),
     notifyUserIds: [...(await getAuthorIds(submission.id)), group.supervisorId],
     entityType: "submission",
     entityId: submission.id,
@@ -80,20 +81,45 @@ export async function getCommentTargetAccess(
   };
 }
 
-// Everyone who can VIEW things in a group (and so may be @mentioned
-// on its tasks and papers): admins, the group's supervisor and its members.
-// Disabled accounts are left out. Matches canViewProject / canViewSubmission.
-export async function groupViewers(groupId: string) {
+// Everyone in THIS tenant who can view items in a group (active tenant admins,
+// the group's supervisor, and its members). Returns [] if group is outside tenantId.
+export async function tenantGroupViewers(tenantId: string, groupId: string) {
+  const [group] = await db
+    .select({ id: researchGroups.id })
+    .from(researchGroups)
+    .where(and(eq(researchGroups.id, groupId), eq(researchGroups.tenantId, tenantId)));
+  if (!group) return [];
+
   return db
     .select({ id: users.id, name: users.name })
     .from(users)
+    .innerJoin(
+      tenantMemberships,
+      and(eq(tenantMemberships.tenantId, tenantId), eq(tenantMemberships.userId, users.id), eq(tenantMemberships.disabled, false)),
+    )
     .where(
       and(
         eq(users.disabled, false),
         or(
-          eq(users.role, "admin"),
-          exists(db.select({ x: researchGroups.id }).from(researchGroups).where(and(eq(researchGroups.id, groupId), eq(researchGroups.supervisorId, users.id)))),
-          exists(db.select({ x: groupMembers.userId }).from(groupMembers).where(and(eq(groupMembers.groupId, groupId), eq(groupMembers.userId, users.id)))),
+          eq(tenantMemberships.role, "admin"),
+          exists(
+            db
+              .select({ x: researchGroups.id })
+              .from(researchGroups)
+              .where(
+                and(
+                  eq(researchGroups.id, groupId),
+                  eq(researchGroups.tenantId, tenantId),
+                  eq(researchGroups.supervisorId, users.id),
+                ),
+              ),
+          ),
+          exists(
+            db
+              .select({ x: groupMembers.userId })
+              .from(groupMembers)
+              .where(and(eq(groupMembers.groupId, groupId), eq(groupMembers.userId, users.id))),
+          ),
         ),
       ),
     )

@@ -18,7 +18,7 @@ function mentionQuery(text: string, caret: number) {
   return match ? { query: match[2], start: caret - match[2].length - 1 } : null;
 }
 
-export function CommentForm({ target }: { target: CommentTarget }) {
+export function CommentForm({ tenantSlug, target }: { tenantSlug: string; target: CommentTarget }) {
   const [state, formAction, pending] = useActionState(addComment, undefined);
   useResultToast(state, { inlineErrors: true }); // success as a toast; errors stay inline
   const box = useRef<HTMLTextAreaElement>(null);
@@ -33,7 +33,7 @@ export function CommentForm({ target }: { target: CommentTarget }) {
     const params = new URLSearchParams({ ...("taskId" in target ? { taskId: target.taskId } : { submissionId: target.submissionId }), q: at.query });
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      fetch(`/api/mentions?${params}`, { signal: controller.signal })
+      fetch(`/api/t/${encodeURIComponent(tenantSlug)}/mentions?${params}`, { signal: controller.signal })
         .then((res) => (res.ok ? res.json() : { people: [] }))
         .then((data: { people: Person[] }) => {
           setPeople(data.people);
@@ -45,7 +45,7 @@ export function CommentForm({ target }: { target: CommentTarget }) {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [at, target]);
+  }, [at, target, tenantSlug]);
 
   const open = !!at && people.length > 0;
 
@@ -87,6 +87,7 @@ export function CommentForm({ target }: { target: CommentTarget }) {
 
   return (
     <form action={formAction} className="space-y-2">
+      <input type="hidden" name="tenantSlug" value={tenantSlug} />
       {"taskId" in target ? (
         <input type="hidden" name="taskId" value={target.taskId} />
       ) : (

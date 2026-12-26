@@ -1,0 +1,569 @@
+// =============================================================
+// SEED CORE — reusable, transactional local database seeder.
+// Shared by the `src/db/seed.ts` CLI and the Playwright E2E
+// `resetDb()` helper (called in-process with cached bcrypt hash
+// and a single SQLite transaction per reset).
+// =============================================================
+
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { createClient, type Client } from "@libsql/client";
+import bcrypt from "bcryptjs";
+import { drizzle } from "drizzle-orm/libsql";
+import * as s from "./schema";
+import { removeFolder, saveFile } from "../lib/storage";
+import { DEMO_ADMIN_TOTP_SECRET } from "../lib/demo";
+import { encryptTotpSecret } from "../lib/totp";
+
+export type SeedOptions = {
+  databaseUrl?: string;
+  uploadsDir?: string;
+  totpEncryptionKey?: string;
+  silent?: boolean;
+};
+
+type CachedClient = {
+  client: Client;
+  db: ReturnType<typeof drizzle<typeof s>>;
+};
+
+const clientCache = new Map<string, CachedClient>();
+let passwordHashPromise: Promise<string> | null = null;
+
+function getSeedDb(databaseUrl: string) {
+  let cached = clientCache.get(databaseUrl);
+  if (!cached) {
+    const client = createClient({ url: databaseUrl, timeout: 5000 });
+    const db = drizzle({ client, schema: s });
+    cached = { client, db };
+    clientCache.set(databaseUrl, cached);
+  }
+  return cached.db;
+}
+
+export function closeSeedClients() {
+  for (const { client } of clientCache.values()) {
+    client.close();
+  }
+  clientCache.clear();
+}
+
+function getDemoPasswordHash() {
+  if (!passwordHashPromise) {
+    passwordHashPromise = bcrypt.hash("password123", 10);
+  }
+  return passwordHashPromise;
+}
+
+function makePdf(text: string) {
+  const safe = text.replace(/[()\\]/g, "");
+  const stream = `BT /F1 18 Tf 72 720 Td (${safe}) Tj ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let out = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  objects.forEach((body, i) => {
+    offsets.push(out.length);
+    out += `${i + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  out += offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(out);
+}
+
+const DAY = 24 * 60 * 60 * 1000;
+const daysFromNow = (n: number) => new Date(Date.now() + n * DAY);
+
+const DEMO_FILES = [
+  { fileName: "fediot-ids-v1.pdf", note: "First full draft", title: "FedIoT-IDS (draft v1)" },
+  { fileName: "lightweight-ad-v1.pdf", note: "Submitted version", title: "Lightweight Anomaly Detection (v1)" },
+  { fileName: "lightweight-ad-v2.pdf", note: "Revision addressing reviewer 2", title: "Lightweight Anomaly Detection (v2)" },
+  { fileName: "bio-alphafold-v1.pdf", note: "BioAI Lab draft", title: "AlphaFold Variant Analysis (v1)" },
+] as const;
+
+export async function seedDatabase(options: SeedOptions = {}) {
+  const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL ?? "file:local.db";
+  const silent = options.silent ?? false;
+  const log = (...args: unknown[]) => {
+    if (!silent) console.log(...args);
+  };
+
+  // SAFETY CHECK: the seed DELETES everything first. It must never run against
+  // the live (Turso) database, so it refuses any DATABASE_URL that isn't a
+  // local "file:" database.
+  if (!databaseUrl.startsWith("file:")) {
+    throw new Error("Refusing to seed: DATABASE_URL is not a local file: database.");
+  }
+
+  delete process.env.BLOB_READ_WRITE_TOKEN;
+  if (options.uploadsDir) {
+    process.env.UPLOADS_DIR = options.uploadsDir;
+  }
+  if (options.totpEncryptionKey) {
+    process.env.TOTP_ENCRYPTION_KEY = options.totpEncryptionKey;
+  }
+
+  const db = getSeedDb(databaseUrl);
+  const passwordHash = await getDemoPasswordHash();
+  const adminTwoStep = { totpSecret: encryptTotpSecret(DEMO_ADMIN_TOTP_SECRET), totpEnabledAt: new Date() };
+  const uploadsRoot = path.resolve(process.cwd(), process.env.UPLOADS_DIR ?? "uploads");
+
+  // Perform filesystem cleanup/creation outside the DB transaction.
+  await Promise.all([removeFolder("tenants"), removeFolder("submissions"), removeFolder("tasks")]);
+  await Promise.all(
+    DEMO_FILES.map(async (f) => {
+      const target = path.join(uploadsRoot, "demo", f.fileName);
+      if (!existsSync(target)) {
+        await saveFile(`demo/${f.fileName}`, makePdf(f.title));
+      }
+    }),
+  );
+
+  log("🧹 Clearing old data...");
+  await db.transaction(async (tx) => {
+    const keptSessions = (await tx.select().from(s.sessions)).filter((row) => row.userId.startsWith("user-"));
+    await tx.delete(s.emailOutbox);
+    await tx.delete(s.emailTokens);
+    await tx.delete(s.recoveryCodes);
+    await tx.delete(s.sessions);
+    await tx.delete(s.securityEvents);
+    await tx.delete(s.loginAttempts);
+    await tx.delete(s.rateLimits);
+    await tx.delete(s.activityLogs);
+    await tx.delete(s.notifications);
+    await tx.delete(s.submissionReferences);
+    await tx.delete(s.projectReferences);
+    await tx.delete(s.libraryReferences);
+    await tx.delete(s.taskAttachments);
+    await tx.delete(s.taskChecklistItems);
+    await tx.delete(s.pushOutbox);
+    await tx.delete(s.pushSubscriptions);
+    await tx.delete(s.commentMentions);
+    await tx.delete(s.comments);
+    await tx.delete(s.reviewDecisions);
+    await tx.delete(s.manuscriptVersions);
+    await tx.delete(s.submissionAuthors);
+    await tx.delete(s.submissions);
+    await tx.delete(s.venues);
+    await tx.delete(s.tasks);
+    await tx.delete(s.milestones);
+    await tx.delete(s.projectMembers);
+    await tx.delete(s.projects);
+    await tx.delete(s.groupInvites);
+    await tx.delete(s.groupMembers);
+    await tx.delete(s.researchGroups);
+    await tx.delete(s.tenantInvites);
+    await tx.delete(s.tenantMemberships);
+    await tx.delete(s.tenants);
+    await tx.delete(s.users);
+
+    // ---------- USERS ----------
+    log("👤 Creating users...");
+    const dept = "Department of Computer Science and Engineering";
+    const bioDept = "Department of Computational Biology";
+    const emailVerifiedAt = new Date();
+
+    const [admin, kamal, nusrat, arif, sadia, tanvir, mim, bioAdmin, bioSup, bioRes, dual] = await tx
+      .insert(s.users)
+      .values([
+        { id: "user-admin", name: "Lab Admin", email: "admin@lab.test", isSuperAdmin: true, designation: "Research Office", department: dept, passwordHash, emailVerifiedAt, ...adminTwoStep },
+        { id: "user-kamal", name: "Dr. Kamal Hossain", email: "kamal@lab.test", designation: "Associate Professor", department: dept, passwordHash, emailVerifiedAt },
+        { id: "user-nusrat", name: "Dr. Nusrat Jahan", email: "nusrat@lab.test", designation: "Assistant Professor", department: dept, passwordHash, emailVerifiedAt },
+        { id: "user-arif", name: "Arif Hasan", email: "arif@lab.test", designation: "MSc Student", department: dept, passwordHash, emailVerifiedAt },
+        { id: "user-sadia", name: "Sadia Islam", email: "sadia@lab.test", designation: "BSc Thesis Student", department: dept, passwordHash, emailVerifiedAt },
+        { id: "user-tanvir", name: "Tanvir Ahmed", email: "tanvir@lab.test", designation: "Research Assistant", department: dept, passwordHash, emailVerifiedAt },
+        { id: "user-mim", name: "Mim Akter", email: "mim@lab.test", designation: "BSc Thesis Student", department: dept, passwordHash, emailVerifiedAt },
+        // Second tenant (bio-lab) users
+        { id: "user-bio-admin", name: "Bio Admin", email: "bio-admin@bio.test", isSuperAdmin: false, designation: "Lab Director", department: bioDept, passwordHash, emailVerifiedAt, ...adminTwoStep },
+        { id: "user-bio-sup", name: "Dr. Tariq Rahman", email: "bio-sup@bio.test", designation: "Principal Investigator", department: bioDept, passwordHash, emailVerifiedAt },
+        { id: "user-bio-res", name: "Nadia Chowdhury", email: "bio-res@bio.test", designation: "PhD Fellow", department: bioDept, passwordHash, emailVerifiedAt },
+        // Dual-workspace user: researcher in default, supervisor in bio-lab
+        { id: "user-dual", name: "Farhan Karim", email: "dual@lab.test", designation: "Visiting Fellow", department: "Cross-Lab", passwordHash, emailVerifiedAt },
+      ])
+      .returning();
+    if (keptSessions.length) await tx.insert(s.sessions).values(keptSessions);
+
+    // ---------- TENANTS & MEMBERSHIPS ----------
+    const tenantId = "tenant-default";
+    const bioTenantId = "tenant-bio-lab";
+    await tx.insert(s.tenants).values([
+      {
+        id: tenantId,
+        slug: "default",
+        name: "ResearchHub",
+        description: "Department of Computer Science & Engineering",
+        status: "active",
+        accentColor: "indigo",
+        registrationMode: "open",
+        allowedDomains: [],
+        venueTypes: ["journal", "conference"],
+        researchAreas: ["Network security", "Machine learning", "Natural language processing"],
+        deadlineWarningDays: 30,
+        weekStartsOn: 6,
+        timezone: "Asia/Dhaka",
+        createdById: admin.id,
+      },
+      {
+        id: bioTenantId,
+        slug: "bio-lab",
+        name: "BioAI Lab",
+        description: "Computational Biology & Bioinformatics",
+        status: "active",
+        accentColor: "emerald",
+        registrationMode: "domains",
+        allowedDomains: ["bio.test"],
+        venueTypes: ["journal", "conference", "preprint"],
+        researchAreas: ["Bioinformatics", "Medical imaging"],
+        deadlineWarningDays: 21,
+        weekStartsOn: 1,
+        timezone: "UTC",
+        createdById: bioAdmin.id,
+      },
+    ]);
+
+    await tx.insert(s.tenantMemberships).values([
+      // default tenant (original 7 users + dual as researcher)
+      { tenantId, userId: admin.id, role: "admin", designation: admin.designation, department: dept },
+      { tenantId, userId: kamal.id, role: "supervisor", designation: kamal.designation, department: dept },
+      { tenantId, userId: nusrat.id, role: "supervisor", designation: nusrat.designation, department: dept },
+      { tenantId, userId: arif.id, role: "researcher", designation: arif.designation, department: dept },
+      { tenantId, userId: sadia.id, role: "researcher", designation: sadia.designation, department: dept },
+      { tenantId, userId: tanvir.id, role: "researcher", designation: tanvir.designation, department: dept },
+      { tenantId, userId: mim.id, role: "researcher", designation: mim.designation, department: dept },
+      { tenantId, userId: dual.id, role: "researcher", designation: dual.designation, department: "Cross-Lab" },
+      // bio-lab tenant (admin@lab.test is deliberately NOT a member — privacy-first super-admin!)
+      { tenantId: bioTenantId, userId: bioAdmin.id, role: "admin", designation: bioAdmin.designation, department: bioDept },
+      { tenantId: bioTenantId, userId: bioSup.id, role: "supervisor", designation: bioSup.designation, department: bioDept },
+      { tenantId: bioTenantId, userId: bioRes.id, role: "researcher", designation: bioRes.designation, department: bioDept },
+      { tenantId: bioTenantId, userId: dual.id, role: "supervisor", designation: dual.designation, department: "Cross-Lab" },
+    ]);
+
+    // ---------- GROUPS ----------
+    log("👥 Creating research groups...");
+    const [netsec, ai, genomics] = await tx
+      .insert(s.researchGroups)
+      .values([
+        { tenantId, name: "Network Security Lab", description: "Intrusion detection, IoT security and secure networking.", supervisorId: kamal.id },
+        { tenantId, name: "Applied AI Lab", description: "NLP and machine learning for Bangla language and social good.", supervisorId: nusrat.id },
+        { tenantId: bioTenantId, name: "Genomics Group", description: "Protein structure prediction and variant analysis.", supervisorId: bioSup.id },
+      ])
+      .returning();
+
+    await tx.insert(s.groupMembers).values([
+      { groupId: netsec.id, userId: kamal.id, role: "lead" },
+      { groupId: netsec.id, userId: arif.id },
+      { groupId: netsec.id, userId: tanvir.id },
+      { groupId: ai.id, userId: nusrat.id, role: "lead" },
+      { groupId: ai.id, userId: sadia.id },
+      { groupId: ai.id, userId: mim.id },
+      { groupId: ai.id, userId: tanvir.id },
+      // bio-lab
+      { groupId: genomics.id, userId: bioSup.id, role: "lead" },
+      { groupId: genomics.id, userId: bioRes.id },
+      { groupId: genomics.id, userId: dual.id },
+    ]);
+
+    await tx.insert(s.groupInvites).values([
+      { tenantId, groupId: netsec.id, email: "newstudent@lab.test", invitedById: kamal.id },
+      { tenantId, groupId: netsec.id, email: "sadia@lab.test", invitedById: kamal.id },
+    ]);
+
+    // ---------- PROJECTS ----------
+    log("📁 Creating projects, milestones and tasks...");
+    const [ids, fakeNews, botnet, folding] = await tx
+      .insert(s.projects)
+      .values([
+        {
+          tenantId,
+          groupId: netsec.id,
+          title: "IoT Intrusion Detection with Federated Learning",
+          description: "Privacy-preserving intrusion detection for smart-home IoT devices.",
+          status: "active",
+          researchArea: "Network security",
+          startDate: daysFromNow(-60),
+          endDate: daysFromNow(120),
+          createdById: kamal.id,
+        },
+        {
+          tenantId,
+          groupId: ai.id,
+          title: "Bangla Fake News Detection with LLMs",
+          description: "Fine-tuning multilingual language models to detect misinformation in Bangla news.",
+          status: "active",
+          researchArea: "Natural language processing",
+          startDate: daysFromNow(-30),
+          endDate: daysFromNow(150),
+          createdById: nusrat.id,
+        },
+        {
+          tenantId,
+          groupId: netsec.id,
+          title: "Botnet Traffic Dataset Survey",
+          description: "Survey of public botnet datasets and their limitations.",
+          status: "planning",
+          createdById: kamal.id,
+        },
+        {
+          tenantId: bioTenantId,
+          groupId: genomics.id,
+          title: "Protein Folding Benchmark",
+          description: "Evaluating structural confidence metrics across protein families.",
+          status: "active",
+          researchArea: "Bioinformatics",
+          startDate: daysFromNow(-20),
+          endDate: daysFromNow(90),
+          createdById: bioSup.id,
+        },
+      ])
+      .returning();
+
+    await tx.insert(s.projectMembers).values([
+      { projectId: ids.id, userId: kamal.id },
+      { projectId: ids.id, userId: arif.id },
+      { projectId: ids.id, userId: tanvir.id },
+      { projectId: fakeNews.id, userId: nusrat.id },
+      { projectId: fakeNews.id, userId: sadia.id },
+      { projectId: fakeNews.id, userId: mim.id },
+      { projectId: botnet.id, userId: kamal.id },
+      { projectId: botnet.id, userId: tanvir.id },
+      // bio-lab
+      { projectId: folding.id, userId: bioSup.id },
+      { projectId: folding.id, userId: bioRes.id },
+      { projectId: folding.id, userId: dual.id },
+    ]);
+
+    const [idsM1, idsM2, , fnM1, fnM2, foldM1] = await tx
+      .insert(s.milestones)
+      .values([
+        { projectId: ids.id, title: "Literature review", dueDate: daysFromNow(-20), completed: true },
+        { projectId: ids.id, title: "Baseline experiments", dueDate: daysFromNow(10) },
+        { projectId: ids.id, title: "Paper draft", dueDate: daysFromNow(45) },
+        { projectId: fakeNews.id, title: "Dataset collection", dueDate: daysFromNow(5) },
+        { projectId: fakeNews.id, title: "Model fine-tuning", dueDate: daysFromNow(40) },
+        { projectId: folding.id, title: "Model evaluation", dueDate: daysFromNow(14) },
+      ])
+      .returning();
+
+    const insertedTasks = await tx
+      .insert(s.tasks)
+      .values([
+        // IoT IDS project
+        { projectId: ids.id, milestoneId: idsM1.id, title: "Summarise 20 related papers", status: "done", priority: "medium", assigneeId: arif.id, createdById: kamal.id, dueDate: daysFromNow(-22), position: 0, completedAt: daysFromNow(-24) },
+        { projectId: ids.id, milestoneId: idsM2.id, title: "Preprocess CIC-IoT-2023 dataset", status: "in_review", priority: "high", assigneeId: arif.id, createdById: kamal.id, startDate: daysFromNow(-12), dueDate: daysFromNow(2), position: 0 },
+        { projectId: ids.id, milestoneId: idsM2.id, title: "Set up Flower federated learning framework", status: "in_progress", priority: "high", assigneeId: tanvir.id, createdById: kamal.id, startDate: daysFromNow(-4), dueDate: daysFromNow(6), position: 0 },
+        { projectId: ids.id, milestoneId: idsM2.id, title: "Train centralised CNN baseline", status: "todo", priority: "medium", assigneeId: arif.id, createdById: kamal.id, dueDate: daysFromNow(9), position: 0 },
+        { projectId: ids.id, title: "Draft methodology section", status: "todo", priority: "low", assigneeId: arif.id, createdById: kamal.id, dueDate: daysFromNow(30), position: 1 },
+        // Fake news project
+        { projectId: fakeNews.id, milestoneId: fnM1.id, title: "Scrape 5,000 news articles", status: "in_progress", priority: "high", assigneeId: sadia.id, createdById: nusrat.id, dueDate: daysFromNow(3), position: 0 },
+        { projectId: fakeNews.id, milestoneId: fnM1.id, title: "Write annotation guidelines", status: "done", priority: "medium", assigneeId: mim.id, createdById: nusrat.id, dueDate: daysFromNow(-5), position: 0, completedAt: daysFromNow(-6) },
+        { projectId: fakeNews.id, milestoneId: fnM1.id, title: "Label 1,000 articles", status: "todo", priority: "high", assigneeId: mim.id, createdById: nusrat.id, dueDate: daysFromNow(-1), position: 0 },
+        { projectId: fakeNews.id, milestoneId: fnM2.id, title: "Compare BanglaBERT vs XLM-R", status: "todo", priority: "medium", assigneeId: sadia.id, createdById: nusrat.id, dueDate: daysFromNow(35), position: 1 },
+        // Botnet survey
+        { projectId: botnet.id, title: "List candidate datasets", status: "todo", priority: "low", assigneeId: tanvir.id, createdById: kamal.id, dueDate: daysFromNow(20), position: 0 },
+        // bio-lab tasks
+        { projectId: folding.id, milestoneId: foldM1.id, title: "Run pLDDT calibration scripts", status: "in_progress", priority: "high", assigneeId: bioRes.id, createdById: bioSup.id, dueDate: daysFromNow(7), position: 0 },
+        { projectId: folding.id, milestoneId: foldM1.id, title: "Audit protein variant test set", status: "todo", priority: "medium", assigneeId: dual.id, createdById: bioSup.id, dueDate: daysFromNow(12), position: 0 },
+      ])
+      .returning();
+
+    const reviewTask = insertedTasks[1];
+
+    // ---------- VENUES ----------
+    log("🏛️  Creating venues...");
+    const [ieeeAccess, compSec, eswa, iccit, , natureMethods] = await tx
+      .insert(s.venues)
+      .values([
+        { tenantId, name: "IEEE Access", type: "journal", publisher: "IEEE", quartile: "Q1", url: "https://ieeeaccess.ieee.org" },
+        { tenantId, name: "Computers & Security", type: "journal", publisher: "Elsevier", quartile: "Q1" },
+        { tenantId, name: "Expert Systems with Applications", type: "journal", publisher: "Elsevier", quartile: "Q1" },
+        { tenantId, name: "International Conference on Computer and Information Technology (ICCIT)", type: "conference", publisher: "IEEE", deadline: daysFromNow(25) },
+        { tenantId, name: "IEEE International Conference on Communications (ICC)", type: "conference", publisher: "IEEE", deadline: daysFromNow(60) },
+        { tenantId: bioTenantId, name: "Nature Methods", type: "journal", publisher: "Springer Nature", quartile: "Q1", deadline: daysFromNow(20) },
+      ])
+      .returning();
+
+    // ---------- SUBMISSIONS ----------
+    log("📄 Creating submissions...");
+    const [sub1, sub2, sub3, sub4, bioSub1] = await tx
+      .insert(s.submissions)
+      .values([
+        {
+          tenantId,
+          groupId: netsec.id,
+          projectId: ids.id,
+          venueId: compSec.id,
+          title: "FedIoT-IDS: Federated Intrusion Detection for Smart Homes",
+          abstract: "We propose a federated learning approach to IoT intrusion detection that keeps device data local.",
+          status: "internal_review",
+          researchArea: "Network security",
+          correspondingAuthorId: arif.id,
+        },
+        {
+          tenantId,
+          groupId: ai.id,
+          projectId: fakeNews.id,
+          venueId: iccit.id,
+          title: "A Benchmark Dataset for Bangla Fake News Detection",
+          abstract: "We release a manually annotated dataset of Bangla news articles.",
+          status: "drafting",
+          researchArea: "Natural language processing",
+          correspondingAuthorId: sadia.id,
+        },
+        {
+          tenantId,
+          groupId: netsec.id,
+          venueId: ieeeAccess.id,
+          title: "Lightweight Anomaly Detection for Low-Power IoT Gateways",
+          status: "revision",
+          correspondingAuthorId: tanvir.id,
+          approvedById: kamal.id,
+          approvedAt: daysFromNow(-90),
+          submittedAt: daysFromNow(-85),
+        },
+        {
+          tenantId,
+          groupId: ai.id,
+          venueId: eswa.id,
+          title: "Sentiment Analysis of Bangla Product Reviews using Transformers",
+          status: "published",
+          correspondingAuthorId: mim.id,
+          approvedById: nusrat.id,
+          approvedAt: daysFromNow(-300),
+          submittedAt: daysFromNow(-290),
+          doi: "10.0000/demo.2026.001",
+        },
+        {
+          tenantId: bioTenantId,
+          groupId: genomics.id,
+          projectId: folding.id,
+          venueId: natureMethods.id,
+          title: "AlphaFold Variant Analysis",
+          abstract: "Benchmarking structural mutation effects on curated protein benchmarks.",
+          status: "drafting",
+          researchArea: "Bioinformatics",
+          correspondingAuthorId: bioRes.id,
+        },
+      ])
+      .returning();
+
+    await tx.insert(s.submissionAuthors).values([
+      { submissionId: sub1.id, userId: arif.id, authorOrder: 1 },
+      { submissionId: sub1.id, userId: tanvir.id, authorOrder: 2 },
+      { submissionId: sub1.id, userId: kamal.id, authorOrder: 3 },
+      { submissionId: sub2.id, userId: sadia.id, authorOrder: 1 },
+      { submissionId: sub2.id, userId: mim.id, authorOrder: 2 },
+      { submissionId: sub2.id, userId: nusrat.id, authorOrder: 3 },
+      { submissionId: sub3.id, userId: tanvir.id, authorOrder: 1 },
+      { submissionId: sub3.id, userId: kamal.id, authorOrder: 2 },
+      { submissionId: sub4.id, userId: mim.id, authorOrder: 1 },
+      { submissionId: sub4.id, userId: nusrat.id, authorOrder: 2 },
+      // bio-lab
+      { submissionId: bioSub1.id, userId: bioRes.id, authorOrder: 1 },
+      { submissionId: bioSub1.id, userId: bioSup.id, authorOrder: 2 },
+    ]);
+
+    const demoVersions = [
+      { submissionId: sub1.id, version: 1, fileName: DEMO_FILES[0].fileName, note: DEMO_FILES[0].note, uploadedById: arif.id },
+      { submissionId: sub3.id, version: 1, fileName: DEMO_FILES[1].fileName, note: DEMO_FILES[1].note, uploadedById: tanvir.id },
+      { submissionId: sub3.id, version: 2, fileName: DEMO_FILES[2].fileName, note: DEMO_FILES[2].note, uploadedById: tanvir.id },
+      { submissionId: bioSub1.id, version: 1, fileName: DEMO_FILES[3].fileName, note: DEMO_FILES[3].note, uploadedById: bioRes.id },
+    ];
+    await tx.insert(s.manuscriptVersions).values(
+      demoVersions.map((v) => ({
+        submissionId: v.submissionId,
+        version: v.version,
+        fileName: v.fileName,
+        note: v.note,
+        uploadedById: v.uploadedById,
+        filePath: `demo/${v.fileName}`,
+      })),
+    );
+
+    await tx.insert(s.reviewDecisions).values([
+      {
+        submissionId: sub3.id,
+        round: 1,
+        decision: "major_revision",
+        reviewerComments: "Reviewer 1: Compare against more recent baselines.\nReviewer 2: Clarify energy measurements.",
+        receivedAt: daysFromNow(-20),
+        latestVersion: 1,
+      },
+    ]);
+
+    // ---------- CHECKLIST + REFERENCE LIBRARY ----------
+    log("📚 Creating a checklist and reference libraries...");
+    await tx.insert(s.taskChecklistItems).values([
+      { taskId: reviewTask.id, text: "Remove duplicate flows", done: true, position: 0, createdById: arif.id },
+      { taskId: reviewTask.id, text: "Normalise features", done: true, position: 1, createdById: arif.id },
+      { taskId: reviewTask.id, text: "Report class distribution", done: false, position: 2, createdById: kamal.id },
+    ]);
+    const [refFl, , refBert] = await tx
+      .insert(s.libraryReferences)
+      .values([
+        { tenantId, groupId: netsec.id, citationKey: "mcmahan2017communication", entryType: "inproceedings", title: "Communication-Efficient Learning of Deep Networks from Decentralized Data", authors: "McMahan, Brendan and Moore, Eider and Ramage, Daniel and Hampson, Seth and Arcas, Blaise Aguera y", year: 2017, venue: "Proceedings of AISTATS", pages: "1273-1282", addedById: kamal.id },
+        { tenantId, groupId: netsec.id, citationKey: "neto2023ciciot", entryType: "article", title: "CICIoT2023: A Real-Time Dataset and Benchmark for Large-Scale Attacks in IoT Environment", authors: "Neto, Euclides Carlos Pinto and Dadkhah, Sajjad and Ferreira, Raphael and others", year: 2023, venue: "Sensors", volume: "23", addedById: arif.id },
+        { tenantId, groupId: ai.id, citationKey: "bhattacharjee2022banglabert", entryType: "inproceedings", title: "BanglaBERT: Language Model Pretraining and Benchmarks for Low-Resource Language Understanding Evaluation in Bangla", authors: "Bhattacharjee, Abhik and Hasan, Tahmid and others", year: 2022, venue: "Findings of NAACL", addedById: nusrat.id },
+        { tenantId: bioTenantId, groupId: genomics.id, citationKey: "jumper2021alphafold", entryType: "article", title: "Highly accurate protein structure prediction with AlphaFold", authors: "Jumper, John and Evans, Richard and Pritzel, Alexander and others", year: 2021, venue: "Nature", pages: "583-589", addedById: bioSup.id },
+      ])
+      .returning();
+    await tx.insert(s.projectReferences).values([
+      { projectId: ids.id, referenceId: refFl.id },
+      { projectId: fakeNews.id, referenceId: refBert.id },
+    ]);
+    await tx.insert(s.submissionReferences).values({ submissionId: sub1.id, referenceId: refFl.id });
+
+    // ---------- COMMENTS, NOTIFICATIONS, ACTIVITY ----------
+    log("💬 Creating comments, notifications and activity...");
+    await tx.insert(s.comments).values([
+      { authorId: arif.id, taskId: reviewTask.id, body: "Preprocessing done. Removed duplicate flows and normalised features. Please review the notebook." },
+      { authorId: kamal.id, submissionId: sub1.id, body: "Strengthen the related work section before I approve." },
+    ]);
+    const [mentionComment] = await tx
+      .insert(s.comments)
+      .values({
+        authorId: kamal.id,
+        taskId: reviewTask.id,
+        body: "Looks **good**, @[Arif Hasan]. Before you move on:\n- report the class distribution *before and after* balancing\n- keep the `seed=42` setting",
+      })
+      .returning();
+    await tx.insert(s.commentMentions).values({ commentId: mentionComment.id, userId: arif.id });
+
+    await tx.insert(s.notifications).values([
+      { tenantId, userId: kamal.id, message: "Arif Hasan moved \"Preprocess CIC-IoT-2023 dataset\" to In review", link: `/t/default/tasks/${reviewTask.id}` },
+      { tenantId, userId: kamal.id, message: "\"FedIoT-IDS\" is waiting for your approval", link: `/t/default/submissions/${sub1.id}` },
+      { tenantId, userId: arif.id, message: "Dr. Kamal Hossain commented on your submission", link: `/t/default/submissions/${sub1.id}`, read: true },
+      { tenantId, userId: mim.id, message: "Task \"Label 1,000 articles\" is overdue", link: "/t/default/tasks" },
+      { tenantId: bioTenantId, userId: bioSup.id, message: "Nadia Chowdhury started \"AlphaFold Variant Analysis\"", link: `/t/bio-lab/submissions/${bioSub1.id}` },
+    ]);
+
+    await tx.insert(s.activityLogs).values([
+      { tenantId, actorId: admin.id, action: "created group Network Security Lab", entityType: "group", entityId: netsec.id, groupId: netsec.id, createdAt: daysFromNow(-70) },
+      { tenantId, actorId: admin.id, action: "created group Applied AI Lab", entityType: "group", entityId: ai.id, groupId: ai.id, createdAt: daysFromNow(-69) },
+      { tenantId, actorId: kamal.id, action: "created project IoT Intrusion Detection with Federated Learning", entityType: "project", entityId: ids.id, groupId: netsec.id, projectId: ids.id, createdAt: daysFromNow(-60) },
+      { tenantId, actorId: nusrat.id, action: "created project Bangla Fake News Detection with LLMs", entityType: "project", entityId: fakeNews.id, groupId: ai.id, projectId: fakeNews.id, createdAt: daysFromNow(-30) },
+      { tenantId, actorId: kamal.id, action: "completed milestone \"Literature review\"", entityType: "project", entityId: ids.id, groupId: netsec.id, projectId: ids.id, createdAt: daysFromNow(-20) },
+      { tenantId, actorId: arif.id, action: "moved task \"Preprocess CIC-IoT-2023 dataset\" to In review", entityType: "task", entityId: reviewTask.id, groupId: netsec.id, projectId: ids.id, createdAt: daysFromNow(-1) },
+      { tenantId, actorId: arif.id, action: "sent submission for internal review", entityType: "submission", entityId: sub1.id, groupId: netsec.id, projectId: ids.id, createdAt: daysFromNow(-1) },
+      { tenantId: bioTenantId, actorId: bioSup.id, action: "created project Protein Folding Benchmark", entityType: "project", entityId: folding.id, groupId: genomics.id, projectId: folding.id, createdAt: daysFromNow(-20) },
+    ]);
+  });
+
+  log("\n✅ Done! Sample logins (password for all: password123):");
+  log("   admin@lab.test       → Super-admin + default workspace admin (2FA key:");
+  log(`                          ${DEMO_ADMIN_TOTP_SECRET}, or \`npm run demo:code\`)`);
+  log("   kamal@lab.test       → Supervisor (default / Network Security Lab)");
+  log("   nusrat@lab.test      → Supervisor (default / Applied AI Lab)");
+  log("   arif@lab.test        → Researcher (default)");
+  log("   sadia@lab.test, tanvir@lab.test, mim@lab.test → Researchers (default)");
+  log("   bio-admin@bio.test   → BioAI Lab admin (2FA enabled, NOT super-admin)");
+  log("   bio-sup@bio.test     → Supervisor (bio-lab / Genomics Group)");
+  log("   bio-res@bio.test     → Researcher (bio-lab)");
+  log("   dual@lab.test        → Researcher (default) + Supervisor (bio-lab)");
+}

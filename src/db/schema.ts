@@ -36,6 +36,7 @@ export const TASK_PRIORITIES = ["low", "medium", "high"] as const;
 export const VENUE_TYPES = ["journal", "conference"] as const;
 export const ACCENT_COLORS = ["indigo", "blue", "emerald", "violet", "rose", "amber"] as const;
 export const REGISTRATION_MODES = ["open", "domains", "invite"] as const;
+export const TENANT_STATUSES = ["active", "suspended"] as const;
 export const QUARTILES = ["Q1", "Q2", "Q3", "Q4"] as const;
 export const SUBMISSION_STATUSES = [
   "drafting",
@@ -54,15 +55,101 @@ export type NotifyPrefs = Partial<Record<(typeof NOTIFY_KINDS)[number], { email?
 export const DIGEST_FREQUENCIES = ["off", "daily", "weekly"] as const;
 
 // =============================================================
+// 0. TENANTS & MEMBERSHIPS (multi-tenant workspaces)
+// Each tenant is an independent lab or department at /t/<slug>.
+// Settings live directly on the tenant row (replacing singleton app_settings).
+// =============================================================
+export const tenants = sqliteTable(
+  "tenants",
+  {
+    id: id(),
+    slug: text("slug").notNull().unique(),
+    name: text("name").notNull(),
+    description: text("description"),
+    status: text("status", { enum: TENANT_STATUSES }).notNull().default("active"),
+    logoKey: text("logo_key"), // file key in storage.ts, e.g. tenants/<tenantId>/settings/logo-<random>.png
+    logoType: text("logo_type"), // image/png, image/jpeg or image/webp
+    accentColor: text("accent_color", { enum: ACCENT_COLORS }).notNull().default("indigo"),
+    registrationMode: text("registration_mode", { enum: REGISTRATION_MODES }).notNull().default("open"),
+    allowedDomains: text("allowed_domains", { mode: "json" }).$type<string[]>().notNull().default([]),
+    venueTypes: text("venue_types", { mode: "json" }).$type<string[]>().notNull().default(["journal", "conference"]),
+    researchAreas: text("research_areas", { mode: "json" }).$type<string[]>().notNull().default([]),
+    deadlineWarningDays: integer("deadline_warning_days").notNull().default(30),
+    weekStartsOn: integer("week_starts_on").notNull().default(6),
+    timezone: text("timezone").notNull().default("Asia/Dhaka"),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [index("tenants_status_idx").on(t.status)],
+);
+
+// Per-tenant membership: one global user can belong to many tenants with different roles
+export const tenantMemberships = sqliteTable(
+  "tenant_memberships",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    role: text("role", { enum: USER_ROLES }).notNull().default("researcher"),
+    designation: text("designation"),
+    department: text("department"),
+    // Suspends access to THIS tenant only (does not affect other tenants or global login)
+    disabled: integer("disabled", { mode: "boolean" }).notNull().default(false),
+    // Secret calendar feed link hash for THIS tenant only (revoked if member is disabled/removed)
+    calendarTokenHash: text("calendar_token_hash").unique(),
+    joinedAt: integer("joined_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenantId, t.userId] }),
+    index("tenant_memberships_user_idx").on(t.userId),
+    index("tenant_memberships_tenant_role_idx").on(t.tenantId, t.role),
+  ],
+);
+
+// Invitations sent by email to join a tenant directly
+export const tenantInvites = sqliteTable(
+  "tenant_invites",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    role: text("role", { enum: USER_ROLES }).notNull().default("researcher"),
+    invitedById: text("invited_by_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    status: text("status", { enum: INVITE_STATUSES }).notNull().default("pending"),
+    expiresAt: integer("expires_at", { mode: "timestamp" }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("tenant_invites_tenant_email_status_idx").on(t.tenantId, t.email, t.status),
+    index("tenant_invites_email_status_idx").on(t.email, t.status),
+  ],
+);
+
+// =============================================================
 // 1. USERS
-// Everyone who can log in: admins, supervisors and researchers.
+// Everyone who can log in globally. Roles within each workspace
+// live in tenant_memberships; isSuperAdmin grants /platform access.
 // =============================================================
 export const users = sqliteTable("users", {
   id: id(),
   name: text("name").notNull(),
   email: text("email").notNull().unique(),
   passwordHash: text("password_hash").notNull(),
-  role: text("role", { enum: USER_ROLES }).notNull().default("researcher"),
+  // Platform super-admin: manages /platform/* (does NOT bypass tenant membership)
+  isSuperAdmin: integer("is_super_admin", { mode: "boolean" }).notNull().default(false),
   designation: text("designation"), // e.g. "Assistant Professor", "MSc student"
   department: text("department"),
   // A disabled user can't log in, and their open sessions stop working at once
@@ -85,8 +172,6 @@ export const users = sqliteTable("users", {
   notifyPrefs: text("notify_prefs", { mode: "json" }).$type<NotifyPrefs>(),
   digestFrequency: text("digest_frequency", { enum: DIGEST_FREQUENCIES }).notNull().default("weekly"),
   lastDigestSentAt: integer("last_digest_sent_at", { mode: "timestamp" }),
-  // The secret calendar feed link (only its SHA-256 hash; null = no feed)
-  calendarTokenHash: text("calendar_token_hash").unique(),
   createdAt: createdAt(),
 });
 
@@ -94,15 +179,25 @@ export const users = sqliteTable("users", {
 // 2. RESEARCH GROUPS
 // A lab/group led by one supervisor, with many members.
 // =============================================================
-export const researchGroups = sqliteTable("research_groups", {
-  id: id(),
-  name: text("name").notNull(),
-  description: text("description"),
-  supervisorId: text("supervisor_id")
-    .notNull()
-    .references(() => users.id),
-  createdAt: createdAt(),
-});
+export const researchGroups = sqliteTable(
+  "research_groups",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    description: text("description"),
+    supervisorId: text("supervisor_id")
+      .notNull()
+      .references(() => users.id),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("research_groups_tenant_idx").on(t.tenantId),
+    index("research_groups_tenant_supervisor_idx").on(t.tenantId, t.supervisorId),
+  ],
+);
 
 // Which users belong to which group (many-to-many)
 export const groupMembers = sqliteTable(
@@ -124,38 +219,58 @@ export const groupMembers = sqliteTable(
 );
 
 // Invitations sent by email to join a group
-export const groupInvites = sqliteTable("group_invites", {
-  id: id(),
-  groupId: text("group_id")
-    .notNull()
-    .references(() => researchGroups.id, { onDelete: "cascade" }),
-  email: text("email").notNull(),
-  invitedById: text("invited_by_id")
-    .notNull()
-    .references(() => users.id),
-  status: text("status", { enum: INVITE_STATUSES }).notNull().default("pending"),
-  createdAt: createdAt(),
-});
+export const groupInvites = sqliteTable(
+  "group_invites",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    groupId: text("group_id")
+      .notNull()
+      .references(() => researchGroups.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    invitedById: text("invited_by_id")
+      .notNull()
+      .references(() => users.id),
+    status: text("status", { enum: INVITE_STATUSES }).notNull().default("pending"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("group_invites_tenant_email_status_idx").on(t.tenantId, t.email, t.status),
+    index("group_invites_email_status_idx").on(t.email, t.status),
+  ],
+);
 
 // =============================================================
 // 3. PROJECTS, MILESTONES, TASKS
 // =============================================================
-export const projects = sqliteTable("projects", {
-  id: id(),
-  groupId: text("group_id")
-    .notNull()
-    .references(() => researchGroups.id, { onDelete: "cascade" }),
-  title: text("title").notNull(),
-  description: text("description"),
-  status: text("status", { enum: PROJECT_STATUSES }).notNull().default("planning"),
-    researchArea: text("research_area"), // optional tag from the admin's list in app_settings
-  startDate: integer("start_date", { mode: "timestamp" }),
-  endDate: integer("end_date", { mode: "timestamp" }),
-  createdById: text("created_by_id")
-    .notNull()
-    .references(() => users.id),
-  createdAt: createdAt(),
-});
+export const projects = sqliteTable(
+  "projects",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    groupId: text("group_id")
+      .notNull()
+      .references(() => researchGroups.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    description: text("description"),
+    status: text("status", { enum: PROJECT_STATUSES }).notNull().default("planning"),
+    researchArea: text("research_area"), // optional tag from the tenant's list
+    startDate: integer("start_date", { mode: "timestamp" }),
+    endDate: integer("end_date", { mode: "timestamp" }),
+    createdById: text("created_by_id")
+      .notNull()
+      .references(() => users.id),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("projects_tenant_group_idx").on(t.tenantId, t.groupId),
+    index("projects_tenant_status_idx").on(t.tenantId, t.status),
+  ],
+);
 
 // Which users work on which project (many-to-many)
 export const projectMembers = sqliteTable(
@@ -263,23 +378,36 @@ export const taskAttachments = sqliteTable(
 // 4. PUBLICATIONS: VENUES, SUBMISSIONS, MANUSCRIPTS, DECISIONS
 // =============================================================
 
-// A journal or conference that papers can be sent to
-export const venues = sqliteTable("venues", {
-  id: id(),
-  name: text("name").notNull(),
-  type: text("type").notNull(), // one of the venue types in app_settings
-  publisher: text("publisher"),
-  quartile: text("quartile", { enum: QUARTILES }),
-  url: text("url"),
-  deadline: integer("deadline", { mode: "timestamp" }), // mainly for conferences
-  createdAt: createdAt(),
-});
+// A journal or conference that papers can be sent to (scoped per tenant)
+export const venues = sqliteTable(
+  "venues",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    type: text("type").notNull(), // one of the venue types in tenants.venueTypes
+    publisher: text("publisher"),
+    quartile: text("quartile", { enum: QUARTILES }),
+    url: text("url"),
+    deadline: integer("deadline", { mode: "timestamp" }), // mainly for conferences
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("venues_tenant_idx").on(t.tenantId),
+    index("venues_tenant_deadline_idx").on(t.tenantId, t.deadline),
+  ],
+);
 
 // One paper going through the publication pipeline
 export const submissions = sqliteTable(
   "submissions",
   {
     id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
     groupId: text("group_id")
       .notNull()
       .references(() => researchGroups.id, { onDelete: "cascade" }),
@@ -292,7 +420,7 @@ export const submissions = sqliteTable(
     title: text("title").notNull(),
     abstract: text("abstract"),
     status: text("status", { enum: SUBMISSION_STATUSES }).notNull().default("drafting"),
-    researchArea: text("research_area"), // optional tag from the admin's list in app_settings
+    researchArea: text("research_area"), // optional tag from the tenant's list
     correspondingAuthorId: text("corresponding_author_id")
       .notNull()
       .references(() => users.id),
@@ -307,7 +435,10 @@ export const submissions = sqliteTable(
       .$defaultFn(() => new Date())
       .$onUpdateFn(() => new Date()),
   },
-  (t) => [index("submissions_group_status_idx").on(t.groupId, t.status)],
+  (t) => [
+    index("submissions_group_status_idx").on(t.groupId, t.status),
+    index("submissions_tenant_group_status_idx").on(t.tenantId, t.groupId, t.status),
+  ],
 );
 
 // Co-authors of a submission, in author order
@@ -391,6 +522,8 @@ export const notifications = sqliteTable(
   "notifications",
   {
     id: id(),
+    // Permanently nullable: null = global account security alert (shown in every workspace)
+    tenantId: text("tenant_id").references(() => tenants.id, { onDelete: "cascade" }),
     userId: text("user_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
@@ -400,7 +533,10 @@ export const notifications = sqliteTable(
     createdAt: createdAt(),
   },
   // The bell counts unread rows for one user on every page, so index both columns
-  (t) => [index("notifications_user_read_idx").on(t.userId, t.read)],
+  (t) => [
+    index("notifications_user_read_idx").on(t.userId, t.read),
+    index("notifications_user_tenant_read_idx").on(t.userId, t.tenantId, t.read),
+  ],
 );
 
 // "Who did what, when" — shown as a history feed
@@ -408,6 +544,9 @@ export const activityLogs = sqliteTable(
   "activity_logs",
   {
     id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
     actorId: text("actor_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
@@ -425,6 +564,9 @@ export const activityLogs = sqliteTable(
   (t) => [
     index("activity_project_idx").on(t.projectId, t.createdAt),
     index("activity_group_idx").on(t.groupId, t.createdAt),
+    index("activity_tenant_created_idx").on(t.tenantId, t.createdAt),
+    index("activity_tenant_group_idx").on(t.tenantId, t.groupId, t.createdAt),
+    index("activity_tenant_project_idx").on(t.tenantId, t.projectId, t.createdAt),
   ],
 );
 
@@ -478,15 +620,26 @@ export const SECURITY_EVENT_TYPES = [
   "device_logged_out",
   "bot_check_failed",
   "pwned_check_unavailable",
+  // Multi-tenant events
+  "tenant_created",
+  "tenant_suspended",
+  "tenant_reactivated",
+  "member_invited",
+  "member_removed",
+  "member_disabled",
+  "member_enabled",
+  "super_admin_changed",
 ] as const;
 
-// Security log, shown to admins on /admin/security. Written only on
-// failures and admin actions, so normal requests never pay for it.
+// Security log, shown to admins on /admin/security and super-admins on /platform/security.
+// Written only on failures and admin actions, so normal requests never pay for it.
 // user_id is plain text (no foreign key) so the log survives a deleted account.
+// tenant_id is permanently nullable: null = global auth or platform event.
 export const securityEvents = sqliteTable(
   "security_events",
   {
     id: id(),
+    tenantId: text("tenant_id").references(() => tenants.id, { onDelete: "cascade" }),
     type: text("type", { enum: SECURITY_EVENT_TYPES }).notNull(),
     userId: text("user_id"), // who did it (null if not logged in)
     email: text("email"), // e.g. the email typed into the login form
@@ -494,30 +647,11 @@ export const securityEvents = sqliteTable(
     detail: text("detail"),
     createdAt: createdAt(),
   },
-  (t) => [index("security_events_created_idx").on(t.createdAt)],
+  (t) => [
+    index("security_events_created_idx").on(t.createdAt),
+    index("security_events_tenant_created_idx").on(t.tenantId, t.createdAt),
+  ],
 );
-
-// =============================================================
-// 7. APP SETTINGS — exactly one row (id = 1), edited on /admin/settings.
-// Lists are stored as JSON text, e.g. '["journal","conference"]'.
-// Task statuses and priorities are NOT settings: the workflow depends on them.
-// =============================================================
-export const appSettings = sqliteTable("app_settings", {
-  id: integer("id").primaryKey(),
-  labName: text("lab_name").notNull().default("ResearchHub"),
-  labDescription: text("lab_description"),
-  logoKey: text("logo_key"), // file key in storage.ts, e.g. settings/logo-<random>.png
-  logoType: text("logo_type"), // image/png, image/jpeg or image/webp
-  accentColor: text("accent_color", { enum: ACCENT_COLORS }).notNull().default("indigo"),
-  registrationMode: text("registration_mode", { enum: REGISTRATION_MODES }).notNull().default("open"),
-  allowedDomains: text("allowed_domains", { mode: "json" }).$type<string[]>().notNull().default([]),
-  venueTypes: text("venue_types", { mode: "json" }).$type<string[]>().notNull().default(["journal", "conference"]),
-  researchAreas: text("research_areas", { mode: "json" }).$type<string[]>().notNull().default([]),
-  deadlineWarningDays: integer("deadline_warning_days").notNull().default(30),
-  // First day of the week on /calendar (0 = Sunday ... 6 = Saturday)
-  weekStartsOn: integer("week_starts_on").notNull().default(6),
-  updatedAt: integer("updated_at", { mode: "timestamp" }),
-});
 
 // =============================================================
 // 8. ACCOUNT SECURITY: email, tokens, 2FA codes, devices
@@ -646,6 +780,9 @@ export const libraryReferences = sqliteTable(
   "library_references",
   {
     id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
     groupId: text("group_id")
       .notNull()
       .references(() => researchGroups.id, { onDelete: "cascade" }),
@@ -666,6 +803,7 @@ export const libraryReferences = sqliteTable(
   (t) => [
     uniqueIndex("library_references_group_key_idx").on(t.groupId, t.citationKey),
     index("library_references_group_doi_idx").on(t.groupId, t.doi),
+    index("library_references_tenant_group_idx").on(t.tenantId, t.groupId),
   ],
 );
 
@@ -702,7 +840,43 @@ export const submissionReferences = sqliteTable(
 //   db.query.projects.findMany({ with: { tasks: true } })
 // =============================================================
 
+export const tenantsRelations = relations(tenants, ({ one, many }) => ({
+  createdBy: one(users, {
+    fields: [tenants.createdById],
+    references: [users.id],
+  }),
+  memberships: many(tenantMemberships),
+  invites: many(tenantInvites),
+  groups: many(researchGroups),
+  projects: many(projects),
+  venues: many(venues),
+  submissions: many(submissions),
+}));
+
+export const tenantMembershipsRelations = relations(tenantMemberships, ({ one }) => ({
+  tenant: one(tenants, {
+    fields: [tenantMemberships.tenantId],
+    references: [tenants.id],
+  }),
+  user: one(users, {
+    fields: [tenantMemberships.userId],
+    references: [users.id],
+  }),
+}));
+
+export const tenantInvitesRelations = relations(tenantInvites, ({ one }) => ({
+  tenant: one(tenants, {
+    fields: [tenantInvites.tenantId],
+    references: [tenants.id],
+  }),
+  invitedBy: one(users, {
+    fields: [tenantInvites.invitedById],
+    references: [users.id],
+  }),
+}));
+
 export const usersRelations = relations(users, ({ many }) => ({
+  tenantMemberships: many(tenantMemberships),
   supervisedGroups: many(researchGroups),
   groupMemberships: many(groupMembers),
   projectMemberships: many(projectMembers),
@@ -711,6 +885,10 @@ export const usersRelations = relations(users, ({ many }) => ({
 }));
 
 export const researchGroupsRelations = relations(researchGroups, ({ one, many }) => ({
+  tenant: one(tenants, {
+    fields: [researchGroups.tenantId],
+    references: [tenants.id],
+  }),
   supervisor: one(users, {
     fields: [researchGroups.supervisorId],
     references: [users.id],
@@ -730,6 +908,10 @@ export const groupMembersRelations = relations(groupMembers, ({ one }) => ({
 }));
 
 export const groupInvitesRelations = relations(groupInvites, ({ one }) => ({
+  tenant: one(tenants, {
+    fields: [groupInvites.tenantId],
+    references: [tenants.id],
+  }),
   group: one(researchGroups, {
     fields: [groupInvites.groupId],
     references: [researchGroups.id],
@@ -741,6 +923,10 @@ export const groupInvitesRelations = relations(groupInvites, ({ one }) => ({
 }));
 
 export const projectsRelations = relations(projects, ({ one, many }) => ({
+  tenant: one(tenants, {
+    fields: [projects.tenantId],
+    references: [tenants.id],
+  }),
   group: one(researchGroups, {
     fields: [projects.groupId],
     references: [researchGroups.id],
@@ -788,11 +974,19 @@ export const tasksRelations = relations(tasks, ({ one, many }) => ({
   comments: many(comments),
 }));
 
-export const venuesRelations = relations(venues, ({ many }) => ({
+export const venuesRelations = relations(venues, ({ one, many }) => ({
+  tenant: one(tenants, {
+    fields: [venues.tenantId],
+    references: [tenants.id],
+  }),
   submissions: many(submissions),
 }));
 
 export const submissionsRelations = relations(submissions, ({ one, many }) => ({
+  tenant: one(tenants, {
+    fields: [submissions.tenantId],
+    references: [tenants.id],
+  }),
   group: one(researchGroups, {
     fields: [submissions.groupId],
     references: [researchGroups.id],
@@ -854,14 +1048,20 @@ export const commentsRelations = relations(comments, ({ one }) => ({
 }));
 
 export const notificationsRelations = relations(notifications, ({ one }) => ({
+  tenant: one(tenants, { fields: [notifications.tenantId], references: [tenants.id] }),
   user: one(users, { fields: [notifications.userId], references: [users.id] }),
 }));
 
 export const activityLogsRelations = relations(activityLogs, ({ one }) => ({
+  tenant: one(tenants, { fields: [activityLogs.tenantId], references: [tenants.id] }),
   actor: one(users, { fields: [activityLogs.actorId], references: [users.id] }),
 }));
 
 // Handy TypeScript types, e.g. `User` = one row of the users table
+export type Tenant = typeof tenants.$inferSelect;
+export type TenantMembership = typeof tenantMemberships.$inferSelect;
+export type TenantInvite = typeof tenantInvites.$inferSelect;
+export type TenantStatus = (typeof TENANT_STATUSES)[number];
 export type User = typeof users.$inferSelect;
 export type ResearchGroup = typeof researchGroups.$inferSelect;
 export type Project = typeof projects.$inferSelect;

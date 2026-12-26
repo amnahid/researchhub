@@ -1,0 +1,105 @@
+import type { Metadata } from "next";
+import Link from "next/link";
+import { notFound } from "next/navigation";
+import { getCurrentUser } from "@/lib/auth";
+import { emailEnabled } from "@/lib/config";
+import { tenantLogoUrl } from "@/lib/settings";
+import { evaluateJoinEligibility } from "@/lib/tenant-core";
+import { getTenantBySlugCached } from "@/lib/tenant";
+import { ActionForm } from "@/components/action-form";
+import { Logo } from "@/components/logo";
+import { SubmitButton } from "@/components/submit-button";
+import { Card, primaryLinkClass, secondaryLinkClass } from "@/components/ui";
+import { joinWorkspaceAction } from "./actions";
+
+export async function generateMetadata({ params }: PageProps<"/join/[slug]">): Promise<Metadata> {
+  const { slug } = await params;
+  const tenant = await getTenantBySlugCached(slug);
+  if (!tenant) return { title: "Workspace not found" };
+  const logo = tenantLogoUrl(tenant);
+  return {
+    title: `Join ${tenant.name}`,
+    description: tenant.description ?? `Join ${tenant.name} on ResearchHub`,
+    ...(logo && { icons: { icon: [{ url: logo, type: tenant.logoType ?? undefined }] } }),
+  };
+}
+
+export default async function JoinWorkspacePage({ params }: PageProps<"/join/[slug]">) {
+  const { slug } = await params;
+  const tenant = await getTenantBySlugCached(slug);
+  if (!tenant) notFound();
+
+  const user = await getCurrentUser();
+  const nextPath = `/join/${tenant.slug}`;
+
+  const policyNote =
+    tenant.registrationMode === "domains"
+      ? `Restricted to ${tenant.allowedDomains.map((d) => `@${d}`).join(", ")} email addresses (or invited members).`
+      : tenant.registrationMode === "invite"
+        ? "Invitation only."
+        : "Open to any ResearchHub account.";
+
+  const eligibility =
+    user && tenant.status === "active"
+      ? await evaluateJoinEligibility(tenant, user, { requireVerifiedEmail: emailEnabled() })
+      : null;
+
+  return (
+    <main className="flex min-h-screen flex-col items-center justify-center px-4 py-12">
+      <div className="mb-8">
+        <Logo tenant={tenant} withText withDescription />
+      </div>
+      <div className="w-full max-w-md">
+        <Card padding="p-6 sm:p-8" className="space-y-4">
+          <h1 className="text-xl font-semibold text-slate-900">Join {tenant.name}</h1>
+          <p className="text-sm text-slate-600">{policyNote}</p>
+
+          {tenant.status !== "active" ? (
+            <div role="alert" className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              This workspace is currently suspended and isn&apos;t accepting new members.
+            </div>
+          ) : !user ? (
+            <div className="flex flex-col gap-2 pt-2">
+              <Link href={`/login?next=${encodeURIComponent(nextPath)}`} className={`${primaryLinkClass} w-full`}>
+                Log in to join
+              </Link>
+              <Link href={`/register?next=${encodeURIComponent(nextPath)}`} className={`${secondaryLinkClass} w-full`}>
+                Create an account
+              </Link>
+            </div>
+          ) : eligibility?.allowed ? (
+            <ActionForm action={joinWorkspaceAction} className="pt-2">
+              <input type="hidden" name="slug" value={tenant.slug} />
+              <SubmitButton className="w-full" pendingText="Joining...">
+                Join {tenant.name}
+              </SubmitButton>
+            </ActionForm>
+          ) : eligibility?.reason === "already_member" ? (
+            <Link href={`/t/${tenant.slug}/dashboard`} className={`${primaryLinkClass} w-full`}>
+              Open workspace →
+            </Link>
+          ) : eligibility?.reason === "membership_disabled" ? (
+            <div role="alert" className="rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-700">
+              Your access to this workspace has been disabled. Contact the workspace admin.
+            </div>
+          ) : eligibility?.reason === "email_unverified" ? (
+            <div className="space-y-3">
+              <p className="text-sm text-amber-800">Please verify your email address ({user.email}) before joining.</p>
+              <Link href="/verify-email" className={`${secondaryLinkClass} w-full`}>
+                Verify my email
+              </Link>
+            </div>
+          ) : eligibility?.reason === "domain_not_allowed" ? (
+            <div role="alert" className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              Your email ({user.email}) doesn&apos;t match this workspace&apos;s allowed domains.
+            </div>
+          ) : (
+            <div role="alert" className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              You need an invitation to join {tenant.name}. Ask a workspace admin or group supervisor to invite {user.email}.
+            </div>
+          )}
+        </Card>
+      </div>
+    </main>
+  );
+}

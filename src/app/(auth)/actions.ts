@@ -10,7 +10,7 @@ import { redirect } from "next/navigation";
 import { and, count, eq, gte, isNull, lt, min, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { emailTokens, groupInvites, loginAttempts, recoveryCodes, sessions, users } from "@/db/schema";
+import { emailTokens, loginAttempts, recoveryCodes, sessions, users } from "@/db/schema";
 import { sendNoticeLater, sendResetEmailLater, sendVerificationEmail } from "@/lib/account-emails";
 import { totpAvailable } from "@/lib/config";
 import { startSession } from "@/lib/devices";
@@ -22,7 +22,6 @@ import { leakedPasswordError } from "@/lib/password-checks";
 import { rateLimit } from "@/lib/rate-limit";
 import { getClientIp } from "@/lib/request-info";
 import { logSecurityEvent } from "@/lib/security-log";
-import { getSettings } from "@/lib/settings";
 import { checkTotp, decryptTotpSecret, hashRecoveryCode, looksLikeRecoveryCode } from "@/lib/totp";
 import { BOT_CHECK_MESSAGE, verifyTurnstile } from "@/lib/turnstile";
 import { safeLocalPath } from "@/lib/url";
@@ -35,7 +34,7 @@ export type { FormState };
 // never to another website like "//evil.com".
 // Browsers treat "/\evil.com" like "//evil.com", so backslashes are refused too.
 function safeNext(value: FormDataEntryValue | null) {
-  return safeLocalPath(value, "/dashboard");
+  return safeLocalPath(value, "/");
 }
 
 // ---------------- LOGIN ----------------
@@ -253,53 +252,29 @@ export async function register(_prev: FormState, formData: FormData): Promise<Fo
   const leaked = await leakedPasswordError(password, email);
   if (leaked) return { errors: { password: [leaked] }, values };
 
-  // Who may register is an admin setting (open / email domains / invite only)
-  const settings = await getSettings();
-  if (settings.registrationMode === "domains") {
-    const domain = email.split("@")[1] ?? "";
-    if (!settings.allowedDomains.includes(domain)) {
-      return { errors: { email: [`Registration is limited to ${settings.allowedDomains.map((d) => "@" + d).join(", ")} emails`] }, values };
-    }
-  }
-  if (settings.registrationMode === "invite") {
-    const [invite] = await db
-      .select({ id: groupInvites.id })
-      .from(groupInvites)
-      .where(and(eq(groupInvites.email, email), eq(groupInvites.status, "pending")));
-    if (!invite) {
-      return { errors: { email: ["Registration is by invitation only. Ask a supervisor to invite this email first."] }, values };
-    }
-  }
-
+  // Global registration creates a platform account; workspace join rules
+  // (open / domains / invite) are enforced at /join/<slug>.
   const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, email));
   if (existing) {
     return { errors: { email: ["An account with this email already exists"] }, values };
   }
 
   const passwordHash = await hashPassword(password);
-  // The check above can race with a second sign-up for the same email
-  // (hashing takes a moment). The unique index on users.email is the real
-  // guard: if it fires, give the same friendly answer instead of an error page.
   const [created] = await db
     .insert(users)
     .values({
       name,
       email,
       passwordHash,
-      role: "researcher",
       designation: designation || null,
-      department: "Department of Computer Science and Engineering",
     })
     .onConflictDoNothing({ target: users.email })
     .returning({ id: users.id, sessionVersion: users.sessionVersion });
   if (!created) return { errors: { email: ["An account with this email already exists"] }, values };
 
-  // Logged in straight away, but every page sends them to /verify-email
-  // until they click the link (see requireUser). The send is awaited so a
-  // failure can be shown there; a failure never stops the sign-up.
   await startSession({ id: created.id, email, sessionVersion: created.sessionVersion });
   await sendVerificationEmail({ id: created.id, email, name });
-  redirect("/dashboard");
+  redirect(safeNext(formData.get("next")));
 }
 
 // ---------------- FORGOT PASSWORD ----------------

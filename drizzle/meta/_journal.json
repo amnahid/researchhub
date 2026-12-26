@@ -64,6 +64,20 @@
       "when": 1797855617228,
       "tag": "0008_hot_sprite",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1798237387240,
+      "tag": "0009_groovy_blindfold",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798241218409,
+      "tag": "0010_keen_makkari",
+      "breakpoints": true
     }
   ]
 }
