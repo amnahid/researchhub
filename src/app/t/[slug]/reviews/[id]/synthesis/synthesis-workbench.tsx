@@ -143,9 +143,10 @@ export function StudyQualityForm({
                 <select
                   id={`qa-${studyId}-${c.id}`}
                   name={`judgment__${c.id}`}
-                  defaultValue={ex?.judgment ?? "unclear"}
+                  defaultValue={ex?.judgment ?? ""}
                   className="block w-full rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
                 >
+                  <option value="">Not assessed</option>
                   {Object.entries(QUALITY_JUDGMENT_LABELS).map(([val, lbl]) => (
                     <option key={val} value={val}>
                       {lbl}

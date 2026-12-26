@@ -51,7 +51,7 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group } = access;
+  const { review, group, canContribute } = access;
   const dimensions =
     review.existingReviewDimensions.length > 0
       ? review.existingReviewDimensions
@@ -247,19 +247,21 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                         <div className="mt-0.5 text-[11px] text-slate-500">{meta.guidance}</div>
                       </td>
                       <td className="px-3 py-2.5 align-top text-right whitespace-nowrap">
-                        <ActionForm action={deleteExistingReview} success="Removed">
-                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                          <input type="hidden" name="reviewId" value={review.id} />
-                          <input type="hidden" name="existingReviewId" value={er.id} />
-                          <Button
-                            type="submit"
-                            variant="ghost"
-                            aria-label={`Delete existing review ${er.authorsYear}`}
-                            className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                          >
-                            Delete
-                          </Button>
-                        </ActionForm>
+                        {canContribute && (
+                          <ActionForm action={deleteExistingReview} success="Removed">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="existingReviewId" value={er.id} />
+                            <Button
+                              type="submit"
+                              variant="ghost"
+                              aria-label={`Delete existing review ${er.authorsYear}`}
+                              className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                            >
+                              Delete
+                            </Button>
+                          </ActionForm>
+                        )}
                       </td>
                     </tr>
                   );
@@ -292,29 +294,31 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
             </table>
           </Card>
 
-          <Card className="space-y-4">
-            <details>
-              <summary className="cursor-pointer text-xs font-semibold text-slate-700 hover:text-slate-900">
-                Configure comparison columns &amp; proposed review row
-              </summary>
-              <div className="mt-3">
-                <MatrixConfigForm
-                  tenantSlug={ctx.tenant.slug}
-                  reviewId={review.id}
-                  dimensions={dimensions}
-                  proposedCoverageNote={review.proposedCoverageNote}
-                  proposedDimensionCells={review.proposedDimensionCells}
-                />
-              </div>
-            </details>
+          {canContribute && (
+            <Card className="space-y-4">
+              <details>
+                <summary className="cursor-pointer text-xs font-semibold text-slate-700 hover:text-slate-900">
+                  Configure comparison columns &amp; proposed review row
+                </summary>
+                <div className="mt-3">
+                  <MatrixConfigForm
+                    tenantSlug={ctx.tenant.slug}
+                    reviewId={review.id}
+                    dimensions={dimensions}
+                    proposedCoverageNote={review.proposedCoverageNote}
+                    proposedDimensionCells={review.proposedDimensionCells}
+                  />
+                </div>
+              </details>
 
-            <AddExistingReviewForm
-              tenantSlug={ctx.tenant.slug}
-              reviewId={review.id}
-              dimensions={dimensions}
-              studies={studies}
-            />
-          </Card>
+              <AddExistingReviewForm
+                tenantSlug={ctx.tenant.slug}
+                reviewId={review.id}
+                dimensions={dimensions}
+                studies={studies}
+              />
+            </Card>
+          )}
         </section>
 
         {/* ---------- Section 2: Debate & Research-Gap Verification Matrix (§7 & §15) ---------- */}
@@ -388,41 +392,47 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
-                        <ActionForm action={updateResearchGapStatus} success="Status updated" className="flex items-center gap-1.5">
-                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                          <input type="hidden" name="reviewId" value={review.id} />
-                          <input type="hidden" name="gapId" value={gap.id} />
-                          <select
-                            name="status"
-                            defaultValue={gap.status}
-                            aria-label={`Status for gap ${gap.title}`}
-                            className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
-                          >
-                            {Object.entries(GAP_STATUS_LABELS).map(([val, lbl]) => (
-                              <option key={val} value={val}>
-                                {lbl}
-                              </option>
-                            ))}
-                          </select>
-                          <Button type="submit" variant="secondary" className="px-2 py-1 text-xs">
-                            Save
-                          </Button>
-                        </ActionForm>
-                        <ActionForm action={deleteResearchGap} success="Gap removed">
-                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                          <input type="hidden" name="reviewId" value={review.id} />
-                          <input type="hidden" name="gapId" value={gap.id} />
-                          <Button
-                            type="submit"
-                            variant="ghost"
-                            aria-label={`Delete gap ${gap.title}`}
-                            className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                          >
-                            Delete
-                          </Button>
-                        </ActionForm>
-                      </div>
+                      {canContribute ? (
+                        <div className="flex items-center gap-2">
+                          <ActionForm action={updateResearchGapStatus} success="Status updated" className="flex items-center gap-1.5">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="gapId" value={gap.id} />
+                            <select
+                              name="status"
+                              defaultValue={gap.status}
+                              aria-label={`Status for gap ${gap.title}`}
+                              className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            >
+                              {Object.entries(GAP_STATUS_LABELS).map(([val, lbl]) => (
+                                <option key={val} value={val}>
+                                  {lbl}
+                                </option>
+                              ))}
+                            </select>
+                            <Button type="submit" variant="secondary" className="px-2 py-1 text-xs">
+                              Save
+                            </Button>
+                          </ActionForm>
+                          <ActionForm action={deleteResearchGap} success="Gap removed">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="gapId" value={gap.id} />
+                            <Button
+                              type="submit"
+                              variant="ghost"
+                              aria-label={`Delete gap ${gap.title}`}
+                              className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                            >
+                              Delete
+                            </Button>
+                          </ActionForm>
+                        </div>
+                      ) : (
+                        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                          {GAP_STATUS_LABELS[gap.status]}
+                        </span>
+                      )}
                     </div>
 
                     {links.length > 0 && (
@@ -448,40 +458,46 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                                 <span className="font-medium text-slate-800">{st?.title ?? "Study"}</span>
                                 {link.note && <span className="ml-1.5 text-slate-500">— {link.note}</span>}
                               </div>
-                              <ActionForm action={removeGapStudyLink} success="Link removed">
-                                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                                <input type="hidden" name="reviewId" value={review.id} />
-                                <input type="hidden" name="linkId" value={link.id} />
-                                <Button
-                                  type="submit"
-                                  variant="ghost"
-                                  aria-label={`Remove evidence link ${st?.paperCode ?? ""}`}
-                                  className="px-2 py-0.5 text-xs text-slate-500 hover:text-rose-600"
-                                >
-                                  Remove
-                                </Button>
-                              </ActionForm>
+                              {canContribute && (
+                                <ActionForm action={removeGapStudyLink} success="Link removed">
+                                  <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                                  <input type="hidden" name="reviewId" value={review.id} />
+                                  <input type="hidden" name="linkId" value={link.id} />
+                                  <Button
+                                    type="submit"
+                                    variant="ghost"
+                                    aria-label={`Remove evidence link ${st?.paperCode ?? ""}`}
+                                    className="px-2 py-0.5 text-xs text-slate-500 hover:text-rose-600"
+                                  >
+                                    Remove
+                                  </Button>
+                                </ActionForm>
+                              )}
                             </li>
                           );
                         })}
                       </ul>
                     )}
 
-                    <LinkStudyToGapForm
-                      tenantSlug={ctx.tenant.slug}
-                      reviewId={review.id}
-                      gapId={gap.id}
-                      studies={studies}
-                    />
+                    {canContribute && (
+                      <LinkStudyToGapForm
+                        tenantSlug={ctx.tenant.slug}
+                        reviewId={review.id}
+                        gapId={gap.id}
+                        studies={studies}
+                      />
+                    )}
                   </Card>
                 );
               })}
             </div>
           )}
 
-          <Card>
-            <AddResearchGapForm tenantSlug={ctx.tenant.slug} reviewId={review.id} />
-          </Card>
+          {canContribute && (
+            <Card>
+              <AddResearchGapForm tenantSlug={ctx.tenant.slug} reviewId={review.id} />
+            </Card>
+          )}
         </section>
       </div>
     </>

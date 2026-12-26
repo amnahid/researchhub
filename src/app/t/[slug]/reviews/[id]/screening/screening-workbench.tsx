@@ -36,8 +36,9 @@ export function ScreeningVoteForm({
     else if (res?.success) toast.success(res.success);
     return res;
   }, undefined);
-  const [showExcludeFields, setShowExcludeFields] = useState(existingVote?.vote === "exclude");
-  const [showIncludeFields, setShowIncludeFields] = useState(stage === "full_text" && existingVote?.vote === "include");
+  const [showExcludeFields, setShowExcludeFields] = useState(
+    Boolean(existingVote?.criterionId || existingVote?.reason || existingVote?.vote === "exclude"),
+  );
   const selectedRqs = new Set(existingRqIds);
 
   return (
@@ -48,9 +49,9 @@ export function ScreeningVoteForm({
       <input type="hidden" name="stage" value={stage} />
       <FormMessage error={state?.message} />
 
-      {stage === "full_text" && showIncludeFields && researchQuestions.length > 0 && (
+      {stage === "full_text" && researchQuestions.length > 0 && (
         <fieldset>
-          <legend className="text-xs font-medium text-slate-700">Which RQs does {paperCode} answer? (§10)</legend>
+          <legend className="text-xs font-medium text-slate-700">Which RQs does {paperCode} answer if included? (§10)</legend>
           <div className="mt-1.5 flex flex-wrap gap-3">
             {researchQuestions.map((rq) => (
               <label key={rq.id} className="flex items-center gap-1.5 text-xs text-slate-700">
@@ -100,10 +101,6 @@ export function ScreeningVoteForm({
           name="vote"
           value="include"
           disabled={pending}
-          onClick={() => {
-            setShowExcludeFields(false);
-            if (stage === "full_text") setShowIncludeFields(true);
-          }}
           className="bg-emerald-600 px-3 py-1.5 text-xs hover:bg-emerald-700"
         >
           {stage === "full_text" ? "Include" : "Include → Full-text"}
@@ -124,14 +121,19 @@ export function ScreeningVoteForm({
           value="exclude"
           variant="danger"
           disabled={pending}
-          onClick={() => {
-            setShowExcludeFields(true);
-            setShowIncludeFields(false);
-          }}
           className="px-3 py-1.5 text-xs"
         >
           Exclude
         </Button>
+        {stage === "title_abstract" && (
+          <button
+            type="button"
+            onClick={() => setShowExcludeFields((v) => !v)}
+            className="text-xs font-medium text-slate-600 underline hover:text-slate-900"
+          >
+            {showExcludeFields ? "Hide reason fields" : "Add exclusion criterion / note"}
+          </button>
+        )}
         {existingVote && (
           <span className="ml-auto text-xs text-slate-600">
             Your vote: <strong className="capitalize">{existingVote.vote}</strong>

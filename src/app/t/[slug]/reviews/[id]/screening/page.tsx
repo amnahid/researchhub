@@ -23,12 +23,13 @@ import {
 import {
   FULL_TEXT_STATUS_LABELS,
   PRISMA_2020_ITEMS,
-  computeCohensKappa,
   computePrismaCounts,
+  computeReviewerStageIrr,
   evaluateDualBlindStage,
   prismaChecklistRows,
-  type VoteChoice,
+  type StageIrrResult,
 } from "@/lib/prisma";
+import { normalizeDoi } from "@/lib/bibtex";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
@@ -50,18 +51,12 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group, canManage } = access;
+  const { review, group, canManage, canContribute } = access;
   const isDualBlind = review.screeningMode === "dual_blind";
   const viewParam = textParam((await props.searchParams).view);
   const activeView = ["ta", "ft", "conflicts", "decided", "prisma"].includes(viewParam) ? viewParam : "ta";
 
-  // Ensure the 27 PRISMA 2020 checklist rows exist even for reviews created before Phase 2
-  await db
-    .insert(reviewChecklists)
-    .values(prismaChecklistRows(review.id))
-    .onConflictDoNothing();
-
-  const [searches, studies, votes, criteria, rqs, prismaChecklist, [linkedProject], [approver], [locker]] =
+  const [searches, studies, votes, criteria, rqs, initialPrismaChecklist, [linkedProject], [approver], [locker]] =
     await Promise.all([
       db
         .select({
@@ -110,7 +105,8 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
         })
         .from(reviewScreeningVotes)
         .innerJoin(users, eq(reviewScreeningVotes.reviewerId, users.id))
-        .where(and(eq(reviewScreeningVotes.tenantId, ctx.tenant.id), eq(reviewScreeningVotes.reviewId, review.id))),
+        .where(and(eq(reviewScreeningVotes.tenantId, ctx.tenant.id), eq(reviewScreeningVotes.reviewId, review.id)))
+        .orderBy(asc(reviewScreeningVotes.reviewerId), asc(reviewScreeningVotes.decidedAt)),
       db
         .select()
         .from(reviewCriteria)
@@ -137,6 +133,20 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
         : Promise.resolve([]),
     ]);
 
+  // Seed the 27 PRISMA 2020 checklist rows lazily only when missing (avoids write-on-GET)
+  let prismaChecklist = initialPrismaChecklist;
+  if (prismaChecklist.length === 0) {
+    await db
+      .insert(reviewChecklists)
+      .values(prismaChecklistRows(review.id))
+      .onConflictDoNothing();
+    prismaChecklist = await db
+      .select()
+      .from(reviewChecklists)
+      .where(and(eq(reviewChecklists.reviewId, review.id), eq(reviewChecklists.kind, "prisma_2020")))
+      .orderBy(asc(reviewChecklists.position));
+  }
+
   const exclusionCriteria = criteria.filter((c) => c.kind === "exclusion");
   const criteriaById = new Map(criteria.map((c) => [c.id, { code: c.code, description: c.description }]));
   const prismaCounts = computePrismaCounts(searches, studies, criteriaById);
@@ -145,31 +155,62 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
   const votesByStudyStage = (studyId: string, stage: "title_abstract" | "full_text") =>
     votes.filter((v) => v.studyId === studyId && v.stage === stage);
 
-  // Build inter-rater agreement pairs for dual-blind mode (studies with >= 2 votes at a stage)
-  const kappaPairs: { a: VoteChoice; b: VoteChoice }[] = [];
+  // Per-stage inter-rater reliability (canonical Cohen's κ for 2 raters, Fleiss' κ for ≥3 raters)
+  const formalStudyIds = new Set(formalStudies.map((s) => s.id));
+  const taIrr = computeReviewerStageIrr(
+    votes.filter((v) => v.stage === "title_abstract" && formalStudyIds.has(v.studyId)),
+  );
+  const ftIrr = computeReviewerStageIrr(
+    votes.filter((v) => v.stage === "full_text" && formalStudyIds.has(v.studyId)),
+  );
+
+  const formatIrr = (prefix: string, irr: StageIrrResult) => {
+    if (irr.n === 0) return null;
+    const pct = irr.observedAgreement !== null ? `${Math.round(irr.observedAgreement * 100)}%` : "";
+    const sym = irr.method === "fleiss" ? "Fleiss κ" : "κ";
+    if (irr.kappa === null) {
+      return `${prefix} ${pct} agree (${sym} undef., n=${irr.n})`;
+    }
+    return `${prefix} ${sym} = ${irr.kappa.toFixed(2)} (${pct}, ${irr.label}, n=${irr.n})`;
+  };
+
   const conflictStudies: {
     study: (typeof formalStudies)[number];
     stage: "title_abstract" | "full_text";
     stageVotes: typeof votes;
+    reasonConflict?: boolean;
   }[] = [];
 
-  for (const s of formalStudies) {
-    for (const stage of ["title_abstract", "full_text"] as const) {
+  if (isDualBlind) {
+    for (const s of formalStudies) {
+      if (s.finalDecision !== "pending") continue;
+      const stage = s.screeningStage;
       const sv = votesByStudyStage(s.id, stage);
       if (sv.length >= 2) {
-        kappaPairs.push({ a: sv[0].vote, b: sv[1].vote });
         const evalRes = evaluateDualBlindStage(sv);
-        if (s.finalDecision === "pending" && s.screeningStage === stage && evalRes.status === "conflict") {
-          conflictStudies.push({ study: s, stage, stageVotes: sv });
+        const distinctEcs = new Set(sv.map((v) => v.criterionId).filter(Boolean));
+        const hasEcConflict = stage === "full_text" && evalRes.status === "agreed_exclude" && distinctEcs.size > 1;
+        if (evalRes.status === "conflict" || hasEcConflict) {
+          conflictStudies.push({ study: s, stage, stageVotes: sv, reasonConflict: hasEcConflict });
         }
       }
     }
   }
-  const kappaResult = computeCohensKappa(kappaPairs);
+  const conflictStudyIds = new Set(conflictStudies.map((c) => c.study.id));
 
-  const taQueue = formalStudies.filter((s) => s.finalDecision === "pending" && s.screeningStage === "title_abstract");
-  const ftQueue = formalStudies.filter((s) => s.finalDecision === "pending" && s.screeningStage === "full_text");
-  const decidedList = formalStudies.filter((s) => s.finalDecision !== "pending");
+  const taQueue = formalStudies.filter(
+    (s) => s.finalDecision === "pending" && s.screeningStage === "title_abstract" && !conflictStudyIds.has(s.id),
+  );
+  const ftQueue = formalStudies.filter(
+    (s) =>
+      s.finalDecision === "pending" &&
+      s.screeningStage === "full_text" &&
+      s.fullTextStatus !== "not_retrieved" &&
+      !conflictStudyIds.has(s.id),
+  );
+  const decidedList = formalStudies.filter(
+    (s) => s.finalDecision !== "pending" || (s.screeningStage === "full_text" && s.fullTextStatus === "not_retrieved"),
+  );
   const prismaDone = prismaChecklist.filter((i) => i.done).length;
   const prismaSectionByKey = new Map(PRISMA_2020_ITEMS.map((i) => [i.key, i.section]));
 
@@ -236,9 +277,8 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
           {isDualBlind && (
             <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700">
               Dual-blind ·{" "}
-              {kappaResult.kappa === null
-                ? "κ pending (≥2 votes needed)"
-                : `κ = ${kappaResult.kappa.toFixed(2)} (${kappaResult.label}, n=${kappaResult.n})`}
+              {[formatIrr("T/A", taIrr), formatIrr("FT", ftIrr)].filter(Boolean).join(" · ") ||
+                "κ pending (≥2 votes needed)"}
             </span>
           )}
         </div>
@@ -274,12 +314,12 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                             <>
                               {" · "}
                               <a
-                                href={`https://doi.org/${study.doi}`}
+                                href={`https://doi.org/${normalizeDoi(study.doi) ?? study.doi}`}
                                 target="_blank"
                                 rel="noopener noreferrer nofollow"
                                 className="text-indigo-600 hover:underline"
                               >
-                                doi:{study.doi}
+                                doi:{normalizeDoi(study.doi) ?? study.doi}
                               </a>
                             </>
                           )}
@@ -315,21 +355,25 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                       </div>
                     )}
 
-                    <ScreeningVoteForm
-                      tenantSlug={ctx.tenant.slug}
-                      reviewId={review.id}
-                      studyId={study.id}
-                      paperCode={study.paperCode}
-                      stage={stage}
-                      exclusionCriteria={exclusionCriteria}
-                      researchQuestions={rqs}
-                      existingVote={
-                        myVote ? { vote: myVote.vote, criterionId: myVote.criterionId, reason: myVote.reason } : null
-                      }
-                      existingRqIds={study.rqIds}
-                    />
+                    {canContribute ? (
+                      <ScreeningVoteForm
+                        tenantSlug={ctx.tenant.slug}
+                        reviewId={review.id}
+                        studyId={study.id}
+                        paperCode={study.paperCode}
+                        stage={stage}
+                        exclusionCriteria={exclusionCriteria}
+                        researchQuestions={rqs}
+                        existingVote={
+                          myVote ? { vote: myVote.vote, criterionId: myVote.criterionId, reason: myVote.reason } : null
+                        }
+                        existingRqIds={study.rqIds}
+                      />
+                    ) : (
+                      <p className="mt-3 text-xs text-slate-500">Read-only access — screening votes are disabled.</p>
+                    )}
 
-                    {stage === "full_text" && (
+                    {stage === "full_text" && canContribute && (
                       <ActionForm
                         action={updateFullTextStatus}
                         success="Updated"
@@ -354,15 +398,17 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                         <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
                           Save status
                         </SubmitButton>
-                        <Button
-                          type="submit"
-                          name="markBackground"
-                          value="1"
-                          variant="ghost"
-                          className="ml-auto px-2.5 py-1 text-xs text-slate-600"
-                        >
-                          Mark background only
-                        </Button>
+                        {(!isDualBlind || canManage) && (
+                          <Button
+                            type="submit"
+                            name="markBackground"
+                            value="1"
+                            variant="ghost"
+                            className="ml-auto px-2.5 py-1 text-xs text-slate-600"
+                          >
+                            Mark background only
+                          </Button>
+                        )}
                       </ActionForm>
                     )}
                   </Card>
@@ -378,7 +424,9 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
             {conflictStudies.length === 0 ? (
               <EmptyState>No screening conflicts right now.</EmptyState>
             ) : (
-              conflictStudies.map(({ study, stage, stageVotes }) => (
+              conflictStudies.map(({ study, stage, stageVotes, reasonConflict }) => {
+                const canSeeVotes = canManage || stageVotes.some((v) => v.reviewerId === ctx.user.id);
+                return (
                 <Card key={study.id} className="border-amber-200">
                   <div className="flex flex-wrap items-center gap-2">
                     <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
@@ -386,20 +434,48 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                     </code>
                     <h2 className="font-semibold text-slate-900">{study.title}</h2>
                     <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800">
-                      {stage === "title_abstract" ? "Title & Abstract" : "Full-text"} conflict
+                      {stage === "title_abstract" ? "Title & Abstract" : "Full-text"}{" "}
+                      {reasonConflict ? "exclusion reason conflict" : "conflict"}
                     </span>
                   </div>
-                  <ul className="mt-2 space-y-1 text-xs text-slate-700">
-                    {stageVotes.map((v) => (
-                      <li key={v.id}>
-                        <strong>{v.reviewerName}</strong>: <span className="capitalize">{v.vote}</span>
-                        {v.criterionId && criteriaById.has(v.criterionId) && (
-                          <> ({criteriaById.get(v.criterionId)!.code})</>
-                        )}
-                        {v.reason && <> — {v.reason}</>}
-                      </li>
-                    ))}
-                  </ul>
+                  <p className="mt-1 text-xs text-slate-600">
+                    {[study.authors, study.venue, study.year].filter(Boolean).join(" · ")}
+                    {study.doi && (
+                      <>
+                        {" · "}
+                        <a
+                          href={`https://doi.org/${normalizeDoi(study.doi) ?? study.doi}`}
+                          target="_blank"
+                          rel="noopener noreferrer nofollow"
+                          className="text-indigo-600 hover:underline"
+                        >
+                          doi:{normalizeDoi(study.doi) ?? study.doi}
+                        </a>
+                      </>
+                    )}
+                  </p>
+                  {study.abstract && (
+                    <p className="mt-2 rounded bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-700">
+                      {study.abstract}
+                    </p>
+                  )}
+                  {canSeeVotes ? (
+                    <ul className="mt-2 space-y-1 text-xs text-slate-700">
+                      {stageVotes.map((v) => (
+                        <li key={v.id}>
+                          <strong>{v.reviewerName}</strong>: <span className="capitalize">{v.vote}</span>
+                          {v.criterionId && criteriaById.has(v.criterionId) && (
+                            <> ({criteriaById.get(v.criterionId)!.code})</>
+                          )}
+                          {v.reason && <> — {v.reason}</>}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="mt-2 text-xs italic text-slate-500">
+                      Individual reviewer votes are hidden (dual-blind) — only voting reviewers and managers can inspect them.
+                    </p>
+                  )}
                   {canManage ? (
                     <ConflictResolveForm
                       tenantSlug={ctx.tenant.slug}
@@ -413,7 +489,8 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                     <p className="mt-2 text-xs text-slate-500">Waiting for supervisor/admin to resolve this conflict.</p>
                   )}
                 </Card>
-              ))
+                );
+              })
             )}
           </div>
         )}
@@ -448,11 +525,14 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                         "rounded-full px-2.5 py-0.5 text-xs font-medium",
                         s.finalDecision === "included" && "bg-emerald-50 text-emerald-800",
                         s.finalDecision === "background_only" && "bg-slate-100 text-slate-700",
+                        s.finalDecision === "pending" && s.fullTextStatus === "not_retrieved" && "bg-amber-50 text-amber-800",
                         (s.finalDecision === "excluded_ta" || s.finalDecision === "excluded_ft") &&
                           "bg-rose-50 text-rose-700",
                       )}
                     >
-                      {s.finalDecision.replace(/_/g, " ")}
+                      {s.finalDecision === "pending" && s.fullTextStatus === "not_retrieved"
+                        ? "not retrieved"
+                        : s.finalDecision.replace(/_/g, " ")}
                     </span>
                   </li>
                 ))}
@@ -520,49 +600,55 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                           {item.label}
                         </span>
                       </div>
+                      {canContribute && (
+                        <ActionForm
+                          action={updatePrismaChecklistItem}
+                          success={item.done ? "Unchecked" : "Checked"}
+                        >
+                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                          <input type="hidden" name="reviewId" value={review.id} />
+                          <input type="hidden" name="itemId" value={item.id} />
+                          <input type="hidden" name="mode" value="toggle" />
+                          <Button
+                            type="submit"
+                            variant="secondary"
+                            aria-pressed={item.done}
+                            aria-label={item.done ? `Uncheck PRISMA: ${item.label}` : `Check PRISMA: ${item.label}`}
+                            className={cn(
+                              "px-2 py-1 text-xs",
+                              item.done && "border-emerald-200 bg-emerald-50 text-emerald-800",
+                            )}
+                          >
+                            {item.done ? "✓ Done" : "Mark"}
+                          </Button>
+                        </ActionForm>
+                      )}
+                    </div>
+                    {canContribute ? (
                       <ActionForm
                         action={updatePrismaChecklistItem}
-                        success={item.done ? "Unchecked" : "Checked"}
+                        success="Location note saved"
+                        className="flex flex-wrap items-center gap-2 print:hidden"
                       >
                         <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                         <input type="hidden" name="reviewId" value={review.id} />
                         <input type="hidden" name="itemId" value={item.id} />
-                        <input type="hidden" name="mode" value="toggle" />
-                        <Button
-                          type="submit"
-                          variant="secondary"
-                          aria-pressed={item.done}
-                          aria-label={item.done ? `Uncheck PRISMA: ${item.label}` : `Check PRISMA: ${item.label}`}
-                          className={cn(
-                            "px-2 py-1 text-xs",
-                            item.done && "border-emerald-200 bg-emerald-50 text-emerald-800",
-                          )}
-                        >
-                          {item.done ? "✓ Done" : "Mark"}
-                        </Button>
+                        <input type="hidden" name="mode" value="note" />
+                        <input
+                          type="text"
+                          name="note"
+                          defaultValue={item.note ?? ""}
+                          placeholder="Reported location (e.g. Section 2.2, p. 4)"
+                          aria-label={`Location note for ${item.label}`}
+                          className="min-w-0 flex-1 rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                        />
+                        <SubmitButton variant="ghost" className="px-2 py-1 text-xs text-indigo-600">
+                          Save note
+                        </SubmitButton>
                       </ActionForm>
-                    </div>
-                    <ActionForm
-                      action={updatePrismaChecklistItem}
-                      success="Location note saved"
-                      className="flex flex-wrap items-center gap-2 print:hidden"
-                    >
-                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                      <input type="hidden" name="reviewId" value={review.id} />
-                      <input type="hidden" name="itemId" value={item.id} />
-                      <input type="hidden" name="mode" value="note" />
-                      <input
-                        type="text"
-                        name="note"
-                        defaultValue={item.note ?? ""}
-                        placeholder="Reported location (e.g. Section 2.2, p. 4)"
-                        aria-label={`Location note for ${item.label}`}
-                        className="min-w-0 flex-1 rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
-                      />
-                      <SubmitButton variant="ghost" className="px-2 py-1 text-xs text-indigo-600">
-                        Save note
-                      </SubmitButton>
-                    </ActionForm>
+                    ) : (
+                      item.note && <p className="text-xs text-slate-500">Location: {item.note}</p>
+                    )}
                   </li>
                 ))}
               </ul>

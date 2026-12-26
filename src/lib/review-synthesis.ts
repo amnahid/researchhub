@@ -5,6 +5,7 @@
 // Node DAL unit tests.
 // =============================================================
 
+import { cleanCitationKey } from "./bibtex";
 import { toCsv } from "./csv";
 import type { ExtractableValueShape } from "./extraction-templates";
 
@@ -201,6 +202,7 @@ export type QualitySummaryRow = {
   no: number;
   unclear: number;
   na: number;
+  unassessed: number;
   total: number;
 };
 
@@ -222,9 +224,11 @@ export function summarizeQualityAssessments(
     let no = 0;
     let unclear = 0;
     let na = 0;
+    let unassessed = 0;
     for (const sid of studyIds) {
-      const j = byKey.get(`${sid}:${c.id}`) ?? "unclear";
-      if (j === "yes") yes += 1;
+      const j = byKey.get(`${sid}:${c.id}`);
+      if (!j) unassessed += 1;
+      else if (j === "yes") yes += 1;
       else if (j === "partial") partial += 1;
       else if (j === "no") no += 1;
       else if (j === "na") na += 1;
@@ -239,6 +243,7 @@ export function summarizeQualityAssessments(
       no,
       unclear,
       na,
+      unassessed,
       total: studyIds.length,
     };
   });
@@ -247,7 +252,7 @@ export function summarizeQualityAssessments(
 export function renderQualitySvg(summary: QualitySummaryRow[]): string {
   const width = 760;
   const barX = 110;
-  const barW = 540;
+  const barW = 500;
   const rowH = 34;
   const topPad = 56;
   const height = Math.max(160, topPad + summary.length * rowH + 46);
@@ -255,8 +260,9 @@ export function renderQualitySvg(summary: QualitySummaryRow[]): string {
     yes: "#10b981",
     partial: "#f59e0b",
     no: "#f43f5e",
-    unclear: "#cbd5e1",
+    unclear: "#94a3b8",
     na: "#64748b",
+    unassessed: "#e2e8f0",
   };
 
   const rowsSvg = summary
@@ -269,6 +275,7 @@ export function renderQualitySvg(summary: QualitySummaryRow[]): string {
         { key: "no", count: r.no },
         { key: "unclear", count: r.unclear },
         { key: "na", count: r.na },
+        { key: "unassessed", count: r.unassessed },
       ];
       let x = barX;
       const rects = segs
@@ -280,8 +287,10 @@ export function renderQualitySvg(summary: QualitySummaryRow[]): string {
           return el;
         })
         .join("");
-      const pct = r.total > 0 ? Math.round((r.yes / r.total) * 100) : 0;
-      return `<text x="16" y="${y + 14}" font-size="12" font-weight="600" fill="#1e293b">${escapeXml(r.code)}</text><rect x="${barX}" y="${y}" width="${barW}" height="20" fill="#f1f5f9" />${rects}<text x="${barX + barW + 10}" y="${y + 14}" font-size="11" fill="#475569">${pct}% Yes (n=${r.total})</text>`;
+      const applicable = r.yes + r.partial + r.no + r.unclear;
+      const pct = applicable > 0 ? Math.round((r.yes / applicable) * 100) : 0;
+      const statLabel = applicable > 0 ? `${pct}% Yes (${applicable}/${r.total})` : `Unassessed (0/${r.total})`;
+      return `<text x="16" y="${y + 14}" font-size="12" font-weight="600" fill="#1e293b">${escapeXml(r.code)}</text><rect x="${barX}" y="${y}" width="${barW}" height="20" fill="#f1f5f9" />${rects}<text x="${barX + barW + 10}" y="${y + 14}" font-size="11" fill="#475569">${escapeXml(statLabel)}</text>`;
     })
     .join("\n");
 
@@ -292,11 +301,12 @@ export function renderQualitySvg(summary: QualitySummaryRow[]): string {
     ["No", colors.no],
     ["Unclear", colors.unclear],
     ["N/A", colors.na],
+    ["Unassessed", colors.unassessed],
   ];
   const legend = legendItems
     .map(([lbl, fill], idx) => {
-      const lx = barX + idx * 102;
-      return `<rect x="${lx}" y="${legendY - 9}" width="11" height="11" rx="2" fill="${fill}" /><text x="${lx + 16}" y="${legendY}" font-size="11" fill="#334155">${escapeXml(lbl)}</text>`;
+      const lx = barX + idx * 88;
+      return `<rect x="${lx}" y="${legendY - 9}" width="11" height="11" rx="2" fill="${fill}" /><text x="${lx + 15}" y="${legendY}" font-size="11" fill="#334155">${escapeXml(lbl)}</text>`;
     })
     .join("");
 
@@ -333,6 +343,7 @@ export function checkComparisonComparability(
     let missingCount = 0;
     for (const sid of studyIds) {
       const v = valueMap.get(`${sid}:${field.id}`);
+      if (v?.status === "na") continue;
       if (!v || v.status !== "extracted" || !v.value?.trim()) {
         missingCount += 1;
       } else {
@@ -340,11 +351,12 @@ export function checkComparisonComparability(
       }
     }
     if (distinct.size >= 2 || missingCount > 0) {
-      // Preserve readable casing from first seen entry
+      // Preserve readable casing from first seen extracted entry
       const labels: string[] = [];
       const seenLower = new Set<string>();
       for (const sid of studyIds) {
-        const raw = valueMap.get(`${sid}:${field.id}`)?.value?.trim();
+        const v = valueMap.get(`${sid}:${field.id}`);
+        const raw = v?.status === "extracted" ? v.value?.trim() : undefined;
         if (raw && !seenLower.has(raw.toLowerCase())) {
           seenLower.add(raw.toLowerCase());
           labels.push(raw);
@@ -473,10 +485,34 @@ export function renderSynthesisSvg(data: SynthesisChartsData): string {
 
 export function escapeLatex(text: string): string {
   return text
-    .replace(/\\/g, "\\textbackslash{}")
+    .replace(/\\/g, "\u0001")
     .replace(/([&%$#_{}])/g, "\\$1")
     .replace(/~/g, "\\textasciitilde{}")
-    .replace(/\^/g, "\\textasciicircum{}");
+    .replace(/\^/g, "\\textasciicircum{}")
+    .replace(/\u0001/g, "\\textbackslash{}");
+}
+
+/**
+ * Escapes author-drafted prose for LaTeX while preserving valid \cite{key1,key2} commands.
+ */
+export function escapeLatexProse(text: string): string {
+  const cites: string[] = [];
+  const withPlaceholders = text.replace(/\\cite\{([A-Za-z0-9_:.\-,\s]+)\}/g, (_m, inner: string) => {
+    const keys = inner
+      .split(",")
+      .map((k) => cleanCitationKey(k.trim()))
+      .filter(Boolean);
+    if (keys.length === 0) return "";
+    const idx = cites.length;
+    cites.push(`\\cite{${keys.join(",")}}`);
+    return `\u0002CITE${idx}\u0003`;
+  });
+  return escapeLatex(withPlaceholders).replace(/\u0002CITE(\d+)\u0003/g, (_m, i: string) => cites[Number(i)] ?? "");
+}
+
+function escMdCell(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return "";
+  return String(value).replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ").trim();
 }
 
 export type ManuscriptExportBundle = {
@@ -497,7 +533,12 @@ export type ManuscriptExportBundle = {
     dbDuplicatesRemoved: number;
     dbRecordsScreened: number;
     dbExcludedTA: number;
+    dbReportsNotRetrieved?: number;
     dbExcludedFT: number;
+    otherRecordsIdentified?: number;
+    otherReportsNotRetrieved?: number;
+    otherExcludedFT?: number;
+    otherIncluded?: number;
     totalIncluded: number;
   };
   qualitySummary: QualitySummaryRow[];
@@ -505,6 +546,24 @@ export type ManuscriptExportBundle = {
   gaps: { title: string; status: string; cautiousFormulation: string | null; supportsCount: number; challengesCount: number }[];
   studies: { paperCode: string; citationKey: string; title: string; authors: string | null; year: number | null; venue: string | null }[];
 };
+
+function formatPrismaNarrative(p: ManuscriptExportBundle["prisma"]): string {
+  const parts = [
+    `${p.dbRecordsIdentified} database records identified`,
+    `${p.dbDuplicatesRemoved} duplicates removed`,
+    `${p.dbRecordsScreened} screened`,
+    `${p.dbExcludedTA} excluded at T/A`,
+  ];
+  if (p.dbReportsNotRetrieved) parts.push(`${p.dbReportsNotRetrieved} reports not retrieved`);
+  parts.push(`${p.dbExcludedFT} excluded at full-text`);
+  if (p.otherRecordsIdentified) {
+    parts.push(
+      `${p.otherRecordsIdentified} identified via other methods (${p.otherIncluded ?? 0} included, ${p.otherExcludedFT ?? 0} excluded at full-text${p.otherReportsNotRetrieved ? `, ${p.otherReportsNotRetrieved} not retrieved` : ""})`,
+    );
+  }
+  parts.push(`${p.totalIncluded} total studies included`);
+  return `${parts.join("; ")}.`;
+}
 
 export function renderReviewMarkdown(b: ManuscriptExportBundle): string {
   const lines: string[] = [
@@ -519,57 +578,82 @@ export function renderReviewMarkdown(b: ManuscriptExportBundle): string {
     const content = b.draft[sec.key]?.trim();
     if (content) {
       lines.push(content, "");
-    } else if (sec.key === "introduction") {
-      lines.push(`**Topic:** ${b.topic}`);
-      if (b.objective) lines.push("", `**Objective:** ${b.objective}`);
-      if (b.rqs.length > 0) {
-        lines.push("", "### Research Questions", "");
-        for (const rq of b.rqs) lines.push(`- **${rq.code}:** ${rq.question}`);
+    }
+
+    if (sec.key === "introduction") {
+      if (!content) {
+        lines.push(`**Topic:** ${b.topic}`);
+        if (b.objective) lines.push("", `**Objective:** ${b.objective}`);
+        lines.push("");
       }
-      lines.push("");
+      if (b.rqs.length > 0) {
+        lines.push("### Research Questions", "");
+        for (const rq of b.rqs) lines.push(`- **${rq.code}:** ${rq.question}`);
+        lines.push("");
+      }
     } else if (sec.key === "methodology") {
-      lines.push(
-        `PRISMA summary: ${b.prisma.dbRecordsIdentified} identified, ${b.prisma.dbDuplicatesRemoved} duplicates removed, ${b.prisma.dbRecordsScreened} screened, ${b.prisma.dbExcludedTA} excluded at T/A, ${b.prisma.dbExcludedFT} excluded at full-text, **${b.prisma.totalIncluded} included**.`,
-        "",
-      );
+      lines.push(`**PRISMA summary:** ${formatPrismaNarrative(b.prisma)}`, "");
       if (b.criteria.length > 0) {
         lines.push("### Eligibility Criteria", "");
         for (const c of b.criteria) lines.push(`- **${c.code}** (${c.kind}): ${c.description}`);
         lines.push("");
       }
       if (b.searches.length > 0) {
-        lines.push("### Search Log", "", "| Database | Query | Retrieved | Duplicates |", "| --- | --- | ---: | ---: |");
+        lines.push("### Search Log (Formal)", "", "| Database | Query | Retrieved | Duplicates |", "| --- | --- | ---: | ---: |");
         for (const s of b.searches) {
-          lines.push(`| ${s.databaseName} | \`${s.queryString.replace(/\|/g, "\\|")}\` | ${s.recordsRetrieved} | ${s.duplicatesRemoved} |`);
+          lines.push(
+            `| ${escMdCell(s.databaseName)} | \`${escMdCell(s.queryString).replace(/`/g, "'")}\` | ${s.recordsRetrieved} | ${s.duplicatesRemoved} |`,
+          );
         }
         lines.push("");
       }
-    } else if (sec.key === "taxonomy" && b.taxonomy.length > 0) {
-      for (const t of b.taxonomy) lines.push(`- **${t.name}**: ${t.count} study/studies`);
-      lines.push("");
+    } else if (sec.key === "taxonomy") {
+      if (b.taxonomy.length > 0) {
+        for (const t of b.taxonomy) lines.push(`- **${t.name}**: ${t.count} study/studies`);
+        lines.push("");
+      } else if (!content) {
+        lines.push(`_${sec.prompt}_`, "");
+      }
     } else if (sec.key === "results") {
       if (b.qualitySummary.length > 0) {
-        lines.push("### Quality Appraisal Summary", "", "| Code | Criterion | Yes | Partial | No | Unclear | N/A |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |");
+        lines.push(
+          "### Quality Appraisal Summary",
+          "",
+          "| Code | Criterion | Yes | Partial | No | Unclear | N/A | Unassessed |",
+          "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        );
         for (const q of b.qualitySummary) {
-          lines.push(`| ${q.code} | ${q.question} | ${q.yes} | ${q.partial} | ${q.no} | ${q.unclear} | ${q.na} |`);
+          lines.push(
+            `| ${escMdCell(q.code)} | ${escMdCell(q.question)} | ${q.yes} | ${q.partial} | ${q.no} | ${q.unclear} | ${q.na} | ${q.unassessed} |`,
+          );
         }
         lines.push("");
       }
       if (b.studies.length > 0) {
         lines.push("### Included Studies", "", "| ID | Title | Authors | Year | Venue |", "| --- | --- | --- | ---: | --- |");
         for (const st of b.studies) {
-          lines.push(`| ${st.paperCode} | ${st.title} | ${st.authors ?? ""} | ${st.year ?? ""} | ${st.venue ?? ""} |`);
+          lines.push(
+            `| ${escMdCell(st.paperCode)} | ${escMdCell(st.title)} | ${escMdCell(st.authors)} | ${st.year ?? ""} | ${escMdCell(st.venue)} |`,
+          );
         }
         lines.push("");
+      } else if (!content && b.qualitySummary.length === 0) {
+        lines.push(`_${sec.prompt}_`, "");
       }
-    } else if (sec.key === "discussion" && b.gaps.length > 0) {
-      if (b.synthesisRationale) lines.push(`**Synthesis rationale:** ${b.synthesisRationale}`, "");
-      lines.push("### Candidate & Verified Research Gaps", "");
-      for (const g of b.gaps) {
-        lines.push(`- **${g.title}** (${g.status}; ${g.supportsCount} supporting, ${g.challengesCount} challenging)${g.cautiousFormulation ? `: ${g.cautiousFormulation}` : ""}`);
+    } else if (sec.key === "discussion") {
+      if (b.synthesisRationale && !content) lines.push(`**Synthesis rationale:** ${b.synthesisRationale}`, "");
+      if (b.gaps.length > 0) {
+        lines.push("### Candidate & Verified Research Gaps", "");
+        for (const g of b.gaps) {
+          lines.push(
+            `- **${g.title}** (${g.status}; ${g.supportsCount} supporting, ${g.challengesCount} challenging)${g.cautiousFormulation ? `: ${g.cautiousFormulation}` : ""}`,
+          );
+        }
+        lines.push("");
+      } else if (!content && !b.synthesisRationale) {
+        lines.push(`_${sec.prompt}_`, "");
       }
-      lines.push("");
-    } else {
+    } else if (!content) {
       lines.push(`_${sec.prompt}_`, "");
     }
   }
@@ -579,6 +663,7 @@ export function renderReviewMarkdown(b: ManuscriptExportBundle): string {
 
 export function renderReviewLatex(b: ManuscriptExportBundle): string {
   const e = escapeLatex;
+  const ep = escapeLatexProse;
   const parts: string[] = [
     "\\documentclass[11pt]{article}",
     "\\usepackage[utf8]{inputenc}",
@@ -593,10 +678,10 @@ export function renderReviewLatex(b: ManuscriptExportBundle): string {
   ];
 
   const abs = b.draft.abstract?.trim() || `${b.topic} (${b.prisma.totalIncluded} studies included.)`;
-  parts.push("\\begin{abstract}", e(abs), "\\end{abstract}", "");
+  parts.push("\\begin{abstract}", ep(abs), "\\end{abstract}", "");
 
   parts.push("\\section{Introduction}");
-  parts.push(e(b.draft.introduction?.trim() || b.objective || b.topic));
+  parts.push(ep(b.draft.introduction?.trim() || b.objective || b.topic));
   if (b.rqs.length > 0) {
     parts.push("\\begin{itemize}");
     for (const rq of b.rqs) parts.push(`  \\item \\textbf{${e(rq.code)}:} ${e(rq.question)}`);
@@ -605,12 +690,7 @@ export function renderReviewLatex(b: ManuscriptExportBundle): string {
   parts.push("");
 
   parts.push("\\section{Methodology}");
-  parts.push(
-    e(
-      b.draft.methodology?.trim() ||
-        `Database records identified: ${b.prisma.dbRecordsIdentified}; duplicates removed: ${b.prisma.dbDuplicatesRemoved}; screened: ${b.prisma.dbRecordsScreened}; excluded at T/A: ${b.prisma.dbExcludedTA}; excluded at full text: ${b.prisma.dbExcludedFT}; included: ${b.prisma.totalIncluded}.`,
-    ),
-  );
+  parts.push(ep(b.draft.methodology?.trim() || formatPrismaNarrative(b.prisma)));
   if (b.criteria.length > 0) {
     parts.push("\\begin{itemize}");
     for (const c of b.criteria) parts.push(`  \\item \\textbf{${e(c.code)} (${e(c.kind)}):} ${e(c.description)}`);
@@ -619,14 +699,16 @@ export function renderReviewLatex(b: ManuscriptExportBundle): string {
   parts.push("");
 
   parts.push("\\section{Results}");
-  if (b.draft.results?.trim()) parts.push(e(b.draft.results.trim()), "");
+  if (b.draft.results?.trim()) parts.push(ep(b.draft.results.trim()), "");
   if (b.studies.length > 0) {
     parts.push(
       "\\begin{tabular}{lllr}",
       "\\toprule",
       "ID & Title & Year & Key \\\\",
       "\\midrule",
-      ...b.studies.map((s) => `${e(s.paperCode)} & ${e(s.title)} & ${s.year ?? ""} & \\cite{${s.citationKey}} \\\\`),
+      ...b.studies.map(
+        (s) => `${e(s.paperCode)} & ${e(s.title)} & ${s.year ?? ""} & \\cite{${cleanCitationKey(s.citationKey) || "ref"}} \\\\`,
+      ),
       "\\bottomrule",
       "\\end{tabular}",
       "",
@@ -634,7 +716,7 @@ export function renderReviewLatex(b: ManuscriptExportBundle): string {
   }
 
   parts.push("\\section{Taxonomy and Thematic Synthesis}");
-  parts.push(e(b.draft.taxonomy?.trim() || `Synthesis approach: ${SYNTHESIS_APPROACH_META[b.synthesisApproach].label}.`));
+  parts.push(ep(b.draft.taxonomy?.trim() || `Synthesis approach: ${SYNTHESIS_APPROACH_META[b.synthesisApproach].label}.`));
   if (b.taxonomy.length > 0) {
     parts.push("\\begin{itemize}");
     for (const t of b.taxonomy) parts.push(`  \\item \\textbf{${e(t.name)}:} ${t.count} study/studies`);
@@ -643,15 +725,15 @@ export function renderReviewLatex(b: ManuscriptExportBundle): string {
   parts.push("");
 
   parts.push("\\section{Discussion}");
-  parts.push(e(b.draft.discussion?.trim() || b.synthesisRationale || "Interpret findings with respect to heterogeneity and study quality."));
+  parts.push(ep(b.draft.discussion?.trim() || b.synthesisRationale || "Interpret findings with respect to heterogeneity and study quality."));
   parts.push("");
 
   parts.push("\\section{Future Research Directions}");
-  parts.push(e(b.draft.futureDirections?.trim() || "Prioritize evidence-supported gaps corroborated across multiple studies."));
+  parts.push(ep(b.draft.futureDirections?.trim() || "Prioritize evidence-supported gaps corroborated across multiple studies."));
   parts.push("");
 
   parts.push("\\section{Conclusion}");
-  parts.push(e(b.draft.conclusion?.trim() || "Summarize evidence strength, limitations, and main contribution."));
+  parts.push(ep(b.draft.conclusion?.trim() || "Summarize evidence strength, limitations, and main contribution."));
   parts.push("", "\\bibliographystyle{plain}", "\\bibliography{review-studies}", "\\end{document}", "");
 
   return parts.join("\n");

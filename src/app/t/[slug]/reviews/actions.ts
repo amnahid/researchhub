@@ -15,6 +15,7 @@ import {
   REVIEW_TITLE_STYLES,
   literatureReviews,
   reviewChecklists,
+  reviewStudies,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
@@ -22,6 +23,7 @@ import { prismaChecklistRows } from "@/lib/prisma";
 import { initialChecklistRows } from "@/lib/review-templates";
 import { getTenantReviewAccess, reviewableTenantGroups } from "@/lib/reviews";
 import { denyAccess } from "@/lib/security-log";
+import { deleteFile } from "@/lib/storage";
 import { requireTenantAccess } from "@/lib/tenant";
 
 const CreateReviewSchema = z.object({
@@ -122,6 +124,11 @@ export async function deleteReview(formData: FormData): Promise<FormState> {
   if (!access.canManage) return denyAccess(ctx.user, "delete review", ctx.tenant.id);
   const { review } = access;
 
+  const pdfRows = await db
+    .select({ pdfFilePath: reviewStudies.pdfFilePath })
+    .from(reviewStudies)
+    .where(and(eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+
   await db.transaction(async (tx) => {
     await tx
       .delete(literatureReviews)
@@ -138,6 +145,12 @@ export async function deleteReview(formData: FormData): Promise<FormState> {
       tx,
     );
   });
+
+  // Delete attached study PDFs from storage only after the DB commit succeeds
+  const pdfPaths = pdfRows.map((r) => r.pdfFilePath).filter((p): p is string => !!p);
+  if (pdfPaths.length > 0) {
+    await Promise.allSettled(pdfPaths.map((p) => deleteFile(p)));
+  }
 
   revalidatePath(`${ctx.basePath}/reviews`);
   revalidatePath(`${ctx.basePath}/groups/${review.groupId}`);

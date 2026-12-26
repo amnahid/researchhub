@@ -7,7 +7,6 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { notFound } from "next/navigation";
 import { and, eq, inArray, max } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
@@ -32,18 +31,17 @@ import {
 } from "@/lib/extraction-templates";
 import type { FormState } from "@/lib/form-state";
 import { rateLimit } from "@/lib/rate-limit";
-import { getTenantReviewAccess, validateReviewStudyLink } from "@/lib/reviews";
+import { requireReviewAccess } from "@/lib/review-access";
+import { validateReviewStudyLink } from "@/lib/reviews";
 import { denyAccess } from "@/lib/security-log";
 import { deleteFile, saveFile } from "@/lib/storage";
-import { requireTenantAccess } from "@/lib/tenant";
 import { MAX_PDF_BYTES, safeFileName, tenantStudyPdfPrefix } from "@/lib/uploads";
 
-async function loadReview(formData: FormData) {
-  const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
-  const access = await getTenantReviewAccess(ctx, String(formData.get("reviewId") ?? ""));
-  if (!access) notFound();
-  if (!access.canView) return denyAccess(ctx.user, "access review studies", ctx.tenant.id);
-  return { ctx, access };
+async function loadReview(formData: FormData, opts?: { requireManager?: boolean }) {
+  return requireReviewAccess(formData, {
+    requireManager: opts?.requireManager,
+    actionLabel: opts?.requireManager ? "manage review studies" : "modify review studies",
+  });
 }
 
 function refreshTracker(basePath: string, reviewId: string) {
@@ -136,7 +134,14 @@ export async function addExtractionField(_prev: FormState, formData: FormData): 
 
   const options =
     d.fieldType === "select" || d.fieldType === "multi_select"
-      ? [...new Set(d.optionsRaw.split(",").map((s) => s.trim()).filter(Boolean))].slice(0, 30)
+      ? [
+          ...new Set(
+            d.optionsRaw
+              .split(",")
+              .map((s) => s.replace(/;/g, "/").trim())
+              .filter(Boolean),
+          ),
+        ].slice(0, 30)
       : [];
   if ((d.fieldType === "select" || d.fieldType === "multi_select") && options.length === 0) {
     return { message: "Add at least one comma-separated option for select / multi-select fields." };
@@ -201,24 +206,42 @@ export async function addExtractionField(_prev: FormState, formData: FormData): 
 export async function deleteExtractionField(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
+  if (review.protocolLockedAt && !access.canManage) {
+    return denyAccess(ctx.user, "delete extraction field on locked protocol", ctx.tenant.id);
+  }
   const fieldId = String(formData.get("fieldId") ?? "");
 
-  const [deleted] = await db
-    .delete(reviewExtractionFields)
-    .where(
-      and(
-        eq(reviewExtractionFields.id, fieldId),
-        eq(reviewExtractionFields.tenantId, ctx.tenant.id),
-        eq(reviewExtractionFields.reviewId, review.id),
-      ),
-    )
-    .returning({ label: reviewExtractionFields.label });
-  if (!deleted) return { message: "Extraction field not found." };
+  const deleted = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .delete(reviewExtractionFields)
+      .where(
+        and(
+          eq(reviewExtractionFields.id, fieldId),
+          eq(reviewExtractionFields.tenantId, ctx.tenant.id),
+          eq(reviewExtractionFields.reviewId, review.id),
+        ),
+      )
+      .returning({ label: reviewExtractionFields.label });
+    if (!row) return null;
 
-  await db
-    .update(literatureReviews)
-    .set({ updatedAt: new Date() })
-    .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `removed extraction field "${row.label}"`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+    return row;
+  });
+  if (!deleted) return { message: "Extraction field not found." };
 
   refreshTracker(ctx.basePath, review.id);
   return { success: `Removed field "${deleted.label}"` };
@@ -374,7 +397,12 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
   }
 
   const validFields = await db
-    .select({ id: reviewExtractionFields.id, fieldType: reviewExtractionFields.fieldType })
+    .select({
+      id: reviewExtractionFields.id,
+      label: reviewExtractionFields.label,
+      fieldType: reviewExtractionFields.fieldType,
+      options: reviewExtractionFields.options,
+    })
     .from(reviewExtractionFields)
     .where(
       and(
@@ -389,10 +417,25 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
 
   const statusSchema = z.enum(EXTRACTION_VALUE_STATUSES);
 
-  const upserts = validFields.map((field) => {
+  const upserts: {
+    tenantId: string;
+    reviewId: string;
+    studyId: string;
+    fieldId: string;
+    status: "empty" | "extracted" | "nr" | "na";
+    value: string | null;
+    unit: string | null;
+    conditionNote: string | null;
+    sourceLocation: string | null;
+    isPilot: boolean;
+    updatedById: string;
+    updatedAt: Date;
+  }[] = [];
+
+  for (const field of validFields) {
     const rawStatus = String(formData.get(`status__${field.id}`) ?? "empty");
     const statusParsed = statusSchema.safeParse(rawStatus);
-    let status = statusParsed.success ? statusParsed.data : "empty";
+    const status = statusParsed.success ? statusParsed.data : "empty";
 
     const rawValues =
       field.fieldType === "multi_select"
@@ -400,25 +443,51 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
             .getAll(`value__${field.id}`)
             .map((v) => String(v).trim())
             .filter(Boolean)
-            .join("; ")
-        : String(formData.get(`value__${field.id}`) ?? "").trim();
+        : [String(formData.get(`value__${field.id}`) ?? "").trim()].filter(Boolean);
 
-    const value = rawValues.slice(0, 4000);
-    const unit = String(formData.get(`unit__${field.id}`) ?? "").trim().slice(0, 100);
-    const conditionNote = String(formData.get(`condition__${field.id}`) ?? "").trim().slice(0, 500);
-    const sourceLocation = String(formData.get(`source__${field.id}`) ?? "").trim().slice(0, 200);
-    const isPilot = formData.get(`pilot__${field.id}`) === "1";
+    const joinedValue =
+      field.fieldType === "multi_select" ? rawValues.join("; ") : (rawValues[0] ?? "");
+
+    if (joinedValue.length > 4000) {
+      return { message: `"${field.label}" exceeds the 4,000-character limit.` };
+    }
+    const unitRaw = String(formData.get(`unit__${field.id}`) ?? "").trim();
+    const conditionRaw = String(formData.get(`condition__${field.id}`) ?? "").trim();
+    const sourceRaw = String(formData.get(`source__${field.id}`) ?? "").trim();
+    if (unitRaw.length > 100) return { message: `Unit for "${field.label}" must be under 100 characters.` };
+    if (conditionRaw.length > 500) return { message: `Condition note for "${field.label}" must be under 500 characters.` };
+    if (sourceRaw.length > 200) return { message: `Source location for "${field.label}" must be under 200 characters.` };
+
+    if (status === "extracted") {
+      if (!joinedValue) {
+        return {
+          message: `"${field.label}" is marked Extracted but has no value. Enter a value or set its status to Empty, NR, or NA.`,
+        };
+      }
+      if (field.fieldType === "select" && field.options.length > 0 && !field.options.includes(joinedValue)) {
+        return { message: `Choose a valid option for "${field.label}".` };
+      }
+      if (field.fieldType === "multi_select" && field.options.length > 0) {
+        const invalid = rawValues.find((v) => !field.options.includes(v));
+        if (invalid) return { message: `Invalid option "${invalid}" for "${field.label}".` };
+      }
+      if (field.fieldType === "boolean" && !["Yes", "No"].includes(joinedValue)) {
+        return { message: `"${field.label}" must be Yes or No.` };
+      }
+      if (field.fieldType === "number_unit" && !/\d/.test(joinedValue)) {
+        return { message: `"${field.label}" is a numeric field and must include a number (or mark NR/NA).` };
+      }
+    }
+
+    const isPilot = status !== "empty" && formData.get(`pilot__${field.id}`) === "1";
 
     // Honesty semantics (§14 & Principle #9): NR/NA/empty never keep stale extracted values/units
-    if (status === "extracted" && !value) {
-      status = "empty";
-    }
-    const storeValue = status === "extracted" ? value || null : null;
-    const storeUnit = status === "extracted" ? unit || null : null;
-    const storeCondition = status === "extracted" ? conditionNote || null : null;
-    const storeSource = status === "empty" ? null : sourceLocation || null;
+    const storeValue = status === "extracted" ? joinedValue || null : null;
+    const storeUnit = status === "extracted" ? unitRaw || null : null;
+    const storeCondition = status === "extracted" ? conditionRaw || null : null;
+    const storeSource = status === "empty" ? null : sourceRaw || null;
 
-    return {
+    upserts.push({
       tenantId: ctx.tenant.id,
       reviewId: review.id,
       studyId: study.id,
@@ -431,8 +500,8 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
       isPilot,
       updatedById: ctx.user.id,
       updatedAt: new Date(),
-    };
-  });
+    });
+  }
 
   await db.transaction(async (tx) => {
     for (const row of upserts) {
@@ -492,6 +561,7 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
       id: reviewStudies.id,
       paperCode: reviewStudies.paperCode,
       pdfFilePath: reviewStudies.pdfFilePath,
+      pdfUploadedById: reviewStudies.pdfUploadedById,
       fullTextStatus: reviewStudies.fullTextStatus,
     })
     .from(reviewStudies)
@@ -503,6 +573,9 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
       ),
     );
   if (!study) return { message: "Study not found in this review." };
+  if (study.pdfFilePath && study.pdfUploadedById && study.pdfUploadedById !== ctx.user.id && !access.canManage) {
+    return denyAccess(ctx.user, "replace study pdf", ctx.tenant.id);
+  }
 
   const limit = await rateLimit("upload", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
   if (!limit.ok) return { message: limit.message };
@@ -521,24 +594,99 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
     return { message: "Only valid PDF files are accepted." };
   }
 
-  const cleanName = `${safeFileName(rawFile.name)}.pdf`;
+  const displayName = rawFile.name.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200) || "study.pdf";
+  const cleanName = `${safeFileName(displayName)}.pdf`;
   const key = `${tenantStudyPdfPrefix(ctx.tenant.id, review.id)}${study.id}-${Date.now().toString(36)}-${cleanName}`;
   await saveFile(key, bytes, "application/pdf");
 
+  try {
+    await db.transaction(async (tx) => {
+      await tx
+        .update(reviewStudies)
+        .set({
+          pdfFileName: displayName,
+          pdfFilePath: key,
+          pdfUploadedById: ctx.user.id,
+          pdfUploadedAt: new Date(),
+          ...(study.fullTextStatus === "unknown" || study.fullTextStatus === "sought"
+            ? { fullTextStatus: "retrieved" as const }
+            : {}),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(reviewStudies.id, study.id),
+            eq(reviewStudies.tenantId, ctx.tenant.id),
+            eq(reviewStudies.reviewId, review.id),
+          ),
+        );
+      await tx
+        .update(literatureReviews)
+        .set({ updatedAt: new Date() })
+        .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+      await logActivity(
+        {
+          tenantId: ctx.tenant.id,
+          actorId: ctx.user.id,
+          action: `uploaded PDF for ${study.paperCode}`,
+          entityType: "review",
+          entityId: review.id,
+          groupId: review.groupId,
+        },
+        tx,
+      );
+    });
+  } catch (err) {
+    await deleteFile(key).catch(() => {});
+    throw err;
+  }
+
+  // Only delete the replaced file after DB commit succeeds
   if (study.pdfFilePath && study.pdfFilePath !== key) {
-    await deleteFile(study.pdfFilePath);
+    await deleteFile(study.pdfFilePath).catch(() => {});
+  }
+
+  refreshTracker(ctx.basePath, review.id);
+  return { success: `Uploaded PDF for ${study.paperCode}` };
+}
+
+export async function deleteStudyPdf(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const studyId = String(formData.get("studyId") ?? "");
+
+  const [study] = await db
+    .select({
+      id: reviewStudies.id,
+      paperCode: reviewStudies.paperCode,
+      pdfFilePath: reviewStudies.pdfFilePath,
+      pdfUploadedById: reviewStudies.pdfUploadedById,
+      fullTextStatus: reviewStudies.fullTextStatus,
+      finalDecision: reviewStudies.finalDecision,
+    })
+    .from(reviewStudies)
+    .where(
+      and(
+        eq(reviewStudies.id, studyId),
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+        eq(reviewStudies.reviewId, review.id),
+      ),
+    );
+  if (!study) return { message: "Study not found." };
+  if (study.pdfUploadedById !== ctx.user.id && !access.canManage) {
+    return denyAccess(ctx.user, "delete study pdf", ctx.tenant.id);
   }
 
   await db.transaction(async (tx) => {
     await tx
       .update(reviewStudies)
       .set({
-        pdfFileName: rawFile.name.slice(0, 200),
-        pdfFilePath: key,
-        pdfUploadedById: ctx.user.id,
-        pdfUploadedAt: new Date(),
-        ...(study.fullTextStatus === "unknown" || study.fullTextStatus === "sought"
-          ? { fullTextStatus: "retrieved" as const }
+        pdfFileName: null,
+        pdfFilePath: null,
+        pdfUploadedById: null,
+        pdfUploadedAt: null,
+        ...(study.fullTextStatus === "retrieved" && study.finalDecision === "pending"
+          ? { fullTextStatus: "sought" as const }
           : {}),
         updatedAt: new Date(),
       })
@@ -557,7 +705,7 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `uploaded PDF for ${study.paperCode}`,
+        action: `removed PDF for ${study.paperCode}`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
@@ -566,53 +714,7 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
     );
   });
 
-  refreshTracker(ctx.basePath, review.id);
-  return { success: `Uploaded PDF for ${study.paperCode}` };
-}
-
-export async function deleteStudyPdf(formData: FormData): Promise<FormState> {
-  const { ctx, access } = await loadReview(formData);
-  const { review } = access;
-  const studyId = String(formData.get("studyId") ?? "");
-
-  const [study] = await db
-    .select({
-      id: reviewStudies.id,
-      paperCode: reviewStudies.paperCode,
-      pdfFilePath: reviewStudies.pdfFilePath,
-      pdfUploadedById: reviewStudies.pdfUploadedById,
-    })
-    .from(reviewStudies)
-    .where(
-      and(
-        eq(reviewStudies.id, studyId),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-        eq(reviewStudies.reviewId, review.id),
-      ),
-    );
-  if (!study) return { message: "Study not found." };
-  if (study.pdfUploadedById !== ctx.user.id && !access.canManage) {
-    return denyAccess(ctx.user, "delete study pdf", ctx.tenant.id);
-  }
-
-  if (study.pdfFilePath) await deleteFile(study.pdfFilePath);
-
-  await db
-    .update(reviewStudies)
-    .set({
-      pdfFileName: null,
-      pdfFilePath: null,
-      pdfUploadedById: null,
-      pdfUploadedAt: null,
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(reviewStudies.id, study.id),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-        eq(reviewStudies.reviewId, review.id),
-      ),
-    );
+  if (study.pdfFilePath) await deleteFile(study.pdfFilePath).catch(() => {});
 
   refreshTracker(ctx.basePath, review.id);
   return { success: `Removed PDF for ${study.paperCode}` };

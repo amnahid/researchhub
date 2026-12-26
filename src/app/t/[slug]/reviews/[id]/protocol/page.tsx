@@ -36,8 +36,9 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group, canManage } = access;
+  const { review, group, canManage, canContribute } = access;
   const isLocked = !!review.protocolLockedAt;
+  const canEditProtocol = isLocked ? canManage : canContribute;
 
   const [rqs, criteria, changes, [linkedProject], [approver], [locker]] = await Promise.all([
     db
@@ -168,6 +169,7 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
             tenantSlug={ctx.tenant.slug}
             reviewId={review.id}
             isLocked={isLocked}
+            canEdit={canEditProtocol}
             nextCode={`IC${inclusion.length + 1}`}
           />
           <CriteriaCard
@@ -177,6 +179,7 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
             tenantSlug={ctx.tenant.slug}
             reviewId={review.id}
             isLocked={isLocked}
+            canEdit={canEditProtocol}
             nextCode={`EC${exclusion.length + 1}`}
           />
         </div>
@@ -184,7 +187,15 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
         {/* ---------- Protocol details form ---------- */}
         <Card className="print:hidden">
           <h2 className="mb-4 font-semibold text-slate-900">Protocol details &amp; registry</h2>
-          <ProtocolDetailsForm tenantSlug={ctx.tenant.slug} review={review} />
+          {canEditProtocol ? (
+            <ProtocolDetailsForm tenantSlug={ctx.tenant.slug} review={review} />
+          ) : (
+            <p className="text-xs text-slate-600">
+              {isLocked
+                ? "Protocol is locked — only review managers can submit formal protocol amendments."
+                : "Read-only access — protocol details cannot be edited."}
+            </p>
+          )}
         </Card>
 
         {/* ---------- Immutable Change Log (§18) ---------- */}
@@ -233,6 +244,7 @@ function CriteriaCard({
   tenantSlug,
   reviewId,
   isLocked,
+  canEdit,
   nextCode,
 }: {
   title: string;
@@ -241,6 +253,7 @@ function CriteriaCard({
   tenantSlug: string;
   reviewId: string;
   isLocked: boolean;
+  canEdit: boolean;
   nextCode: string;
 }) {
   return (
@@ -266,41 +279,45 @@ function CriteriaCard({
                 </span>
                 <span className="text-slate-800">{c.description}</span>
               </div>
-              <ActionForm action={deleteCriterion} className="flex flex-wrap items-center gap-2 print:hidden">
-                <input type="hidden" name="tenantSlug" value={tenantSlug} />
-                <input type="hidden" name="reviewId" value={reviewId} />
-                <input type="hidden" name="criterionId" value={c.id} />
-                {isLocked && (
-                  <input
-                    type="text"
-                    name="changeRationale"
-                    required
-                    placeholder="Rationale"
-                    aria-label={`Rationale to remove ${c.code}`}
-                    className="w-32 rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
-                  />
-                )}
-                <ConfirmButton
-                  variant="ghost"
-                  className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                  message={`Remove ${c.code}?`}
-                >
-                  Remove
-                </ConfirmButton>
-              </ActionForm>
+              {canEdit && (
+                <ActionForm action={deleteCriterion} className="flex flex-wrap items-center gap-2 print:hidden">
+                  <input type="hidden" name="tenantSlug" value={tenantSlug} />
+                  <input type="hidden" name="reviewId" value={reviewId} />
+                  <input type="hidden" name="criterionId" value={c.id} />
+                  {isLocked && (
+                    <input
+                      type="text"
+                      name="changeRationale"
+                      required
+                      placeholder="Rationale"
+                      aria-label={`Rationale to remove ${c.code}`}
+                      className="w-32 rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                    />
+                  )}
+                  <ConfirmButton
+                    variant="ghost"
+                    className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                    message={`Remove ${c.code}?`}
+                  >
+                    Remove
+                  </ConfirmButton>
+                </ActionForm>
+              )}
             </li>
           ))}
         </ul>
       )}
-      <div className="print:hidden">
-        <AddCriterionForm
-          tenantSlug={tenantSlug}
-          reviewId={reviewId}
-          kind={kind}
-          nextCode={nextCode}
-          isLocked={isLocked}
-        />
-      </div>
+      {canEdit && (
+        <div className="print:hidden">
+          <AddCriterionForm
+            tenantSlug={tenantSlug}
+            reviewId={reviewId}
+            kind={kind}
+            nextCode={nextCode}
+            isLocked={isLocked}
+          />
+        </div>
+      )}
     </Card>
   );
 }

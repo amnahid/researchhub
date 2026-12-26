@@ -31,7 +31,8 @@ import { requireTenantAccess } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
 import { CommentThread } from "@/components/comments/comment-thread";
-import { Button, Card, EmptyState, FilterLinks, cn } from "@/components/ui";
+import { ConfirmButton } from "@/components/confirm-button";
+import { Card, EmptyState, FilterLinks, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
 import { deleteExtractionField } from "./actions";
 import {
@@ -50,7 +51,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group, canManage } = access;
+  const { review, group, canManage, canContribute } = access;
   const sp = await props.searchParams;
   const sheetParam = textParam(sp.sheet);
   const activeSheet = ["inventory", "extraction", "gaps"].includes(sheetParam) ? sheetParam : "inventory";
@@ -243,6 +244,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
               reviewId={review.id}
               currentUserId={ctx.user.id}
               canManage={canManage}
+              canContribute={canContribute}
               closeHref={buildHref({ study: null })}
               study={selectedStudy}
               otherStudies={studies
@@ -267,7 +269,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
         )}
 
         {/* Extraction Schema Manager on Sheet 2 */}
-        {activeSheet === "extraction" && (
+        {activeSheet === "extraction" && canContribute && (
           <SchemaManagerDetails fieldCount={fields.length} initialOpen={fields.length === 0}>
             <ExtractionTemplateForm
               tenantSlug={ctx.tenant.slug}
@@ -295,19 +297,21 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                       {f.isStarter && (
                         <span className="rounded bg-emerald-100 px-1 text-[10px] text-emerald-800">S</span>
                       )}
-                      <ActionForm action={deleteExtractionField} success="Field removed">
-                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                        <input type="hidden" name="reviewId" value={review.id} />
-                        <input type="hidden" name="fieldId" value={f.id} />
-                        <Button
-                          type="submit"
-                          variant="ghost"
-                          aria-label={`Remove field ${f.label}`}
-                          className="size-5 rounded-full p-0 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                        >
-                          ×
-                        </Button>
-                      </ActionForm>
+                      {(!review.protocolLockedAt || canManage) && (
+                        <ActionForm action={deleteExtractionField} success="Field removed">
+                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                          <input type="hidden" name="reviewId" value={review.id} />
+                          <input type="hidden" name="fieldId" value={f.id} />
+                          <ConfirmButton
+                            variant="ghost"
+                            aria-label={`Remove field ${f.label}`}
+                            message={`Remove column "${f.label}"? All extracted values in this column across every study will be permanently deleted.`}
+                            className="size-5 rounded-full p-0 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          >
+                            ×
+                          </ConfirmButton>
+                        </ActionForm>
+                      )}
                     </li>
                   ))}
                 </ul>

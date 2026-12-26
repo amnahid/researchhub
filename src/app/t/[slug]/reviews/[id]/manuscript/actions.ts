@@ -7,8 +7,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { notFound } from "next/navigation";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -31,17 +30,12 @@ import {
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { MANUSCRIPT_SECTIONS } from "@/lib/review-synthesis";
-import { getTenantReviewAccess } from "@/lib/reviews";
+import { requireReviewAccess } from "@/lib/review-access";
 import { denyAccess } from "@/lib/security-log";
 import { isTenantVenue } from "@/lib/submissions";
-import { requireTenantAccess } from "@/lib/tenant";
 
 async function loadReview(formData: FormData) {
-  const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
-  const access = await getTenantReviewAccess(ctx, String(formData.get("reviewId") ?? ""));
-  if (!access) notFound();
-  if (!access.canView) return denyAccess(ctx.user, "access review manuscript", ctx.tenant.id);
-  return { ctx, access };
+  return requireReviewAccess(formData, { actionLabel: "modify review manuscript" });
 }
 
 function refreshManuscript(basePath: string, reviewId: string, groupId?: string) {
@@ -282,6 +276,9 @@ export async function updateSubmissionPackageItem(formData: FormData): Promise<F
 export async function promoteReviewToSubmission(_prev: FormState, formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
+  if (!access.canCreateSubmissions && !access.canManage) {
+    return denyAccess(ctx.user, "promote review to submission", ctx.tenant.id);
+  }
 
   if (review.submissionId) {
     return { message: "This review is already linked to a paper submission." };
@@ -297,6 +294,12 @@ export async function promoteReviewToSubmission(_prev: FormState, formData: Form
   }
 
   const created = await db.transaction(async (tx) => {
+    const [freshReview] = await tx
+      .select({ submissionId: literatureReviews.submissionId, phase: literatureReviews.phase })
+      .from(literatureReviews)
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    if (!freshReview || freshReview.submissionId) return null;
+
     const activeMembers = await tx
       .select({ userId: groupMembers.userId })
       .from(groupMembers)
@@ -327,6 +330,27 @@ export async function promoteReviewToSubmission(_prev: FormState, formData: Form
         correspondingAuthorId: ctx.user.id,
       })
       .returning();
+
+    const manuscriptIdx = REVIEW_PHASES.indexOf("manuscript");
+    const currentIdx = REVIEW_PHASES.indexOf(freshReview.phase);
+    const nextPhase = currentIdx < manuscriptIdx ? ("manuscript" as const) : freshReview.phase;
+
+    const [linked] = await tx
+      .update(literatureReviews)
+      .set({ submissionId: sub.id, phase: nextPhase, updatedAt: new Date() })
+      .where(
+        and(
+          eq(literatureReviews.id, review.id),
+          eq(literatureReviews.tenantId, ctx.tenant.id),
+          isNull(literatureReviews.submissionId),
+        ),
+      )
+      .returning({ id: literatureReviews.id });
+
+    if (!linked) {
+      await tx.delete(submissions).where(eq(submissions.id, sub.id));
+      return null;
+    }
 
     await tx.insert(submissionAuthors).values(
       authorIds.map((userId, idx) => ({
@@ -360,15 +384,6 @@ export async function promoteReviewToSubmission(_prev: FormState, formData: Form
         .onConflictDoNothing();
     }
 
-    const manuscriptIdx = REVIEW_PHASES.indexOf("manuscript");
-    const currentIdx = REVIEW_PHASES.indexOf(review.phase);
-    const nextPhase = currentIdx < manuscriptIdx ? ("manuscript" as const) : review.phase;
-
-    await tx
-      .update(literatureReviews)
-      .set({ submissionId: sub.id, phase: nextPhase, updatedAt: new Date() })
-      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
-
     await logActivity(
       {
         tenantId: ctx.tenant.id,
@@ -394,6 +409,10 @@ export async function promoteReviewToSubmission(_prev: FormState, formData: Form
 
     return { id: sub.id, refCount: includedStudies.length };
   });
+
+  if (!created) {
+    return { message: "This review is already linked to a paper submission." };
+  }
 
   refreshManuscript(ctx.basePath, review.id, review.groupId);
   return {

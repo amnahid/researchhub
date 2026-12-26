@@ -6,7 +6,6 @@
 
 import {
   cleanCitationKey,
-  latexToText,
   makeCitationKey,
   normalizeDoi,
   parseBibtex,
@@ -72,14 +71,6 @@ function mapTypeString(raw: string | null | undefined): ReferenceType {
   return "misc";
 }
 
-function extractBibAbstract(raw: string): string | null {
-  // Match `abstract = { ... }` or `abstract = " ... "` conservatively
-  const m = raw.match(/\babstract\s*=\s*(\{([\s\S]*?)\}|"([\s\S]*?)")\s*(?:,|\n|\})/i);
-  if (!m) return null;
-  const text = latexToText(m[2] ?? m[3] ?? "").slice(0, 5000);
-  return text || null;
-}
-
 // ---------------- RIS PARSER ----------------
 
 export function parseRis(
@@ -116,7 +107,8 @@ export function parseRis(
       return;
     }
 
-    const authorList = all(["AU", "A1", "A2"]);
+    const auList = all(["AU"]);
+    const authorList = auList.length > 0 ? auList : all(["A1"]);
     const authors = authorList.length ? authorList.join(" and ").slice(0, 2000) : null;
     const year = parseYear(first(["PY", "Y1", "DA"]));
     const venue = (first(["JO", "JF", "T2", "BT", "PB"]) ?? "").slice(0, 500) || null;
@@ -126,7 +118,8 @@ export function parseRis(
     const pages = sp ? `${sp}${ep ? `-${ep}` : ""}`.slice(0, 50) : null;
     const doi = normalizeDoi(first(["DO", "DI"]));
     const url = cleanUrl(first(["UR", "LK"])) ?? (doi ? `https://doi.org/${doi}` : null);
-    const abstract = all(["AB", "N2"]).join(" ").replace(/\s+/g, " ").trim().slice(0, 5000) || null;
+    const abList = all(["AB"]);
+    const abstract = (abList.length > 0 ? abList : all(["N2"])).join(" ").replace(/\s+/g, " ").trim().slice(0, 5000) || null;
     const citationKey = cleanCitationKey(first(["ID"]) ?? makeCitationKey(authors, year, title)) || "ref";
 
     const entry: ImportedRecord = {
@@ -209,7 +202,7 @@ function parseCsvRows(input: string): { ok: true; rows: string[][] } | { ok: fal
       } else {
         cell += ch;
       }
-    } else if (ch === '"') {
+    } else if (ch === '"' && cell.length === 0) {
       inQuotes = true;
     } else if (ch === ",") {
       row.push(cell);
@@ -328,7 +321,7 @@ export function parseImportText(
     ok: true,
     entries: parsed.entries.map((entry) => ({
       ...entry,
-      abstract: extractBibAbstract(entry.bibtexRaw),
+      abstract: entry.abstract ?? null,
     })),
   };
 }

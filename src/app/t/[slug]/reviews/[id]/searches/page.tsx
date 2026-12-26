@@ -41,7 +41,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group } = access;
+  const { review, group, canContribute } = access;
   const searchParams = await props.searchParams;
   const poolFilter = textParam(searchParams.pool);
 
@@ -143,6 +143,17 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
       />
 
       <div className="space-y-6">
+        {!review.protocolLockedAt && (
+          <div className="rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+            <strong>Methodological reminder:</strong> Your review protocol is not locked yet. For a formal PRISMA 2020
+            systematic review, finalize and lock your RQs and eligibility criteria on the{" "}
+            <Link href={`${ctx.basePath}/reviews/${review.id}/protocol`} className="font-medium underline">
+              Protocol
+            </Link>{" "}
+            tab before running formal database searches.
+          </div>
+        )}
+
         {/* ---------- Summary metrics ---------- */}
         <div className="grid gap-4 sm:grid-cols-4">
           <Card>
@@ -167,7 +178,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
         </div>
 
         {/* ---------- Boolean query builder + log search ---------- */}
-        <SearchLogSection tenantSlug={ctx.tenant.slug} reviewId={review.id} today={today} />
+        {canContribute && <SearchLogSection tenantSlug={ctx.tenant.slug} reviewId={review.id} today={today} />}
 
         {/* ---------- Search log history ---------- */}
         <Card>
@@ -215,18 +226,20 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                         {s.actorName && <> · {s.actorName}</>}
                       </p>
                     </div>
-                    <ActionForm action={deleteReviewSearch} success="Search entry deleted">
-                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                      <input type="hidden" name="reviewId" value={review.id} />
-                      <input type="hidden" name="searchId" value={s.id} />
-                      <ConfirmButton
-                        variant="ghost"
-                        className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                        message={`Delete search log for ${s.databaseName}?`}
-                      >
-                        Delete
-                      </ConfirmButton>
-                    </ActionForm>
+                    {canContribute && (
+                      <ActionForm action={deleteReviewSearch} success="Search entry deleted">
+                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                        <input type="hidden" name="reviewId" value={review.id} />
+                        <input type="hidden" name="searchId" value={s.id} />
+                        <ConfirmButton
+                          variant="ghost"
+                          className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                          message={`Delete search log for ${s.databaseName}?`}
+                        >
+                          Delete
+                        </ConfirmButton>
+                      </ActionForm>
+                    )}
                   </div>
                 </li>
               ))}
@@ -235,41 +248,47 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
         </Card>
 
         {/* ---------- Batch Import ---------- */}
-        <BatchImportCard
-          tenantSlug={ctx.tenant.slug}
-          reviewId={review.id}
-          searches={searches.map((s) => ({ id: s.id, databaseName: s.databaseName, phase: s.phase }))}
-        />
-
-        {/* ---------- OpenAlex Citation Snowballing (Phase 5) ---------- */}
-        <OpenAlexDiscoveryPanel
-          tenantSlug={ctx.tenant.slug}
-          reviewId={review.id}
-          seedStudies={studies
-            .filter((s): s is typeof s & { doi: string } => !!s.doi)
-            .map((s) => ({ id: s.id, paperCode: s.paperCode, title: s.title, doi: s.doi }))}
-        />
-
-        {/* ---------- Pull from Group Library ---------- */}
-        <Card>
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="font-semibold text-slate-900">Add from group reference library</h2>
-              <p className="text-xs text-slate-500">Reuse papers already saved in {group.name}&apos;s library.</p>
-            </div>
-            <Link
-              href={`${ctx.basePath}/groups/${group.id}/library`}
-              className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
-            >
-              Open group library →
-            </Link>
-          </div>
-          <AddFromLibraryForm
+        {canContribute && (
+          <BatchImportCard
             tenantSlug={ctx.tenant.slug}
             reviewId={review.id}
-            availableRefs={availableRefs}
+            searches={searches.map((s) => ({ id: s.id, databaseName: s.databaseName, phase: s.phase }))}
           />
-        </Card>
+        )}
+
+        {/* ---------- OpenAlex Citation Snowballing (Phase 5) ---------- */}
+        {canContribute && (
+          <OpenAlexDiscoveryPanel
+            tenantSlug={ctx.tenant.slug}
+            reviewId={review.id}
+            seedStudies={studies
+              .filter((s): s is typeof s & { doi: string } => !!s.doi)
+              .map((s) => ({ id: s.id, paperCode: s.paperCode, title: s.title, doi: s.doi }))}
+          />
+        )}
+
+        {/* ---------- Pull from Group Library ---------- */}
+        {canContribute && (
+          <Card>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-semibold text-slate-900">Add from group reference library</h2>
+                <p className="text-xs text-slate-500">Reuse papers already saved in {group.name}&apos;s library.</p>
+              </div>
+              <Link
+                href={`${ctx.basePath}/groups/${group.id}/library`}
+                className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
+              >
+                Open group library →
+              </Link>
+            </div>
+            <AddFromLibraryForm
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              availableRefs={availableRefs}
+            />
+          </Card>
+        )}
 
         {/* ---------- Study Pool ---------- */}
         <Card>
@@ -324,59 +343,63 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                         {s.doi && <> · doi:{s.doi}</>}
                       </p>
 
-                      <ActionForm
-                        action={updateStudyCategories}
-                        success="Categories updated"
-                        className="mt-2 flex flex-wrap items-center gap-3 text-xs text-slate-700"
-                      >
-                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                        <input type="hidden" name="reviewId" value={review.id} />
-                        <input type="hidden" name="studyId" value={s.id} />
-                        <label className="flex items-center gap-1">
-                          <input type="checkbox" name="isPrimary" defaultChecked={s.isPrimary} className="size-3.5 accent-indigo-600" />
-                          Primary
-                        </label>
-                        <label className="flex items-center gap-1">
-                          <input type="checkbox" name="isReview" defaultChecked={s.isReview} className="size-3.5 accent-indigo-600" />
-                          Review
-                        </label>
-                        <label className="flex items-center gap-1">
-                          <input type="checkbox" name="isFoundational" defaultChecked={s.isFoundational} className="size-3.5 accent-indigo-600" />
-                          Foundational
-                        </label>
-                        <SubmitButton variant="ghost" className="px-2 py-0.5 text-xs text-indigo-600">
-                          Save tags
-                        </SubmitButton>
-                      </ActionForm>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {s.pool === "exploratory" && (
+                      {canContribute && (
                         <ActionForm
-                          action={promoteExploratoryToFormal}
-                          success={`${s.paperCode} moved to formal pool (pending screening)`}
+                          action={updateStudyCategories}
+                          success="Categories updated"
+                          className="mt-2 flex flex-wrap items-center gap-3 text-xs text-slate-700"
                         >
                           <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                           <input type="hidden" name="reviewId" value={review.id} />
                           <input type="hidden" name="studyId" value={s.id} />
-                          <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
-                            Promote to formal
+                          <label className="flex items-center gap-1">
+                            <input type="checkbox" name="isPrimary" defaultChecked={s.isPrimary} className="size-3.5 accent-indigo-600" />
+                            Primary
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <input type="checkbox" name="isReview" defaultChecked={s.isReview} className="size-3.5 accent-indigo-600" />
+                            Review
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <input type="checkbox" name="isFoundational" defaultChecked={s.isFoundational} className="size-3.5 accent-indigo-600" />
+                            Foundational
+                          </label>
+                          <SubmitButton variant="ghost" className="px-2 py-0.5 text-xs text-indigo-600">
+                            Save tags
                           </SubmitButton>
                         </ActionForm>
                       )}
-                      <ActionForm action={removeStudy} success={`Removed ${s.paperCode}`}>
-                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                        <input type="hidden" name="reviewId" value={review.id} />
-                        <input type="hidden" name="studyId" value={s.id} />
-                        <ConfirmButton
-                          variant="ghost"
-                          className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                          message={`Remove ${s.paperCode} from this review? It stays in the group library.`}
-                        >
-                          Remove
-                        </ConfirmButton>
-                      </ActionForm>
                     </div>
+
+                    {canContribute && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {s.pool === "exploratory" && (
+                          <ActionForm
+                            action={promoteExploratoryToFormal}
+                            success={`${s.paperCode} moved to formal pool (pending screening)`}
+                          >
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="studyId" value={s.id} />
+                            <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                              Promote to formal
+                            </SubmitButton>
+                          </ActionForm>
+                        )}
+                        <ActionForm action={removeStudy} success={`Removed ${s.paperCode}`}>
+                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                          <input type="hidden" name="reviewId" value={review.id} />
+                          <input type="hidden" name="studyId" value={s.id} />
+                          <ConfirmButton
+                            variant="ghost"
+                            className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                            message={`Remove ${s.paperCode} from this review? It stays in the group library.`}
+                          >
+                            Remove
+                          </ConfirmButton>
+                        </ActionForm>
+                      </div>
+                    )}
                   </div>
                 </li>
               ))}

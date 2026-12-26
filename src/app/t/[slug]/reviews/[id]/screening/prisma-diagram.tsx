@@ -1,5 +1,5 @@
 // Pure React JSX SVG PRISMA 2020 flow diagram (strict CSP safe — no dangerouslySetInnerHTML)
-import type { PrismaCounts } from "@/lib/prisma";
+import { formatPrismaExclusionLines, type PrismaCounts } from "@/lib/prisma";
 
 function Box({
   x,
@@ -46,12 +46,9 @@ function Box({
 }
 
 export function PrismaDiagram({ counts }: { counts: PrismaCounts }) {
-  const dbReasons = counts.dbExclusionReasons.length
-    ? counts.dbExclusionReasons.slice(0, 4).map((r) => `• ${r.label} (n = ${r.count})`)
-    : ["None recorded"];
-  const otherReasons = counts.otherExclusionReasons.length
-    ? counts.otherExclusionReasons.slice(0, 3).map((r) => `• ${r.label} (n = ${r.count})`)
-    : ["None recorded"];
+  const dbReasons = formatPrismaExclusionLines(counts.dbExclusionReasons, 4, 30);
+  const otherReasons = formatPrismaExclusionLines(counts.otherExclusionReasons, 3, 14);
+  const otherTaNote = counts.otherExcludedTA > 0 ? `, other T/A excluded (n = ${counts.otherExcludedTA})` : "";
 
   return (
     <div className="overflow-x-auto rounded-md border border-slate-200 bg-slate-50 p-3">
@@ -143,7 +140,7 @@ export function PrismaDiagram({ counts }: { counts: PrismaCounts }) {
         </g>
 
         <text x="460" y="608" textAnchor="middle" fontSize="10.5" className="fill-slate-600">
-          Excluded from formal counts: exploratory pool (n = {counts.exploratoryCount}), background-only (n = {counts.backgroundOnlyCount}), pending screening (n = {counts.pendingTACount + counts.pendingFTCount})
+          Excluded from formal counts: exploratory pool (n = {counts.exploratoryCount}), background-only (n = {counts.backgroundOnlyCount}), pending screening (n = {counts.pendingTACount + counts.pendingFTCount}){otherTaNote}
         </text>
       </svg>
     </div>

@@ -55,6 +55,8 @@ export async function getTenantReviewAccess(ctx: TenantContext | TenantScope, re
   const canManage = canView && resolved.permissions.has("manage_reviews");
   const canContribute = canView && (resolved.permissions.has("contribute_reviews") || canManage);
   const canModerateComments = canView && (resolved.permissions.has("moderate_comments") || canManage);
+  const canCreateSubmissions =
+    canView && (resolved.permissions.has("create_submissions") || resolved.permissions.has("approve_submissions"));
   return {
     review: row.review,
     group: row.group,
@@ -63,6 +65,7 @@ export async function getTenantReviewAccess(ctx: TenantContext | TenantScope, re
     canContribute,
     canManage,
     canModerateComments,
+    canCreateSubmissions,
   };
 }
 

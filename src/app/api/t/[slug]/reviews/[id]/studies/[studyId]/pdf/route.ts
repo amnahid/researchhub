@@ -8,6 +8,7 @@ import type { NextRequest } from "next/server";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { reviewStudies } from "@/db/schema";
+import { rateLimit, tooManyRequests } from "@/lib/rate-limit";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { logSecurityEvent } from "@/lib/security-log";
 import { readFile } from "@/lib/storage";
@@ -54,6 +55,9 @@ export async function GET(
     });
     return message(403, "You don't have permission to download this file.");
   }
+
+  const limit = await rateLimit("reviewExport", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
+  if (!limit.ok) return tooManyRequests(limit);
 
   const [row] = await db
     .select({

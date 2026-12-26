@@ -8,8 +8,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { notFound } from "next/navigation";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -26,19 +25,14 @@ import {
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { evaluateDualBlindStage } from "@/lib/prisma";
-import { getTenantReviewAccess } from "@/lib/reviews";
+import { requireReviewAccess } from "@/lib/review-access";
 import { denyAccess } from "@/lib/security-log";
-import { requireTenantAccess } from "@/lib/tenant";
 
 async function loadReview(formData: FormData, opts?: { requireManager?: boolean }) {
-  const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
-  const access = await getTenantReviewAccess(ctx, String(formData.get("reviewId") ?? ""));
-  if (!access) notFound();
-  if (!access.canView) return denyAccess(ctx.user, "access review screening", ctx.tenant.id);
-  if (opts?.requireManager && !access.canManage) {
-    return denyAccess(ctx.user, "resolve screening conflict", ctx.tenant.id);
-  }
-  return { ctx, access };
+  return requireReviewAccess(formData, {
+    requireManager: opts?.requireManager,
+    actionLabel: opts?.requireManager ? "resolve screening conflict" : "screen review studies",
+  });
 }
 
 function refreshScreening(basePath: string, reviewId: string) {
@@ -83,7 +77,7 @@ const VoteSchema = z.object({
   stage: z.enum(REVIEW_SCREENING_STAGES),
   vote: z.enum(REVIEW_VOTE_CHOICES),
   criterionId: z.string().max(100),
-  reason: z.string().trim().max(500),
+  reason: z.string().trim().max(500, "Keep the decision note under 500 characters."),
 });
 
 export async function castScreeningVote(_prev: FormState, formData: FormData): Promise<FormState> {
@@ -98,26 +92,11 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
     reason: String(formData.get("reason") ?? ""),
   };
   const parsed = VoteSchema.safeParse(raw);
-  if (!parsed.success) return { message: "Choose a valid vote." };
+  if (!parsed.success) {
+    const firstErr = Object.values(z.flattenError(parsed.error).fieldErrors).flat()[0];
+    return { message: firstErr ?? "Choose a valid vote." };
+  }
   const d = parsed.data;
-
-  const [study] = await db
-    .select()
-    .from(reviewStudies)
-    .where(
-      and(
-        eq(reviewStudies.id, d.studyId),
-        eq(reviewStudies.reviewId, review.id),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-      ),
-    );
-  if (!study) return { message: "Study not found." };
-  if (study.pool !== "formal") {
-    return { message: "Exploratory studies cannot be formally screened. Promote it to the formal pool first." };
-  }
-  if (study.screeningStage !== d.stage || study.finalDecision !== "pending") {
-    return { message: "This study is no longer pending at that stage." };
-  }
 
   let criterion: { id: string; code: string; description: string } | null = null;
   if (d.criterionId) {
@@ -130,15 +109,62 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
     return { message: "At the full-text stage, choose an exclusion criterion (EC) or write a reason before excluding." };
   }
 
-  const validRqIds =
+  const submittedRqIds =
     d.stage === "full_text" && d.vote === "include"
       ? await validateRqIds(
           review.id,
           formData.getAll("rqIds").map((v) => String(v).slice(0, 100)),
         )
-      : study.rqIds;
+      : null;
 
-  const outcome = await db.transaction(async (tx) => {
+  const outcome = await db.transaction(async (tx): Promise<{ ok: true; msg: string } | { ok: false; err: string }> => {
+    const [study] = await tx
+      .select()
+      .from(reviewStudies)
+      .where(
+        and(
+          eq(reviewStudies.id, d.studyId),
+          eq(reviewStudies.reviewId, review.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+        ),
+      );
+    if (!study) return { ok: false, err: "Study not found." };
+    if (study.pool !== "formal") {
+      return { ok: false, err: "Exploratory studies cannot be formally screened. Promote it to the formal pool first." };
+    }
+    if (study.screeningStage !== d.stage || study.finalDecision !== "pending") {
+      return { ok: false, err: "This study is no longer pending at that stage." };
+    }
+    if (d.stage === "full_text" && study.fullTextStatus === "not_retrieved") {
+      return {
+        ok: false,
+        err: "This report is marked as not retrieved. Update its retrieval status before screening the full text.",
+      };
+    }
+
+    // In dual-blind mode, once 2+ reviewers have voted at this stage, votes are frozen
+    // so reviewers cannot unblindedly flip votes after seeing peer decisions (protecting IRR).
+    if (review.screeningMode === "dual_blind") {
+      const priorVotes = await tx
+        .select({ reviewerId: reviewScreeningVotes.reviewerId, vote: reviewScreeningVotes.vote })
+        .from(reviewScreeningVotes)
+        .where(
+          and(
+            eq(reviewScreeningVotes.studyId, study.id),
+            eq(reviewScreeningVotes.stage, d.stage),
+            eq(reviewScreeningVotes.tenantId, ctx.tenant.id),
+          ),
+        );
+      if (priorVotes.length >= 2) {
+        return {
+          ok: false,
+          err: "Dual-blind votes are locked once two reviewers have voted. Resolve disagreements in the Conflicts tab.",
+        };
+      }
+    }
+
+    const validRqIds = submittedRqIds ?? study.rqIds;
+
     await tx
       .insert(reviewScreeningVotes)
       .values({
@@ -163,6 +189,12 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
       });
 
     let msg = "Vote recorded";
+    const pendingGuard = and(
+      eq(reviewStudies.id, study.id),
+      eq(reviewStudies.tenantId, ctx.tenant.id),
+      eq(reviewStudies.finalDecision, "pending"),
+      eq(reviewStudies.screeningStage, d.stage),
+    );
 
     if (review.screeningMode === "single") {
       if (d.vote === "maybe") {
@@ -177,7 +209,7 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
               readingStatus: "full_text_needed",
               updatedAt: new Date(),
             })
-            .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+            .where(pendingGuard);
           msg = `${study.paperCode} advanced to full-text screening`;
         } else {
           await tx
@@ -189,7 +221,7 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
               exclusionReason: d.reason || null,
               updatedAt: new Date(),
             })
-            .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+            .where(pendingGuard);
           msg = `${study.paperCode} excluded at title/abstract stage`;
         }
       } else {
@@ -206,7 +238,7 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
               exclusionReason: null,
               updatedAt: new Date(),
             })
-            .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+            .where(pendingGuard);
           msg = `${study.paperCode} included in review`;
         } else {
           await tx
@@ -219,12 +251,12 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
               exclusionReason: d.reason || null,
               updatedAt: new Date(),
             })
-            .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+            .where(pendingGuard);
           msg = `${study.paperCode} excluded at full-text stage`;
         }
       }
     } else {
-      // Dual-blind mode: inspect all votes at this stage
+      // Dual-blind mode: inspect all votes at this stage in deterministic order
       const allVotes = await tx
         .select({
           reviewerId: reviewScreeningVotes.reviewerId,
@@ -239,7 +271,8 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
             eq(reviewScreeningVotes.stage, d.stage),
             eq(reviewScreeningVotes.tenantId, ctx.tenant.id),
           ),
-        );
+        )
+        .orderBy(asc(reviewScreeningVotes.decidedAt), asc(reviewScreeningVotes.reviewerId));
       const evalResult = evaluateDualBlindStage(allVotes);
 
       if (evalResult.status === "awaiting_second") {
@@ -256,7 +289,7 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
               readingStatus: "full_text_needed",
               updatedAt: new Date(),
             })
-            .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+            .where(pendingGuard);
           msg = `Consensus reached: ${study.paperCode} advanced to full-text`;
         } else {
           await tx
@@ -266,26 +299,33 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
               fullTextStatus: "retrieved",
               readingStatus: "included",
               rqIds: validRqIds,
+              exclusionCriterionId: null,
+              exclusionReason: null,
               updatedAt: new Date(),
             })
-            .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+            .where(pendingGuard);
           msg = `Consensus reached: ${study.paperCode} included`;
         }
       } else if (evalResult.status === "agreed_exclude") {
-        const pickedCrit = allVotes.find((v) => v.criterionId)?.criterionId ?? null;
-        const pickedReason = allVotes.find((v) => v.reason)?.reason ?? null;
-        await tx
-          .update(reviewStudies)
-          .set({
-            finalDecision: d.stage === "title_abstract" ? "excluded_ta" : "excluded_ft",
-            fullTextStatus: d.stage === "full_text" ? "retrieved" : study.fullTextStatus,
-            readingStatus: "excluded",
-            exclusionCriterionId: pickedCrit,
-            exclusionReason: pickedReason,
-            updatedAt: new Date(),
-          })
-          .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
-        msg = `Consensus reached: ${study.paperCode} excluded`;
+        // At full-text stage, if reviewers chose different ECs, route to Conflicts for PRISMA accuracy
+        const distinctCriteria = new Set(allVotes.map((v) => v.criterionId).filter(Boolean));
+        if (d.stage === "full_text" && distinctCriteria.size > 1) {
+          msg = `Exclusion reason conflict on ${study.paperCode} (reviewers selected different ECs) — awaiting supervisor resolution`;
+        } else {
+          const primaryVote = allVotes.find((v) => v.criterionId) ?? allVotes.find((v) => v.reason) ?? allVotes[0];
+          await tx
+            .update(reviewStudies)
+            .set({
+              finalDecision: d.stage === "title_abstract" ? "excluded_ta" : "excluded_ft",
+              fullTextStatus: d.stage === "full_text" ? "retrieved" : study.fullTextStatus,
+              readingStatus: "excluded",
+              exclusionCriterionId: primaryVote?.criterionId ?? null,
+              exclusionReason: primaryVote?.reason ?? null,
+              updatedAt: new Date(),
+            })
+            .where(pendingGuard);
+          msg = `Consensus reached: ${study.paperCode} excluded`;
+        }
       }
     }
 
@@ -294,11 +334,17 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
       .set({ updatedAt: new Date() })
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
 
+    // Never leak the actual vote choice into the group activity feed during dual-blind screening
+    const activityAction =
+      review.screeningMode === "dual_blind"
+        ? `submitted a screening vote on ${study.paperCode} (${d.stage.replace("_", "/")})`
+        : `voted ${d.vote} on ${study.paperCode} (${d.stage.replace("_", "/")})`;
+
     await logActivity(
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `voted ${d.vote} on ${study.paperCode} (${d.stage.replace("_", "/")})`,
+        action: activityAction,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
@@ -306,11 +352,13 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
       tx,
     );
 
-    return msg;
+    return { ok: true, msg };
   });
 
+  if (!outcome.ok) return { message: outcome.err };
+
   refreshScreening(ctx.basePath, review.id);
-  return { success: outcome };
+  return { success: outcome.msg };
 }
 
 // ---------------- CONFLICT RESOLUTION (MANAGERS ONLY) ----------------
@@ -319,7 +367,7 @@ const ResolveSchema = z.object({
   studyId: z.string().min(1).max(100),
   resolution: z.enum(["advance_ft", "excluded_ta", "included", "excluded_ft", "background_only"]),
   criterionId: z.string().max(100),
-  reason: z.string().trim().max(500),
+  reason: z.string().trim().max(500, "Keep the resolution note under 500 characters."),
 });
 
 export async function resolveScreeningConflict(_prev: FormState, formData: FormData): Promise<FormState> {
@@ -332,20 +380,11 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
     criterionId: String(formData.get("criterionId") ?? ""),
     reason: String(formData.get("reason") ?? ""),
   });
-  if (!parsed.success) return { message: "Choose a valid conflict resolution." };
+  if (!parsed.success) {
+    const firstErr = Object.values(z.flattenError(parsed.error).fieldErrors).flat()[0];
+    return { message: firstErr ?? "Choose a valid conflict resolution." };
+  }
   const d = parsed.data;
-
-  const [study] = await db
-    .select()
-    .from(reviewStudies)
-    .where(
-      and(
-        eq(reviewStudies.id, d.studyId),
-        eq(reviewStudies.reviewId, review.id),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-      ),
-    );
-  if (!study) return { message: "Study not found." };
 
   let criterion: { id: string } | null = null;
   if (d.criterionId) {
@@ -356,15 +395,44 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
     return { message: "Full-text exclusion requires an exclusion criterion (EC) or reason." };
   }
 
-  const validRqIds =
+  const submittedRqIds =
     d.resolution === "included"
       ? await validateRqIds(
           review.id,
           formData.getAll("rqIds").map((v) => String(v).slice(0, 100)),
         )
-      : study.rqIds;
+      : null;
 
-  await db.transaction(async (tx) => {
+  const res = await db.transaction(async (tx): Promise<{ ok: true; paperCode: string } | { ok: false; err: string }> => {
+    const [study] = await tx
+      .select()
+      .from(reviewStudies)
+      .where(
+        and(
+          eq(reviewStudies.id, d.studyId),
+          eq(reviewStudies.reviewId, review.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+        ),
+      );
+    if (!study) return { ok: false, err: "Study not found." };
+    if (study.pool !== "formal") return { ok: false, err: "Only formal studies can be resolved here." };
+    if (study.finalDecision !== "pending") return { ok: false, err: "This study already has a final decision." };
+
+    const validForStage =
+      study.screeningStage === "title_abstract"
+        ? ["advance_ft", "excluded_ta", "background_only"].includes(d.resolution)
+        : ["included", "excluded_ft", "background_only"].includes(d.resolution);
+    if (!validForStage) {
+      return { ok: false, err: `Resolution "${d.resolution}" is not valid for the ${study.screeningStage.replace("_", "/")} stage.` };
+    }
+
+    const validRqIds = submittedRqIds ?? study.rqIds;
+    const pendingGuard = and(
+      eq(reviewStudies.id, study.id),
+      eq(reviewStudies.tenantId, ctx.tenant.id),
+      eq(reviewStudies.finalDecision, "pending"),
+    );
+
     if (d.resolution === "advance_ft") {
       await tx
         .update(reviewStudies)
@@ -375,7 +443,7 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
           readingStatus: "full_text_needed",
           updatedAt: new Date(),
         })
-        .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+        .where(pendingGuard);
     } else if (d.resolution === "excluded_ta") {
       await tx
         .update(reviewStudies)
@@ -386,7 +454,7 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
           exclusionReason: d.reason || null,
           updatedAt: new Date(),
         })
-        .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+        .where(pendingGuard);
     } else if (d.resolution === "included") {
       await tx
         .update(reviewStudies)
@@ -399,7 +467,7 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
           exclusionReason: null,
           updatedAt: new Date(),
         })
-        .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+        .where(pendingGuard);
     } else if (d.resolution === "excluded_ft") {
       await tx
         .update(reviewStudies)
@@ -411,7 +479,7 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
           exclusionReason: d.reason || null,
           updatedAt: new Date(),
         })
-        .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+        .where(pendingGuard);
     } else {
       await tx
         .update(reviewStudies)
@@ -421,7 +489,7 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
           exclusionReason: d.reason || null,
           updatedAt: new Date(),
         })
-        .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+        .where(pendingGuard);
     }
 
     await tx
@@ -429,21 +497,26 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
       .set({ updatedAt: new Date() })
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
 
+    const rationaleSuffix = d.reason ? ` — ${d.reason.slice(0, 120)}` : "";
     await logActivity(
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `resolved screening conflict on ${study.paperCode} → ${d.resolution.replace(/_/g, " ")}`,
+        action: `resolved screening conflict on ${study.paperCode} → ${d.resolution.replace(/_/g, " ")}${rationaleSuffix}`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
       },
       tx,
     );
+
+    return { ok: true, paperCode: study.paperCode };
   });
 
+  if (!res.ok) return { message: res.err };
+
   refreshScreening(ctx.basePath, review.id);
-  return { success: `Conflict resolved for ${study.paperCode}` };
+  return { success: `Conflict resolved for ${res.paperCode}` };
 }
 
 // ---------------- FULL-TEXT STATUS & BACKGROUND ONLY ----------------
@@ -456,21 +529,67 @@ export async function updateFullTextStatus(formData: FormData): Promise<FormStat
   if (!statusParsed.success) return { message: "Choose a valid full-text status." };
 
   const markBackground = formData.get("markBackground") === "1";
+  if (markBackground && review.screeningMode === "dual_blind" && !access.canManage) {
+    return denyAccess(ctx.user, "mark study background-only directly in dual-blind review", ctx.tenant.id);
+  }
 
-  await db
-    .update(reviewStudies)
-    .set({
-      fullTextStatus: statusParsed.data,
-      ...(markBackground && { finalDecision: "background_only" as const, readingStatus: "background_only" as const }),
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(reviewStudies.id, studyId),
-        eq(reviewStudies.reviewId, review.id),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-      ),
+  const res = await db.transaction(async (tx): Promise<{ ok: true; paperCode: string } | { ok: false; err: string }> => {
+    const [study] = await tx
+      .select({
+        id: reviewStudies.id,
+        paperCode: reviewStudies.paperCode,
+        pool: reviewStudies.pool,
+        finalDecision: reviewStudies.finalDecision,
+        screeningStage: reviewStudies.screeningStage,
+      })
+      .from(reviewStudies)
+      .where(
+        and(
+          eq(reviewStudies.id, studyId),
+          eq(reviewStudies.reviewId, review.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+        ),
+      );
+    if (!study) return { ok: false, err: "Study not found." };
+    if (study.pool !== "formal") return { ok: false, err: "Only formal studies can update full-text retrieval status." };
+    if (study.finalDecision !== "pending") return { ok: false, err: "This study already has a final screening decision." };
+
+    await tx
+      .update(reviewStudies)
+      .set({
+        fullTextStatus: statusParsed.data,
+        ...(markBackground && { finalDecision: "background_only" as const, readingStatus: "background_only" as const }),
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(reviewStudies.id, study.id),
+          eq(reviewStudies.reviewId, review.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+          eq(reviewStudies.finalDecision, "pending"),
+        ),
+      );
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: markBackground
+          ? `marked ${study.paperCode} as background only`
+          : `set full-text status for ${study.paperCode} to ${statusParsed.data.replace(/_/g, " ")}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
     );
+    return { ok: true, paperCode: study.paperCode };
+  });
+
+  if (!res.ok) return { message: res.err };
 
   refreshScreening(ctx.basePath, review.id);
   return { success: markBackground ? "Moved to background only" : "Full-text status updated" };

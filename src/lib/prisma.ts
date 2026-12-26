@@ -150,6 +150,7 @@ export type PrismaCounts = {
   dbExclusionReasons: ExclusionBreakdownItem[];
   dbIncluded: number;
   otherRecordsIdentified: number;
+  otherExcludedTA: number;
   otherReportsSought: number;
   otherReportsNotRetrieved: number;
   otherReportsAssessed: number;
@@ -184,11 +185,13 @@ function groupExclusionReasons(
 }
 
 function isReportSought(s: PrismaStudyInput): boolean {
+  if (s.finalDecision === "excluded_ta" || s.finalDecision === "background_only") {
+    return false;
+  }
   return (
     s.screeningStage === "full_text" ||
     s.finalDecision === "included" ||
     s.finalDecision === "excluded_ft" ||
-    s.finalDecision === "background_only" ||
     s.fullTextStatus === "sought" ||
     s.fullTextStatus === "retrieved" ||
     s.fullTextStatus === "not_retrieved"
@@ -214,22 +217,29 @@ export function computePrismaCounts(
   const dbExcludedTA = dbStudies.filter((s) => s.finalDecision === "excluded_ta").length;
   const dbSoughtList = dbStudies.filter(isReportSought);
   const dbReportsSought = dbSoughtList.length;
-  const dbReportsNotRetrieved = dbSoughtList.filter((s) => s.fullTextStatus === "not_retrieved").length;
+  const dbReportsNotRetrieved = dbSoughtList.filter(
+    (s) => s.fullTextStatus === "not_retrieved" && s.finalDecision === "pending",
+  ).length;
   const dbReportsAssessed = Math.max(0, dbReportsSought - dbReportsNotRetrieved);
   const dbExcludedFTList = dbStudies.filter((s) => s.finalDecision === "excluded_ft");
   const dbIncluded = dbStudies.filter((s) => s.finalDecision === "included").length;
 
   const otherRecordsIdentified = otherStudies.length;
+  const otherExcludedTA = otherStudies.filter((s) => s.finalDecision === "excluded_ta").length;
   const otherSoughtList = otherStudies.filter(isReportSought);
   const otherReportsSought = otherSoughtList.length;
-  const otherReportsNotRetrieved = otherSoughtList.filter((s) => s.fullTextStatus === "not_retrieved").length;
+  const otherReportsNotRetrieved = otherSoughtList.filter(
+    (s) => s.fullTextStatus === "not_retrieved" && s.finalDecision === "pending",
+  ).length;
   const otherReportsAssessed = Math.max(0, otherReportsSought - otherReportsNotRetrieved);
   const otherExcludedFTList = otherStudies.filter((s) => s.finalDecision === "excluded_ft");
   const otherIncluded = otherStudies.filter((s) => s.finalDecision === "included").length;
 
   const backgroundOnlyCount = formalStudies.filter((s) => s.finalDecision === "background_only").length;
   const pendingTACount = formalStudies.filter((s) => s.finalDecision === "pending" && s.screeningStage === "title_abstract").length;
-  const pendingFTCount = formalStudies.filter((s) => s.finalDecision === "pending" && s.screeningStage === "full_text").length;
+  const pendingFTCount = formalStudies.filter(
+    (s) => s.finalDecision === "pending" && s.screeningStage === "full_text" && s.fullTextStatus !== "not_retrieved",
+  ).length;
 
   return {
     dbRecordsIdentified,
@@ -243,6 +253,7 @@ export function computePrismaCounts(
     dbExclusionReasons: groupExclusionReasons(dbExcludedFTList, criteriaById),
     dbIncluded,
     otherRecordsIdentified,
+    otherExcludedTA,
     otherReportsSought,
     otherReportsNotRetrieved,
     otherReportsAssessed,
@@ -279,6 +290,15 @@ export function evaluateDualBlindStage(
   return { status: "conflict", voterIds };
 }
 
+function kappaLabel(kappa: number): string {
+  if (kappa < 0) return "Less than chance";
+  if (kappa < 0.21) return "Slight";
+  if (kappa < 0.41) return "Fair";
+  if (kappa < 0.61) return "Moderate";
+  if (kappa < 0.81) return "Substantial";
+  return "Almost perfect";
+}
+
 export function computeCohensKappa(
   pairs: { a: VoteChoice; b: VoteChoice }[],
 ): { n: number; observedAgreement: number | null; kappa: number | null; label: string } {
@@ -297,22 +317,97 @@ export function computeCohensKappa(
   }
 
   if (pe >= 1) {
-    return { n, observedAgreement: po, kappa: 1, label: "Perfect agreement" };
+    return { n, observedAgreement: po, kappa: null, label: "Undefined (zero variance)" };
   }
   const kappa = (po - pe) / (1 - pe);
-  const label =
-    kappa < 0
-      ? "Less than chance"
-      : kappa < 0.21
-        ? "Slight"
-        : kappa < 0.41
-          ? "Fair"
-          : kappa < 0.61
-            ? "Moderate"
-            : kappa < 0.81
-              ? "Substantial"
-              : "Almost perfect";
-  return { n, observedAgreement: po, kappa, label };
+  return { n, observedAgreement: po, kappa, label: kappaLabel(kappa) };
+}
+
+export type StageIrrResult = {
+  n: number;
+  observedAgreement: number | null;
+  kappa: number | null;
+  label: string;
+  method: "cohen" | "fleiss";
+};
+
+/**
+ * Computes inter-rater reliability for a single screening stage.
+ * - Uses canonical reviewer-ordered Cohen's κ when exactly 2 distinct reviewers participated.
+ * - Uses generalized Fleiss' κ (supporting varying raters per study) when ≥3 distinct reviewers participated.
+ */
+export function computeReviewerStageIrr(
+  votes: { studyId: string; reviewerId: string; vote: VoteChoice }[],
+): StageIrrResult {
+  const byStudy = new Map<string, Map<string, VoteChoice>>();
+  for (const v of votes) {
+    let m = byStudy.get(v.studyId);
+    if (!m) {
+      m = new Map<string, VoteChoice>();
+      byStudy.set(v.studyId, m);
+    }
+    m.set(v.reviewerId, v.vote);
+  }
+
+  const multiVoted = [...byStudy.values()].filter((m) => m.size >= 2);
+  if (multiVoted.length === 0) {
+    return { n: 0, observedAgreement: null, kappa: null, label: "No dual-screened studies yet", method: "cohen" };
+  }
+
+  const allReviewers = [...new Set(multiVoted.flatMap((m) => [...m.keys()]))].sort();
+  if (allReviewers.length === 2) {
+    const [r1, r2] = allReviewers;
+    const pairs = multiVoted
+      .filter((m) => m.has(r1) && m.has(r2))
+      .map((m) => ({ a: m.get(r1)!, b: m.get(r2)! }));
+    return { ...computeCohensKappa(pairs), method: "cohen" };
+  }
+
+  // Generalized Fleiss' κ for ≥3 raters (handles varying raters per study n_i >= 2)
+  const cats: VoteChoice[] = ["include", "exclude", "maybe"];
+  const totalCatCounts: Record<VoteChoice, number> = { include: 0, exclude: 0, maybe: 0 };
+  let totalRatings = 0;
+  let sumPi = 0;
+
+  for (const m of multiVoted) {
+    const ni = m.size;
+    const counts: Record<VoteChoice, number> = { include: 0, exclude: 0, maybe: 0 };
+    for (const vote of m.values()) {
+      counts[vote] += 1;
+      totalCatCounts[vote] += 1;
+      totalRatings += 1;
+    }
+    let pairAgree = 0;
+    for (const c of cats) {
+      pairAgree += counts[c] * (counts[c] - 1);
+    }
+    sumPi += pairAgree / (ni * (ni - 1));
+  }
+
+  const pBar = sumPi / multiVoted.length;
+  let pe = 0;
+  for (const c of cats) {
+    const pk = totalRatings > 0 ? totalCatCounts[c] / totalRatings : 0;
+    pe += pk * pk;
+  }
+
+  if (pe >= 1) {
+    return {
+      n: multiVoted.length,
+      observedAgreement: pBar,
+      kappa: null,
+      label: "Undefined (zero variance)",
+      method: "fleiss",
+    };
+  }
+  const kappa = (pBar - pe) / (1 - pe);
+  return {
+    n: multiVoted.length,
+    observedAgreement: pBar,
+    kappa,
+    label: kappaLabel(kappa),
+    method: "fleiss",
+  };
 }
 
 // ---------------- STANDALONE PRISMA 2020 SVG EXPORT ----------------
@@ -338,13 +433,32 @@ function svgBox(x: number, y: number, w: number, h: number, lines: string[], fil
   return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="1.25"/>${textEls}`;
 }
 
+function truncateLabel(str: string, maxChars: number): string {
+  if (str.length <= maxChars) return str;
+  return `${str.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+export function formatPrismaExclusionLines(
+  reasons: ExclusionBreakdownItem[],
+  maxLines: number,
+  maxLabelChars: number,
+): string[] {
+  if (reasons.length === 0) return ["None recorded"];
+  if (reasons.length <= maxLines) {
+    return reasons.map((r) => `• ${truncateLabel(r.label, maxLabelChars)} (n = ${r.count})`);
+  }
+  const head = reasons.slice(0, Math.max(1, maxLines - 1));
+  const restSum = reasons.slice(head.length).reduce((sum, r) => sum + r.count, 0);
+  return [
+    ...head.map((r) => `• ${truncateLabel(r.label, maxLabelChars)} (n = ${r.count})`),
+    `• Other reasons (n = ${restSum})`,
+  ];
+}
+
 export function renderPrismaSvg(counts: PrismaCounts): string {
-  const dbReasons = counts.dbExclusionReasons.length
-    ? counts.dbExclusionReasons.slice(0, 4).map((r) => `• ${r.label} (n = ${r.count})`)
-    : ["None recorded"];
-  const otherReasons = counts.otherExclusionReasons.length
-    ? counts.otherExclusionReasons.slice(0, 3).map((r) => `• ${r.label} (n = ${r.count})`)
-    : ["None recorded"];
+  const dbReasons = formatPrismaExclusionLines(counts.dbExclusionReasons, 4, 30);
+  const otherReasons = formatPrismaExclusionLines(counts.otherExclusionReasons, 3, 14);
+  const otherTaNote = counts.otherExcludedTA > 0 ? `, other T/A excluded (n = ${counts.otherExcludedTA})` : "";
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 620" width="920" height="620">
@@ -404,6 +518,6 @@ export function renderPrismaSvg(counts: PrismaCounts): string {
   <line x1="730" y1="437" x2="743" y2="437" stroke="#475569" stroke-width="1.25" marker-end="url(#arrow)"/>
   <path d="M652,480 L652,550 L297,550" fill="none" stroke="#475569" stroke-width="1.25" marker-end="url(#arrow)"/>
 
-  <text x="460" y="610" text-anchor="middle" font-family="system-ui, sans-serif" font-size="10.5" fill="#64748b">Excluded from formal counts: exploratory pool (n = ${counts.exploratoryCount}), background-only (n = ${counts.backgroundOnlyCount}), pending screening (n = ${counts.pendingTACount + counts.pendingFTCount})</text>
+  <text x="460" y="610" text-anchor="middle" font-family="system-ui, sans-serif" font-size="10.5" fill="#64748b">Excluded from formal counts: exploratory pool (n = ${counts.exploratoryCount}), background-only (n = ${counts.backgroundOnlyCount}), pending screening (n = ${counts.pendingTACount + counts.pendingFTCount})${otherTaNote}</text>
 </svg>`;
 }

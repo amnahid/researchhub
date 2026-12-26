@@ -43,8 +43,9 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group, canManage } = access;
+  const { review, group, canManage, canContribute } = access;
   const isLocked = !!review.protocolLockedAt;
+  const canEditProtocol = isLocked ? canManage : canContribute;
 
   const [rqs, checklistItems, [linkedProject], [approver], [locker]] = await Promise.all([
     db
@@ -100,13 +101,19 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
               {canManage ? (
                 <>
                   {review.topicApprovedAt ? (
-                    <ActionForm action={revokeTopicApproval} success="Topic approval revoked">
-                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                      <input type="hidden" name="reviewId" value={review.id} />
-                      <SubmitButton variant="secondary" className="px-3 py-1.5 text-xs">
-                        Revoke topic approval
-                      </SubmitButton>
-                    </ActionForm>
+                    !isLocked ? (
+                      <ActionForm action={revokeTopicApproval} success="Topic approval revoked">
+                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                        <input type="hidden" name="reviewId" value={review.id} />
+                        <SubmitButton variant="secondary" className="px-3 py-1.5 text-xs">
+                          Revoke topic approval
+                        </SubmitButton>
+                      </ActionForm>
+                    ) : (
+                      <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800">
+                        Topic approved (locked)
+                      </span>
+                    )
                   ) : (
                     <ActionForm action={approveTopic} success="Topic approved">
                       <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
@@ -143,7 +150,10 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
                         <option
                           key={p}
                           value={p}
-                          disabled={!isLocked && (p === "protocol_locked" || FORMAL_POST_LOCK_PHASES.includes(p))}
+                          disabled={
+                            (!isLocked && (p === "protocol_locked" || FORMAL_POST_LOCK_PHASES.includes(p))) ||
+                            (isLocked && (p === "exploratory" || p === "protocol_draft"))
+                          }
                         >
                           {REVIEW_PHASE_META[p].label}
                         </option>
@@ -174,7 +184,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
         </Card>
 
         {/* ---------- Topic balance + Three exploratory tests ---------- */}
-        <TopicAssessmentForm tenantSlug={ctx.tenant.slug} review={review} />
+        {canContribute && <TopicAssessmentForm tenantSlug={ctx.tenant.slug} review={review} />}
 
         {/* ---------- PICOC / PCC scope, contribution & working title ---------- */}
         <Card>
@@ -182,7 +192,19 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
           <p className="mt-1 mb-4 text-xs text-slate-500">
             Structure your question with PICOC or PCC, define your intended contribution, and refine your working title.
           </p>
-          <ScopeFrameworkForm tenantSlug={ctx.tenant.slug} review={review} areas={ctx.tenant.researchAreas} />
+          {canEditProtocol ? (
+            <ScopeFrameworkForm tenantSlug={ctx.tenant.slug} review={review} areas={ctx.tenant.researchAreas} />
+          ) : (
+            <div className="space-y-2 text-sm text-slate-700">
+              <p><strong>Topic:</strong> {review.topic}</p>
+              {review.objective && <p><strong>Objective:</strong> {review.objective}</p>}
+              {isLocked && (
+                <p className="text-xs text-slate-500">
+                  Protocol is locked — only review managers can submit formal scope amendments.
+                </p>
+              )}
+            </div>
+          )}
         </Card>
 
         {/* ---------- Research questions ---------- */}
@@ -205,38 +227,42 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
                     </span>
                     <span className="text-slate-900">{rq.question}</span>
                   </div>
-                  <ActionForm action={deleteResearchQuestion} className="flex flex-wrap items-center gap-2">
-                    <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                    <input type="hidden" name="reviewId" value={review.id} />
-                    <input type="hidden" name="questionId" value={rq.id} />
-                    {isLocked && (
-                      <input
-                        type="text"
-                        name="changeRationale"
-                        required
-                        placeholder="Rationale to remove"
-                        aria-label={`Rationale to remove ${rq.code}`}
-                        className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
-                      />
-                    )}
-                    <ConfirmButton
-                      variant="ghost"
-                      className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                      message={`Remove ${rq.code}?`}
-                    >
-                      Remove
-                    </ConfirmButton>
-                  </ActionForm>
+                  {canEditProtocol && (
+                    <ActionForm action={deleteResearchQuestion} className="flex flex-wrap items-center gap-2">
+                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                      <input type="hidden" name="reviewId" value={review.id} />
+                      <input type="hidden" name="questionId" value={rq.id} />
+                      {isLocked && (
+                        <input
+                          type="text"
+                          name="changeRationale"
+                          required
+                          placeholder="Rationale to remove"
+                          aria-label={`Rationale to remove ${rq.code}`}
+                          className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                        />
+                      )}
+                      <ConfirmButton
+                        variant="ghost"
+                        className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                        message={`Remove ${rq.code}?`}
+                      >
+                        Remove
+                      </ConfirmButton>
+                    </ActionForm>
+                  )}
                 </li>
               ))}
             </ul>
           )}
-          <AddResearchQuestionForm
-            tenantSlug={ctx.tenant.slug}
-            reviewId={review.id}
-            nextCode={nextRqCode}
-            isLocked={isLocked}
-          />
+          {canEditProtocol && (
+            <AddResearchQuestionForm
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              nextCode={nextRqCode}
+              isLocked={isLocked}
+            />
+          )}
         </Card>
 
         {/* ---------- Interactive Checklists (§31 & §32) ---------- */}
@@ -248,6 +274,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
             reviewId={review.id}
             items={prelimItems}
             done={prelimDone}
+            canContribute={canContribute}
           />
           <ChecklistCard
             title="Topic-selection checklist (§32)"
@@ -256,6 +283,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
             reviewId={review.id}
             items={topicItems}
             done={topicDone}
+            canContribute={canContribute}
           />
         </div>
 
@@ -294,6 +322,7 @@ function ChecklistCard({
   reviewId,
   items,
   done,
+  canContribute,
 }: {
   title: string;
   description: string;
@@ -301,6 +330,7 @@ function ChecklistCard({
   reviewId: string;
   items: { id: string; label: string; done: boolean }[];
   done: number;
+  canContribute: boolean;
 }) {
   return (
     <Card>
@@ -312,30 +342,39 @@ function ChecklistCard({
       <ul className="mt-3 divide-y divide-slate-100" aria-label={title}>
         {items.map((item) => (
           <li key={item.id} className="py-2">
-            <ActionForm
-              action={toggleChecklistItem}
-              success={item.done ? "Marked incomplete" : "Marked complete"}
-              className="flex items-start justify-between gap-3"
-            >
-              <input type="hidden" name="tenantSlug" value={tenantSlug} />
-              <input type="hidden" name="reviewId" value={reviewId} />
-              <input type="hidden" name="itemId" value={item.id} />
-              <span className={cn("text-sm", item.done ? "text-slate-500 line-through" : "text-slate-800")}>
-                {item.label}
-              </span>
-              <Button
-                type="submit"
-                variant="secondary"
-                aria-label={item.done ? `Uncheck: ${item.label}` : `Check: ${item.label}`}
-                aria-pressed={item.done}
-                className={cn(
-                  "shrink-0 px-2 py-1 text-xs",
-                  item.done && "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100",
-                )}
+            {canContribute ? (
+              <ActionForm
+                action={toggleChecklistItem}
+                success={item.done ? "Marked incomplete" : "Marked complete"}
+                className="flex items-start justify-between gap-3"
               >
-                {item.done ? "✓ Done" : "Mark"}
-              </Button>
-            </ActionForm>
+                <input type="hidden" name="tenantSlug" value={tenantSlug} />
+                <input type="hidden" name="reviewId" value={reviewId} />
+                <input type="hidden" name="itemId" value={item.id} />
+                <span className={cn("text-sm", item.done ? "text-slate-500 line-through" : "text-slate-800")}>
+                  {item.label}
+                </span>
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  aria-label={item.done ? `Uncheck: ${item.label}` : `Check: ${item.label}`}
+                  aria-pressed={item.done}
+                  className={cn(
+                    "shrink-0 px-2 py-1 text-xs",
+                    item.done && "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100",
+                  )}
+                >
+                  {item.done ? "✓ Done" : "Mark"}
+                </Button>
+              </ActionForm>
+            ) : (
+              <div className="flex items-start justify-between gap-3">
+                <span className={cn("text-sm", item.done ? "text-slate-500 line-through" : "text-slate-800")}>
+                  {item.label}
+                </span>
+                <span className="shrink-0 text-xs text-slate-500">{item.done ? "✓ Done" : "Open"}</span>
+              </div>
+            )}
           </li>
         ))}
       </ul>

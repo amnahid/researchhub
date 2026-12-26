@@ -536,12 +536,14 @@ export async function GET(
       draft: access.review.manuscriptDraft,
       rqs,
       criteria: criteria.map((c) => ({ kind: c.kind, code: c.code, description: c.description })),
-      searches: searches.map((s) => ({
-        databaseName: s.databaseName,
-        queryString: s.queryString,
-        recordsRetrieved: s.recordsRetrieved,
-        duplicatesRemoved: s.duplicatesRemoved,
-      })),
+      searches: searches
+        .filter((s) => s.phase === "formal")
+        .map((s) => ({
+          databaseName: s.databaseName,
+          queryString: s.queryString,
+          recordsRetrieved: s.recordsRetrieved,
+          duplicatesRemoved: s.duplicatesRemoved,
+        })),
       prisma,
       qualitySummary,
       taxonomy: chartsData.byTaxonomy.map((t) => ({ name: t.name, count: t.count })),
@@ -555,7 +557,7 @@ export async function GET(
           challengesCount: stats.challengesCount,
         };
       }),
-      studies: includedStudies.map((s) => ({
+      studies: targetStudies.map((s) => ({
         paperCode: s.paperCode,
         citationKey: s.citationKey,
         title: s.title,

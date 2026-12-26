@@ -669,7 +669,10 @@ export function OpenAlexDiscoveryPanel({
             label="DOI"
             name="doi"
             value={manualDoi}
-            onChange={(e) => setManualDoi(e.target.value)}
+            onChange={(e) => {
+              setManualDoi(e.target.value);
+              if (selectedSeedId) setSelectedSeedId("");
+            }}
             placeholder="10.1109/TRO.2018.2853729"
           />
           <SelectField

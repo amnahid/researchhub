@@ -7,11 +7,11 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { notFound } from "next/navigation";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
+  REFERENCE_TYPES,
   REVIEW_DISCOVERY_METHODS,
   REVIEW_SEARCH_PHASES,
   REVIEW_STUDY_POOLS,
@@ -22,13 +22,13 @@ import {
   type ReviewSearchConcept,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
-import { cleanCitationKey, makeCitationKey, normalizeDoi } from "@/lib/bibtex";
+import { cleanCitationKey, makeCitationKey, normalizeDoi, toBibtexFile, type ReferenceType } from "@/lib/bibtex";
 import { parseDateInput } from "@/lib/dates";
 import type { FormState } from "@/lib/form-state";
 import { fetchOpenAlexCitations, type CitationDirection } from "@/lib/openalex";
 import { rateLimit } from "@/lib/rate-limit";
+import { requireReviewAccess } from "@/lib/review-access";
 import {
-  getTenantReviewAccess,
   nextPaperCodes,
   validateReviewReferenceLink,
   validateReviewStudyLink,
@@ -41,17 +41,13 @@ import {
   type ImportedRecord,
 } from "@/lib/ris";
 import { denyAccess } from "@/lib/security-log";
-import { requireTenantAccess } from "@/lib/tenant";
+import { deleteFile } from "@/lib/storage";
 
 async function loadReview(formDataOrSlug: FormData | string, reviewIdOpt?: string) {
-  const slug = typeof formDataOrSlug === "string" ? formDataOrSlug : String(formDataOrSlug.get("tenantSlug") ?? "");
-  const reviewId =
-    typeof formDataOrSlug === "string" ? (reviewIdOpt ?? "") : String(formDataOrSlug.get("reviewId") ?? "");
-  const ctx = await requireTenantAccess(slug);
-  const access = await getTenantReviewAccess(ctx, reviewId);
-  if (!access) notFound();
-  if (!access.canView) return denyAccess(ctx.user, "access review searches", ctx.tenant.id);
-  return { ctx, access };
+  return requireReviewAccess(formDataOrSlug, {
+    reviewId: reviewIdOpt,
+    actionLabel: "modify review searches and studies",
+  });
 }
 
 function refreshAll(basePath: string, reviewId: string, groupId: string) {
@@ -186,7 +182,7 @@ export async function deleteReviewSearch(formData: FormData): Promise<FormState>
   const searchId = String(formData.get("searchId") ?? "");
 
   const [existing] = await db
-    .select({ id: reviewSearches.id, databaseName: reviewSearches.databaseName })
+    .select({ id: reviewSearches.id, phase: reviewSearches.phase, databaseName: reviewSearches.databaseName })
     .from(reviewSearches)
     .where(
       and(
@@ -196,6 +192,26 @@ export async function deleteReviewSearch(formData: FormData): Promise<FormState>
       ),
     );
   if (!existing) return { message: "Search log entry not found." };
+
+  if (existing.phase === "formal") {
+    const [linked] = await db
+      .select({ id: reviewStudies.id })
+      .from(reviewStudies)
+      .where(
+        and(
+          eq(reviewStudies.reviewId, review.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+          eq(reviewStudies.pool, "formal"),
+          eq(reviewStudies.sourceSearchId, existing.id),
+        ),
+      )
+      .limit(1);
+    if (linked) {
+      return {
+        message: "Cannot delete a formal search that still has linked studies. Remove those studies first so PRISMA identification counts stay accurate.",
+      };
+    }
+  }
 
   await db.transaction(async (tx) => {
     await tx
@@ -326,9 +342,10 @@ export async function commitReviewImport(input: {
   if (!limit.ok) return { error: limit.message };
 
   let validSearchId: string | null = null;
+  let validSearchPhase: "exploratory" | "formal" | null = null;
   if (input.sourceSearchId) {
     const [searchRow] = await db
-      .select({ id: reviewSearches.id, recordsRetrieved: reviewSearches.recordsRetrieved })
+      .select({ id: reviewSearches.id, phase: reviewSearches.phase, recordsRetrieved: reviewSearches.recordsRetrieved })
       .from(reviewSearches)
       .where(
         and(
@@ -339,6 +356,7 @@ export async function commitReviewImport(input: {
       );
     if (!searchRow) return { error: "The selected search log entry does not belong to this review." };
     validSearchId = searchRow.id;
+    validSearchPhase = searchRow.phase;
   }
 
   const parsed = parseImportText(formatParsed.data, input.text);
@@ -421,21 +439,37 @@ export async function commitReviewImport(input: {
         isFoundational,
         isPrimary,
         abstract: entry.abstract,
-        readingStatus: "not_screened",
+        readingStatus: poolParsed.data === "exploratory" ? "background_only" : "not_screened",
         screeningStage: "title_abstract",
-        finalDecision: "pending",
+        finalDecision: poolParsed.data === "exploratory" ? "background_only" : "pending",
         fullTextStatus: "unknown",
         addedById: ctx.user.id,
       });
       added++;
     }
 
-    if (validSearchId) {
+    if (
+      validSearchId &&
+      validSearchPhase === "formal" &&
+      poolParsed.data === "formal" &&
+      methodParsed.data === "database"
+    ) {
+      const [{ linkedCount }] = await tx
+        .select({ linkedCount: sql<number>`count(*)` })
+        .from(reviewStudies)
+        .where(
+          and(
+            eq(reviewStudies.tenantId, ctx.tenant.id),
+            eq(reviewStudies.reviewId, review.id),
+            eq(reviewStudies.pool, "formal"),
+            eq(reviewStudies.sourceSearchId, validSearchId),
+          ),
+        );
       await tx
         .update(reviewSearches)
         .set({
           duplicatesRemoved: sql`${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount}`,
-          recordsRetrieved: sql`case when ${reviewSearches.recordsRetrieved} < ${plan.items.length} then ${plan.items.length} else ${reviewSearches.recordsRetrieved} end`,
+          recordsRetrieved: sql`case when ${reviewSearches.recordsRetrieved} < (${Number(linkedCount)} + ${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount}) then (${Number(linkedCount)} + ${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount}) else ${reviewSearches.recordsRetrieved} end`,
         })
         .where(
           and(
@@ -514,6 +548,8 @@ export async function addStudyFromLibrary(_prev: FormState, formData: FormData):
       isReview,
       isFoundational,
       isPrimary,
+      readingStatus: poolParsed.data === "exploratory" ? "background_only" : "not_screened",
+      finalDecision: poolParsed.data === "exploratory" ? "background_only" : "pending",
       addedById: ctx.user.id,
     });
     await tx
@@ -629,7 +665,7 @@ export async function removeStudy(formData: FormData): Promise<FormState> {
   const studyId = String(formData.get("studyId") ?? "");
 
   const [study] = await db
-    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode, pdfFilePath: reviewStudies.pdfFilePath })
     .from(reviewStudies)
     .where(
       and(
@@ -662,6 +698,10 @@ export async function removeStudy(formData: FormData): Promise<FormState> {
       tx,
     );
   });
+
+  if (study.pdfFilePath) {
+    await deleteFile(study.pdfFilePath);
+  }
 
   refreshAll(ctx.basePath, review.id, review.groupId);
   return { success: `Removed ${study.paperCode}` };
@@ -759,13 +799,56 @@ export async function importOpenAlexCitations(_prev: FormState, formData: FormDa
     seededFromStudyId = rawSeedId;
   }
 
+  const OpenAlexRecordSchema = z.object({
+    citationKey: z.string().max(120).optional(),
+    entryType: z.string().max(40).optional(),
+    title: z.string().trim().min(1).max(500),
+    authors: z.string().max(2000).nullable().optional(),
+    year: z.number().int().min(1000).max(2100).nullable().optional(),
+    venue: z.string().max(500).nullable().optional(),
+    volume: z.string().max(50).nullable().optional(),
+    pages: z.string().max(50).nullable().optional(),
+    doi: z.string().max(250).nullable().optional(),
+    url: z.string().max(1000).nullable().optional(),
+    abstract: z.string().max(5000).nullable().optional(),
+  });
+
   let parsedEntries: ImportedRecord[] = [];
   try {
     const rawJson = String(formData.get("recordsJson") ?? "[]");
     if (rawJson.length > MAX_IMPORT_BYTES) return { message: "Payload too large." };
     const arr = JSON.parse(rawJson);
     if (!Array.isArray(arr)) return { message: "Invalid citation payload." };
-    parsedEntries = arr.slice(0, 25);
+    const validated: ImportedRecord[] = [];
+    for (const rawItem of arr.slice(0, 25)) {
+      const parsed = OpenAlexRecordSchema.safeParse(rawItem);
+      if (!parsed.success) continue;
+      const item = parsed.data;
+      const entryType: ReferenceType = (REFERENCE_TYPES as readonly string[]).includes(item.entryType ?? "")
+        ? (item.entryType as ReferenceType)
+        : "article";
+      const safeDoi = normalizeDoi(item.doi);
+      const rawUrl = item.url?.trim() ?? "";
+      const safeUrl = /^https?:\/\/\S+$/i.test(rawUrl) ? rawUrl : safeDoi ? `https://doi.org/${safeDoi}` : null;
+      const citationKey = cleanCitationKey(item.citationKey ?? "") || makeCitationKey(item.authors ?? null, item.year ?? null, item.title);
+      const rec: ImportedRecord = {
+        citationKey,
+        entryType,
+        title: item.title,
+        authors: item.authors?.trim() || null,
+        year: item.year ?? null,
+        venue: item.venue?.trim() || null,
+        volume: item.volume?.trim() || null,
+        pages: item.pages?.trim() || null,
+        doi: safeDoi,
+        url: safeUrl,
+        abstract: item.abstract?.trim() || null,
+        bibtexRaw: "",
+      };
+      rec.bibtexRaw = toBibtexFile([rec]).slice(0, 20_000);
+      validated.push(rec);
+    }
+    parsedEntries = validated;
   } catch {
     return { message: "Invalid citation payload." };
   }
@@ -804,9 +887,11 @@ export async function importOpenAlexCitations(_prev: FormState, formData: FormDa
     if (dedup.fresh.length === 0) return 0;
 
     const takenKeys = new Set(existingRefs.map((r) => r.citationKey.toLowerCase()));
-    const refByDoi = new Map(
-      existingRefs.filter((r) => r.doi).map((r) => [r.doi!.toLowerCase(), r.id]),
-    );
+    const refByDoi = new Map<string, string>();
+    for (const r of existingRefs) {
+      const nd = normalizeDoi(r.doi)?.toLowerCase();
+      if (nd) refByDoi.set(nd, r.id);
+    }
     const codes = await nextPaperCodes(review.id, dedup.fresh.length, tx);
 
     let inserted = 0;
@@ -820,21 +905,23 @@ export async function importOpenAlexCitations(_prev: FormState, formData: FormDa
           takenKeys,
           rec.citationKey || makeCitationKey(rec.authors, rec.year, rec.title),
         );
+        const bibtexRaw = toBibtexFile([{ ...rec, citationKey: key, doi: normDoi }]).slice(0, 20_000);
         const [newRef] = await tx
           .insert(libraryReferences)
           .values({
             tenantId: ctx.tenant.id,
             groupId: review.groupId,
             citationKey: key,
-            entryType: rec.entryType || "article",
-            title: rec.title.slice(0, 500),
-            authors: rec.authors?.slice(0, 2000) ?? null,
-            year: rec.year ?? null,
-            venue: rec.venue?.slice(0, 500) ?? null,
-            volume: rec.volume?.slice(0, 50) ?? null,
-            pages: rec.pages?.slice(0, 50) ?? null,
+            entryType: rec.entryType,
+            title: rec.title,
+            authors: rec.authors,
+            year: rec.year,
+            venue: rec.venue,
+            volume: rec.volume,
+            pages: rec.pages,
             doi: normDoi,
-            url: rec.url?.slice(0, 1000) ?? null,
+            url: rec.url,
+            bibtexRaw,
             addedById: ctx.user.id,
           })
           .returning({ id: libraryReferences.id });
@@ -842,7 +929,7 @@ export async function importOpenAlexCitations(_prev: FormState, formData: FormDa
         if (normDoi) refByDoi.set(normDoi.toLowerCase(), refId);
       }
 
-      await tx
+      const [created] = await tx
         .insert(reviewStudies)
         .values({
           tenantId: ctx.tenant.id,
@@ -860,8 +947,9 @@ export async function importOpenAlexCitations(_prev: FormState, formData: FormDa
           finalDecision: pool === "exploratory" ? "background_only" : "pending",
           addedById: ctx.user.id,
         })
-        .onConflictDoNothing();
-      inserted += 1;
+        .onConflictDoNothing()
+        .returning({ id: reviewStudies.id });
+      if (created) inserted += 1;
     }
 
     await tx

@@ -50,19 +50,13 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group } = access;
-
-  // Ensure the 7 §28 submission package checklist items exist
-  await db
-    .insert(reviewChecklists)
-    .values(submissionPackageChecklistRows(review.id))
-    .onConflictDoNothing();
+  const { review, group, canContribute, canManage, canCreateSubmissions } = access;
 
   const [
     targetVenues,
     tenantVenues,
     studies,
-    subChecklist,
+    initialSubChecklist,
     [linkedProject],
     [linkedSubmission],
     [approver],
@@ -100,6 +94,20 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
       ? db.select({ name: users.name }).from(users).where(eq(users.id, review.protocolLockedById))
       : Promise.resolve([]),
   ]);
+
+  // Seed the 7 §28 submission package checklist items lazily only when missing
+  let subChecklist = initialSubChecklist;
+  if (subChecklist.length === 0) {
+    await db
+      .insert(reviewChecklists)
+      .values(submissionPackageChecklistRows(review.id))
+      .onConflictDoNothing();
+    subChecklist = await db
+      .select()
+      .from(reviewChecklists)
+      .where(and(eq(reviewChecklists.reviewId, review.id), eq(reviewChecklists.kind, "submission_package")))
+      .orderBy(asc(reviewChecklists.position));
+  }
 
   const includedCount = studies.filter((s) => s.pool === "formal" && s.finalDecision === "included").length;
   const primaryLinkedVenue =
@@ -168,7 +176,7 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
                 Open paper submission →
               </Link>
             </div>
-          ) : (
+          ) : canCreateSubmissions || canManage ? (
             <PromoteReviewForm
               tenantSlug={ctx.tenant.slug}
               reviewId={review.id}
@@ -176,6 +184,10 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
               defaultVenueId={primaryLinkedVenue}
               includedCount={includedCount}
             />
+          ) : (
+            <p className="text-xs text-slate-500">
+              You do not have permission to promote this review to a paper submission.
+            </p>
           )}
         </Card>
 
@@ -265,41 +277,49 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
                         {tv.notes && <div className="text-[11px] text-slate-500">{tv.notes}</div>}
                       </td>
                       <td className="px-3 py-2.5 align-top">
-                        <ActionForm action={updateTargetVenueStatus} success="Status updated" className="flex items-center gap-1">
-                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                          <input type="hidden" name="reviewId" value={review.id} />
-                          <input type="hidden" name="targetId" value={tv.id} />
-                          <select
-                            name="status"
-                            defaultValue={tv.status}
-                            aria-label={`Status for venue ${tv.name}`}
-                            className="rounded border border-slate-300 bg-surface px-1.5 py-1 text-[11px] text-slate-900"
-                          >
-                            {Object.entries(TARGET_VENUE_STATUS_LABELS).map(([val, lbl]) => (
-                              <option key={val} value={val}>
-                                {lbl}
-                              </option>
-                            ))}
-                          </select>
-                          <Button type="submit" variant="secondary" className="px-2 py-1 text-[11px]">
-                            Save
-                          </Button>
-                        </ActionForm>
+                        {canContribute ? (
+                          <ActionForm action={updateTargetVenueStatus} success="Status updated" className="flex items-center gap-1">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="targetId" value={tv.id} />
+                            <select
+                              name="status"
+                              defaultValue={tv.status}
+                              aria-label={`Status for venue ${tv.name}`}
+                              className="rounded border border-slate-300 bg-surface px-1.5 py-1 text-[11px] text-slate-900"
+                            >
+                              {Object.entries(TARGET_VENUE_STATUS_LABELS).map(([val, lbl]) => (
+                                <option key={val} value={val}>
+                                  {lbl}
+                                </option>
+                              ))}
+                            </select>
+                            <Button type="submit" variant="secondary" className="px-2 py-1 text-[11px]">
+                              Save
+                            </Button>
+                          </ActionForm>
+                        ) : (
+                          <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                            {TARGET_VENUE_STATUS_LABELS[tv.status]}
+                          </span>
+                        )}
                       </td>
                       <td className="px-3 py-2.5 align-top text-right whitespace-nowrap">
-                        <ActionForm action={deleteTargetVenue} success="Removed">
-                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                          <input type="hidden" name="reviewId" value={review.id} />
-                          <input type="hidden" name="targetId" value={tv.id} />
-                          <Button
-                            type="submit"
-                            variant="ghost"
-                            aria-label={`Delete target venue ${tv.name}`}
-                            className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                          >
-                            Delete
-                          </Button>
-                        </ActionForm>
+                        {canContribute && (
+                          <ActionForm action={deleteTargetVenue} success="Removed">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="targetId" value={tv.id} />
+                            <Button
+                              type="submit"
+                              variant="ghost"
+                              aria-label={`Delete target venue ${tv.name}`}
+                              className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                            >
+                              Delete
+                            </Button>
+                          </ActionForm>
+                        )}
                       </td>
                     </tr>
                   ))
@@ -308,12 +328,14 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
             </table>
           </div>
 
-          <AddTargetVenueForm
-            tenantSlug={ctx.tenant.slug}
-            reviewId={review.id}
-            tenantVenues={tenantVenues}
-            venueTypes={ctx.tenant.venueTypes}
-          />
+          {canContribute && (
+            <AddTargetVenueForm
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              tenantVenues={tenantVenues}
+              venueTypes={ctx.tenant.venueTypes}
+            />
+          )}
         </Card>
 
         {/* ---------- §27 Structured Manuscript Outline ---------- */}
@@ -325,11 +347,17 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
               review.
             </p>
           </div>
-          <ManuscriptDraftForm
-            tenantSlug={ctx.tenant.slug}
-            reviewId={review.id}
-            draft={review.manuscriptDraft}
-          />
+          {canContribute ? (
+            <ManuscriptDraftForm
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              draft={review.manuscriptDraft}
+            />
+          ) : (
+            <p className="text-xs text-slate-500">
+              Read-only access — download Markdown or LaTeX above to view the full manuscript draft.
+            </p>
+          )}
         </Card>
 
         {/* ---------- §28 Submission Package Checklist ---------- */}
@@ -346,42 +374,50 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
               <li key={item.id} className="space-y-2 py-2.5 text-sm">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <span className={item.done ? "text-slate-500 line-through" : "text-slate-800"}>{item.label}</span>
-                  <ActionForm action={updateSubmissionPackageItem} success={item.done ? "Unchecked" : "Checked"}>
+                  {canContribute ? (
+                    <ActionForm action={updateSubmissionPackageItem} success={item.done ? "Unchecked" : "Checked"}>
+                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                      <input type="hidden" name="reviewId" value={review.id} />
+                      <input type="hidden" name="itemId" value={item.id} />
+                      <input type="hidden" name="mode" value="toggle" />
+                      <Button
+                        type="submit"
+                        variant="secondary"
+                        aria-pressed={item.done}
+                        aria-label={item.done ? `Uncheck: ${item.label}` : `Check: ${item.label}`}
+                        className={cn(
+                          "px-2 py-1 text-xs",
+                          item.done && "border-emerald-200 bg-emerald-50 text-emerald-800",
+                        )}
+                      >
+                        {item.done ? "✓ Done" : "Mark"}
+                      </Button>
+                    </ActionForm>
+                  ) : (
+                    <span className="text-xs text-slate-500">{item.done ? "✓ Done" : "Open"}</span>
+                  )}
+                </div>
+                {canContribute ? (
+                  <ActionForm action={updateSubmissionPackageItem} success="Note saved" className="flex flex-wrap items-center gap-2 print:hidden">
                     <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                     <input type="hidden" name="reviewId" value={review.id} />
                     <input type="hidden" name="itemId" value={item.id} />
-                    <input type="hidden" name="mode" value="toggle" />
-                    <Button
-                      type="submit"
-                      variant="secondary"
-                      aria-pressed={item.done}
-                      aria-label={item.done ? `Uncheck: ${item.label}` : `Check: ${item.label}`}
-                      className={cn(
-                        "px-2 py-1 text-xs",
-                        item.done && "border-emerald-200 bg-emerald-50 text-emerald-800",
-                      )}
-                    >
-                      {item.done ? "✓ Done" : "Mark"}
-                    </Button>
+                    <input type="hidden" name="mode" value="note" />
+                    <input
+                      type="text"
+                      name="note"
+                      defaultValue={item.note ?? ""}
+                      placeholder="File name, link, or status note"
+                      aria-label={`Note for ${item.label}`}
+                      className="min-w-0 flex-1 rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                    />
+                    <SubmitButton variant="ghost" className="px-2 py-1 text-xs text-indigo-600">
+                      Save note
+                    </SubmitButton>
                   </ActionForm>
-                </div>
-                <ActionForm action={updateSubmissionPackageItem} success="Note saved" className="flex flex-wrap items-center gap-2 print:hidden">
-                  <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                  <input type="hidden" name="reviewId" value={review.id} />
-                  <input type="hidden" name="itemId" value={item.id} />
-                  <input type="hidden" name="mode" value="note" />
-                  <input
-                    type="text"
-                    name="note"
-                    defaultValue={item.note ?? ""}
-                    placeholder="File name, link, or status note"
-                    aria-label={`Note for ${item.label}`}
-                    className="min-w-0 flex-1 rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
-                  />
-                  <SubmitButton variant="ghost" className="px-2 py-1 text-xs text-indigo-600">
-                    Save note
-                  </SubmitButton>
-                </ActionForm>
+                ) : (
+                  item.note && <p className="text-xs text-slate-500">Note: {item.note}</p>
+                )}
               </li>
             ))}
           </ul>

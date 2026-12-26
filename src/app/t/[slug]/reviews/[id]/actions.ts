@@ -7,8 +7,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { notFound } from "next/navigation";
-import { and, asc, count, eq, sql } from "drizzle-orm";
+import { and, asc, count, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -26,6 +25,7 @@ import {
   reviewCriteria,
   reviewProtocolChanges,
   reviewQuestions,
+  reviewStudies,
   tasks,
   tenantMemberships,
   users,
@@ -33,20 +33,15 @@ import {
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { notify } from "@/lib/notify";
+import { requireReviewAccess } from "@/lib/review-access";
 import { FORMAL_POST_LOCK_PHASES, SLR_PROJECT_MILESTONES } from "@/lib/review-templates";
-import { getTenantReviewAccess } from "@/lib/reviews";
 import { denyAccess } from "@/lib/security-log";
-import { requireTenantAccess } from "@/lib/tenant";
 
 async function loadReview(formData: FormData, opts?: { requireManager?: boolean }) {
-  const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
-  const access = await getTenantReviewAccess(ctx, String(formData.get("reviewId") ?? ""));
-  if (!access) notFound();
-  if (!access.canView) return denyAccess(ctx.user, "access review", ctx.tenant.id);
-  if (opts?.requireManager && !access.canManage) {
-    return denyAccess(ctx.user, "manage review", ctx.tenant.id);
-  }
-  return { ctx, access };
+  return requireReviewAccess(formData, {
+    requireManager: opts?.requireManager,
+    actionLabel: opts?.requireManager ? "manage review" : "modify review",
+  });
 }
 
 function refreshReview(basePath: string, reviewId: string, groupId?: string) {
@@ -183,11 +178,16 @@ export async function saveScopeAndFramework(_prev: FormState, formData: FormData
     return { errors: { researchArea: ["Choose a research area from the list"] }, values: raw };
   }
 
-  if (review.protocolLockedAt && !d.changeRationale) {
-    return {
-      errors: { changeRationale: ["The protocol is locked — explain why you are changing scope or framework."] },
-      values: raw,
-    };
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!d.changeRationale) {
+      return {
+        errors: { changeRationale: ["The protocol is locked — explain why you are changing scope or framework."] },
+        values: raw,
+      };
+    }
   }
 
   const contributionTypes = formData
@@ -268,11 +268,16 @@ export async function addResearchQuestion(_prev: FormState, formData: FormData):
   };
   const parsed = RqSchema.safeParse(raw);
   if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, values: raw };
-  if (review.protocolLockedAt && !parsed.data.changeRationale) {
-    return {
-      errors: { changeRationale: ["The protocol is locked — provide a rationale for adding a research question."] },
-      values: raw,
-    };
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!parsed.data.changeRationale) {
+      return {
+        errors: { changeRationale: ["The protocol is locked — provide a rationale for adding a research question."] },
+        values: raw,
+      };
+    }
   }
 
   const [{ maxPos }] = await db
@@ -325,8 +330,13 @@ export async function deleteResearchQuestion(formData: FormData): Promise<FormSt
   const questionId = String(formData.get("questionId") ?? "");
   const changeRationale = String(formData.get("changeRationale") ?? "").trim().slice(0, 500);
 
-  if (review.protocolLockedAt && !changeRationale) {
-    return { message: "The protocol is locked — provide a rationale before removing a research question." };
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!changeRationale) {
+      return { message: "The protocol is locked — provide a rationale before removing a research question." };
+    }
   }
 
   const [existing] = await db
@@ -335,10 +345,35 @@ export async function deleteResearchQuestion(formData: FormData): Promise<FormSt
     .where(and(eq(reviewQuestions.id, questionId), eq(reviewQuestions.reviewId, review.id)));
   if (!existing) return { message: "Research question not found." };
 
+  if (review.protocolLockedAt) {
+    const [rqCount] = await db
+      .select({ n: count() })
+      .from(reviewQuestions)
+      .where(eq(reviewQuestions.reviewId, review.id));
+    if (rqCount.n <= 1) {
+      return { message: "A locked protocol must keep at least 1 research question." };
+    }
+  }
+
   await db.transaction(async (tx) => {
     await tx
       .delete(reviewQuestions)
       .where(and(eq(reviewQuestions.id, existing.id), eq(reviewQuestions.reviewId, review.id)));
+
+    // Clean up dangling RQ references in review_studies.rq_ids JSON arrays
+    const taggedStudies = await tx
+      .select({ id: reviewStudies.id, rqIds: reviewStudies.rqIds })
+      .from(reviewStudies)
+      .where(and(eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+    for (const st of taggedStudies) {
+      if (st.rqIds.includes(existing.id)) {
+        await tx
+          .update(reviewStudies)
+          .set({ rqIds: st.rqIds.filter((id) => id !== existing.id), updatedAt: new Date() })
+          .where(and(eq(reviewStudies.id, st.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+      }
+    }
+
     await tx
       .update(literatureReviews)
       .set({ updatedAt: new Date() })
@@ -442,6 +477,9 @@ export async function approveTopic(formData: FormData): Promise<FormState> {
 export async function revokeTopicApproval(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData, { requireManager: true });
   const { review } = access;
+  if (review.protocolLockedAt) {
+    return { message: "Cannot revoke topic approval after the formal protocol has been locked." };
+  }
 
   await db.transaction(async (tx) => {
     await tx
@@ -482,6 +520,9 @@ export async function updateReviewPhase(formData: FormData): Promise<FormState> 
   }
   if (nextPhase === "protocol_locked" && !review.protocolLockedAt) {
     return { message: "Use the “Lock protocol” button on the Protocol & Criteria page to lock it." };
+  }
+  if (review.protocolLockedAt && (nextPhase === "exploratory" || nextPhase === "protocol_draft")) {
+    return { message: "Cannot move a locked review back to exploratory or draft protocol phase." };
   }
 
   await db.transaction(async (tx) => {
@@ -529,7 +570,13 @@ export async function createLinkedSlrProject(formData: FormData): Promise<FormSt
 
   const memberIds = [...new Set([group.supervisorId, ctx.user.id, ...activeGroupMembers.map((m) => m.userId)])];
 
-  await db.transaction(async (tx) => {
+  const linked = await db.transaction(async (tx) => {
+    const [fresh] = await tx
+      .select({ projectId: literatureReviews.projectId })
+      .from(literatureReviews)
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    if (!fresh || fresh.projectId) return false;
+
     const [project] = await tx
       .insert(projects)
       .values({
@@ -543,6 +590,23 @@ export async function createLinkedSlrProject(formData: FormData): Promise<FormSt
         createdById: ctx.user.id,
       })
       .returning({ id: projects.id });
+
+    const [updated] = await tx
+      .update(literatureReviews)
+      .set({ projectId: project.id, updatedAt: new Date() })
+      .where(
+        and(
+          eq(literatureReviews.id, review.id),
+          eq(literatureReviews.tenantId, ctx.tenant.id),
+          isNull(literatureReviews.projectId),
+        ),
+      )
+      .returning({ id: literatureReviews.id });
+
+    if (!updated) {
+      await tx.delete(projects).where(eq(projects.id, project.id));
+      return false;
+    }
 
     await tx.insert(projectMembers).values(memberIds.map((userId) => ({ projectId: project.id, userId })));
 
@@ -565,11 +629,6 @@ export async function createLinkedSlrProject(formData: FormData): Promise<FormSt
       );
     }
 
-    await tx
-      .update(literatureReviews)
-      .set({ projectId: project.id, updatedAt: new Date() })
-      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
-
     await logActivity(
       {
         tenantId: ctx.tenant.id,
@@ -582,7 +641,10 @@ export async function createLinkedSlrProject(formData: FormData): Promise<FormSt
       },
       tx,
     );
+    return true;
   });
+
+  if (!linked) return { message: "This review is already linked to a project." };
 
   refreshReview(ctx.basePath, review.id, group.id);
   revalidatePath(`${ctx.basePath}/projects`);
@@ -620,11 +682,16 @@ export async function saveProtocolDetails(_prev: FormState, formData: FormData):
   if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, values: raw };
   const d = parsed.data;
 
-  if (review.protocolLockedAt && !d.changeRationale) {
-    return {
-      errors: { changeRationale: ["The protocol is locked — explain why you are amending it."] },
-      values: raw,
-    };
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!d.changeRationale) {
+      return {
+        errors: { changeRationale: ["The protocol is locked — explain why you are amending it."] },
+        values: raw,
+      };
+    }
   }
 
   await db.transaction(async (tx) => {
@@ -688,11 +755,16 @@ export async function addCriterion(_prev: FormState, formData: FormData): Promis
   if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, values: raw };
   const d = parsed.data;
 
-  if (review.protocolLockedAt && !d.changeRationale) {
-    return {
-      errors: { changeRationale: ["The protocol is locked — explain why this criterion is being added."] },
-      values: raw,
-    };
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!d.changeRationale) {
+      return {
+        errors: { changeRationale: ["The protocol is locked — explain why this criterion is being added."] },
+        values: raw,
+      };
+    }
   }
 
   const existing = await db
@@ -748,8 +820,13 @@ export async function deleteCriterion(formData: FormData): Promise<FormState> {
   const criterionId = String(formData.get("criterionId") ?? "");
   const changeRationale = String(formData.get("changeRationale") ?? "").trim().slice(0, 500);
 
-  if (review.protocolLockedAt && !changeRationale) {
-    return { message: "The protocol is locked — provide a rationale before deleting a criterion." };
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!changeRationale) {
+      return { message: "The protocol is locked — provide a rationale before deleting a criterion." };
+    }
   }
 
   const [existing] = await db
@@ -757,6 +834,34 @@ export async function deleteCriterion(formData: FormData): Promise<FormState> {
     .from(reviewCriteria)
     .where(and(eq(reviewCriteria.id, criterionId), eq(reviewCriteria.reviewId, review.id)));
   if (!existing) return { message: "Criterion not found." };
+
+  if (review.protocolLockedAt && existing.kind === "inclusion") {
+    const [icCount] = await db
+      .select({ n: count() })
+      .from(reviewCriteria)
+      .where(and(eq(reviewCriteria.reviewId, review.id), eq(reviewCriteria.kind, "inclusion")));
+    if (icCount.n <= 1) {
+      return { message: "A locked protocol must keep at least 1 inclusion criterion." };
+    }
+  }
+
+  if (existing.kind === "exclusion") {
+    const [usedCount] = await db
+      .select({ n: count() })
+      .from(reviewStudies)
+      .where(
+        and(
+          eq(reviewStudies.reviewId, review.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+          eq(reviewStudies.exclusionCriterionId, existing.id),
+        ),
+      );
+    if (usedCount.n > 0) {
+      return {
+        message: `Cannot remove ${existing.code} because ${usedCount.n} excluded stud${usedCount.n === 1 ? "y cites" : "ies cite"} it in PRISMA reporting.`,
+      };
+    }
+  }
 
   await db.transaction(async (tx) => {
     await tx

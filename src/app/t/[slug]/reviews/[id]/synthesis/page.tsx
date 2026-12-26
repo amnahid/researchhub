@@ -57,7 +57,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group } = access;
+  const { review, group, canContribute } = access;
   const sp = await props.searchParams;
   const viewParam = textParam(sp.view);
   const activeView = ["quality", "taxonomy", "compare", "charts"].includes(viewParam) ? viewParam : "quality";
@@ -250,13 +250,15 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-semibold text-slate-900">Quality appraisal rubric ({criteria.length} criteria)</h2>
                 <div className="flex flex-wrap items-center gap-2">
-                  <ActionForm action={loadDefaultQualityCriteria} success="Loaded default criteria">
-                    <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                    <input type="hidden" name="reviewId" value={review.id} />
-                    <Button type="submit" variant="secondary" className="px-3 py-1.5 text-xs">
-                      Load §25 default criteria (QA1–QA8)
-                    </Button>
-                  </ActionForm>
+                  {canContribute && (
+                    <ActionForm action={loadDefaultQualityCriteria} success="Loaded default criteria">
+                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                      <input type="hidden" name="reviewId" value={review.id} />
+                      <Button type="submit" variant="secondary" className="px-3 py-1.5 text-xs">
+                        Load §25 default criteria (QA1–QA8)
+                      </Button>
+                    </ActionForm>
+                  )}
                   <a
                     href={`/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=quality-svg${scopeParam === "all" ? "&scope=all" : ""}`}
                     download
@@ -276,25 +278,27 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                         <span className="text-slate-700">{c.question}</span>
                         {c.guidance && <div className="mt-0.5 text-[11px] text-slate-500">{c.guidance}</div>}
                       </div>
-                      <ActionForm action={deleteQualityCriterion} success="Criterion removed">
-                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                        <input type="hidden" name="reviewId" value={review.id} />
-                        <input type="hidden" name="criterionId" value={c.id} />
-                        <Button
-                          type="submit"
-                          variant="ghost"
-                          aria-label={`Delete criterion ${c.code}`}
-                          className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
-                        >
-                          Remove
-                        </Button>
-                      </ActionForm>
+                      {canContribute && (
+                        <ActionForm action={deleteQualityCriterion} success="Criterion removed">
+                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                          <input type="hidden" name="reviewId" value={review.id} />
+                          <input type="hidden" name="criterionId" value={c.id} />
+                          <Button
+                            type="submit"
+                            variant="ghost"
+                            aria-label={`Delete criterion ${c.code}`}
+                            className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
+                          >
+                            Remove
+                          </Button>
+                        </ActionForm>
+                      )}
                     </li>
                   ))}
                 </ul>
               )}
 
-              <AddQualityCriterionForm tenantSlug={ctx.tenant.slug} reviewId={review.id} />
+              {canContribute && <AddQualityCriterionForm tenantSlug={ctx.tenant.slug} reviewId={review.id} />}
             </Card>
 
             {qualitySummary.length > 0 && studies.length > 0 && (
@@ -305,18 +309,21 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                 <div className="space-y-2.5" role="img" aria-label={`Quality appraisal chart across ${studies.length} studies`}>
                   {qualitySummary.map((row) => {
                     const total = Math.max(1, row.total);
+                    const applicable = row.yes + row.partial + row.no + row.unclear;
+                    const pctYes = applicable > 0 ? Math.round((row.yes / applicable) * 100) : null;
                     return (
                       <div key={row.criterionId} className="grid items-center gap-3 text-xs sm:grid-cols-12">
                         <div className="font-semibold text-slate-800 sm:col-span-2">{row.code}</div>
-                        <div className="flex h-5 overflow-hidden rounded bg-slate-100 sm:col-span-8">
+                        <div className="flex h-5 overflow-hidden rounded bg-slate-100 sm:col-span-7">
                           {row.yes > 0 && <div style={{ width: `${(row.yes / total) * 100}%` }} className="bg-emerald-500" title={`Yes: ${row.yes}`} />}
                           {row.partial > 0 && <div style={{ width: `${(row.partial / total) * 100}%` }} className="bg-amber-400" title={`Partial: ${row.partial}`} />}
                           {row.no > 0 && <div style={{ width: `${(row.no / total) * 100}%` }} className="bg-rose-500" title={`No: ${row.no}`} />}
-                          {row.unclear > 0 && <div style={{ width: `${(row.unclear / total) * 100}%` }} className="bg-slate-300" title={`Unclear: ${row.unclear}`} />}
+                          {row.unclear > 0 && <div style={{ width: `${(row.unclear / total) * 100}%` }} className="bg-slate-400" title={`Unclear: ${row.unclear}`} />}
                           {row.na > 0 && <div style={{ width: `${(row.na / total) * 100}%` }} className="bg-slate-500" title={`N/A: ${row.na}`} />}
+                          {row.unassessed > 0 && <div style={{ width: `${(row.unassessed / total) * 100}%` }} className="bg-slate-200" title={`Unassessed: ${row.unassessed}`} />}
                         </div>
-                        <div className="text-right text-slate-600 sm:col-span-2">
-                          {row.total > 0 ? Math.round((row.yes / row.total) * 100) : 0}% Yes
+                        <div className="text-right text-slate-600 sm:col-span-3">
+                          {pctYes !== null ? `${pctYes}% Yes (${applicable}/${row.total})` : `Unassessed (0/${row.total})`}
                         </div>
                       </div>
                     );
@@ -325,8 +332,9 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                     <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-emerald-500" /> Yes</span>
                     <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-amber-400" /> Partial</span>
                     <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-rose-500" /> No</span>
-                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-slate-300" /> Unclear</span>
+                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-slate-400" /> Unclear</span>
                     <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-slate-500" /> N/A</span>
+                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-slate-200" /> Unassessed</span>
                   </div>
                 </div>
               </Card>
@@ -349,14 +357,27 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                         </code>
                         <h3 className="font-semibold text-slate-900">{st.title}</h3>
                       </div>
-                      <StudyQualityForm
-                        tenantSlug={ctx.tenant.slug}
-                        reviewId={review.id}
-                        studyId={st.id}
-                        paperCode={st.paperCode}
-                        criteria={criteria}
-                        existingMap={existingMap}
-                      />
+                      {canContribute ? (
+                        <StudyQualityForm
+                          tenantSlug={ctx.tenant.slug}
+                          reviewId={review.id}
+                          studyId={st.id}
+                          paperCode={st.paperCode}
+                          criteria={criteria}
+                          existingMap={existingMap}
+                        />
+                      ) : (
+                        <div className="mt-2 flex flex-wrap gap-1.5 text-xs">
+                          {criteria.map((c) => {
+                            const ex = existingMap[c.id];
+                            return (
+                              <span key={c.id} className="rounded bg-slate-100 px-2 py-0.5 text-slate-700">
+                                <strong>{c.code}:</strong> {ex ? ex.judgment.toUpperCase() : "Unassessed"}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
                     </Card>
                   );
                 })}
@@ -375,11 +396,13 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                   Let the taxonomy emerge from the literature you actually find. Studies can belong to multiple categories.
                 </p>
               </div>
-              <AddTaxonomyNodeForm
-                tenantSlug={ctx.tenant.slug}
-                reviewId={review.id}
-                nodes={taxNodes.map((n) => ({ id: n.id, name: n.name }))}
-              />
+              {canContribute && (
+                <AddTaxonomyNodeForm
+                  tenantSlug={ctx.tenant.slug}
+                  reviewId={review.id}
+                  nodes={taxNodes.map((n) => ({ id: n.id, name: n.name }))}
+                />
+              )}
 
               {flatTree.length === 0 ? (
                 <EmptyState>No taxonomy categories yet. Add top-level or nested categories above.</EmptyState>
@@ -408,19 +431,21 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                           </div>
                           {node.description && <p className="mt-0.5 text-[11px] text-slate-500">{node.description}</p>}
                         </div>
-                        <ActionForm action={deleteTaxonomyNode} success="Category removed">
-                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                          <input type="hidden" name="reviewId" value={review.id} />
-                          <input type="hidden" name="nodeId" value={node.id} />
-                          <Button
-                            type="submit"
-                            variant="ghost"
-                            aria-label={`Delete category ${node.name}`}
-                            className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
-                          >
-                            Delete
-                          </Button>
-                        </ActionForm>
+                        {canContribute && (
+                          <ActionForm action={deleteTaxonomyNode} success="Category removed">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="nodeId" value={node.id} />
+                            <Button
+                              type="submit"
+                              variant="ghost"
+                              aria-label={`Delete category ${node.name}`}
+                              className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
+                            >
+                              Delete
+                            </Button>
+                          </ActionForm>
+                        )}
                       </li>
                     );
                   })}
@@ -428,7 +453,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
               )}
             </Card>
 
-            {taxNodes.length > 0 && studies.length > 0 && (
+            {taxNodes.length > 0 && studies.length > 0 && canContribute && (
               <Card>
                 <h2 className="mb-3 font-semibold text-slate-900">Assign studies to categories</h2>
                 <ul className="divide-y divide-slate-100">
@@ -459,14 +484,16 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
         {/* ---------- View 3: Comparison Matrix & Guardrails ---------- */}
         {activeView === "compare" && (
           <div className="space-y-5">
-            <Card>
-              <SynthesisApproachForm
-                tenantSlug={ctx.tenant.slug}
-                reviewId={review.id}
-                approach={review.synthesisApproach}
-                rationale={review.synthesisRationale}
-              />
-            </Card>
+            {canContribute && (
+              <Card>
+                <SynthesisApproachForm
+                  tenantSlug={ctx.tenant.slug}
+                  reviewId={review.id}
+                  approach={review.synthesisApproach}
+                  rationale={review.synthesisRationale}
+                />
+              </Card>
+            )}
 
             {studies.length >= 2 && (
               <div

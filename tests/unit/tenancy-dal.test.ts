@@ -2140,3 +2140,436 @@ describe("13. Discord-style RBAC engine, hierarchy, group overrides & migration 
     }
   });
 });
+
+describe("14. SLR Phase 1 P0 integrity (RBAC, PRISMA/IRR math, parsers, quality, exports)", () => {
+  it("enforces Discord-style review access flags (canView vs canContribute vs canManage vs canCreateSubmissions)", async () => {
+    await clearAllTables();
+    await db.insert(s.tenants).values({ id: "slr-t1", slug: "slr-lab", name: "SLR Lab", status: "active" });
+    await db.insert(s.users).values([
+      { id: "slr-sup", name: "Sup", email: "sup@slr.test", passwordHash: "h" },
+      { id: "slr-viewer", name: "Viewer", email: "viewer@slr.test", passwordHash: "h" },
+      { id: "slr-contrib", name: "Contrib", email: "contrib@slr.test", passwordHash: "h" },
+    ]);
+    await db.insert(s.tenantMemberships).values([
+      { tenantId: "slr-t1", userId: "slr-sup", role: "supervisor" },
+      { tenantId: "slr-t1", userId: "slr-viewer", role: "researcher" },
+      { tenantId: "slr-t1", userId: "slr-contrib", role: "researcher" },
+    ]);
+    await rbac.ensureTenantStarterRoles("slr-t1");
+    await rbac.assignLegacyTierRoles("slr-t1", "slr-sup", "supervisor");
+
+    await db.insert(s.researchGroups).values({
+      id: "slr-g1",
+      tenantId: "slr-t1",
+      name: "Systematic Review Group",
+      supervisorId: "slr-sup",
+    });
+    await db.insert(s.groupMembers).values([
+      { groupId: "slr-g1", userId: "slr-sup", role: "lead" },
+      { groupId: "slr-g1", userId: "slr-viewer", role: "member" },
+      { groupId: "slr-g1", userId: "slr-contrib", role: "member" },
+    ]);
+    // Override viewer to read-only (deny contribute_reviews and create_submissions)
+    await db.insert(s.groupPermissionOverrides).values({
+      tenantId: "slr-t1",
+      groupId: "slr-g1",
+      targetType: "member",
+      targetId: "slr-viewer",
+      allow: ["view_group"],
+      deny: ["contribute_reviews", "manage_reviews", "create_submissions"],
+    });
+    await db.insert(s.literatureReviews).values({
+      id: "slr-r1",
+      tenantId: "slr-t1",
+      groupId: "slr-g1",
+      title: "SLR RBAC Test",
+      topic: "Testing review permissions",
+      createdById: "slr-sup",
+    });
+
+    const viewerRbac = await rbac.getMemberRbac("slr-t1", "slr-viewer", "researcher");
+    const viewerAccess = await reviews.getTenantReviewAccess(
+      {
+        tenantId: "slr-t1",
+        tenantSlug: "slr-lab",
+        userId: "slr-viewer",
+        role: "researcher",
+        permissions: viewerRbac.permissions,
+        roleIds: viewerRbac.assignedRoleIds,
+        defaultRoleId: viewerRbac.defaultRole?.id ?? null,
+      },
+      "slr-r1",
+    );
+    assert.ok(viewerAccess);
+    assert.equal(viewerAccess.canView, true);
+    assert.equal(viewerAccess.canContribute, false);
+    assert.equal(viewerAccess.canManage, false);
+    assert.equal(viewerAccess.canCreateSubmissions, false);
+
+    const contribRbac = await rbac.getMemberRbac("slr-t1", "slr-contrib", "researcher");
+    const contribAccess = await reviews.getTenantReviewAccess(
+      {
+        tenantId: "slr-t1",
+        tenantSlug: "slr-lab",
+        userId: "slr-contrib",
+        role: "researcher",
+        permissions: contribRbac.permissions,
+        roleIds: contribRbac.assignedRoleIds,
+        defaultRoleId: contribRbac.defaultRole?.id ?? null,
+      },
+      "slr-r1",
+    );
+    assert.ok(contribAccess);
+    assert.equal(contribAccess.canView, true);
+    assert.equal(contribAccess.canContribute, true);
+    assert.equal(contribAccess.canManage, false);
+
+    const supRbac = await rbac.getMemberRbac("slr-t1", "slr-sup", "supervisor");
+    const supAccess = await reviews.getTenantReviewAccess(
+      {
+        tenantId: "slr-t1",
+        tenantSlug: "slr-lab",
+        userId: "slr-sup",
+        role: "supervisor",
+        permissions: supRbac.permissions,
+        roleIds: supRbac.assignedRoleIds,
+        defaultRoleId: supRbac.defaultRole?.id ?? null,
+      },
+      "slr-r1",
+    );
+    assert.ok(supAccess);
+    assert.equal(supAccess.canManage, true);
+    assert.equal(supAccess.canCreateSubmissions, true);
+  });
+
+  it("computes PRISMA 2020 flow counts accurately, rolls up >4 exclusion reasons, and computes Cohen/Fleiss kappa", async () => {
+    const prisma = await import("../../src/lib/prisma");
+    const criteriaById = new Map([
+      ["ec1", { code: "EC1", description: "Wrong domain" }],
+      ["ec2", { code: "EC2", description: "No evaluation" }],
+      ["ec3", { code: "EC3", description: "Short abstract" }],
+      ["ec4", { code: "EC4", description: "Not English" }],
+      ["ec5", { code: "EC5", description: "Duplicate dataset" }],
+    ]);
+
+    const counts = prisma.computePrismaCounts(
+      [{ phase: "formal", recordsRetrieved: 20, duplicatesRemoved: 4 }],
+      [
+        // Excluded at T/A even if fullTextStatus was mistakenly set to "sought": MUST NOT count as report sought
+        {
+          pool: "formal",
+          discoveryMethod: "database",
+          screeningStage: "title_abstract",
+          finalDecision: "excluded_ta",
+          fullTextStatus: "sought",
+          exclusionCriterionId: "ec1",
+          exclusionReason: null,
+        },
+        // Background-only with retrieved fullTextStatus: MUST NOT count as report sought
+        {
+          pool: "formal",
+          discoveryMethod: "database",
+          screeningStage: "full_text",
+          finalDecision: "background_only",
+          fullTextStatus: "retrieved",
+          exclusionCriterionId: null,
+          exclusionReason: null,
+        },
+        // Not retrieved pending FT: counts in reportsNotRetrieved, NOT in pendingFTCount or reportsAssessed
+        {
+          pool: "formal",
+          discoveryMethod: "database",
+          screeningStage: "full_text",
+          finalDecision: "pending",
+          fullTextStatus: "not_retrieved",
+          exclusionCriterionId: null,
+          exclusionReason: null,
+        },
+        // 5 distinct FT exclusion reasons to test >4 rollup
+        ...(["ec1", "ec2", "ec3", "ec4", "ec5"] as const).map((ec) => ({
+          pool: "formal" as const,
+          discoveryMethod: "database" as const,
+          screeningStage: "full_text" as const,
+          finalDecision: "excluded_ft" as const,
+          fullTextStatus: "retrieved" as const,
+          exclusionCriterionId: ec,
+          exclusionReason: null,
+        })),
+        // Included database study
+        {
+          pool: "formal",
+          discoveryMethod: "database",
+          screeningStage: "full_text",
+          finalDecision: "included",
+          fullTextStatus: "retrieved",
+          exclusionCriterionId: null,
+          exclusionReason: null,
+        },
+        // Other methods T/A excluded
+        {
+          pool: "formal",
+          discoveryMethod: "backward_citation",
+          screeningStage: "title_abstract",
+          finalDecision: "excluded_ta",
+          fullTextStatus: "unknown",
+          exclusionCriterionId: "ec1",
+          exclusionReason: null,
+        },
+      ],
+      criteriaById,
+    );
+
+    assert.equal(counts.dbRecordsScreened, 9);
+    assert.equal(counts.dbExcludedTA, 1);
+    assert.equal(counts.backgroundOnlyCount, 1);
+    assert.equal(counts.dbReportsSought, 7); // 1 not_retrieved + 5 excluded_ft + 1 included
+    assert.equal(counts.dbReportsNotRetrieved, 1);
+    assert.equal(counts.dbReportsAssessed, 6);
+    assert.equal(counts.pendingFTCount, 0); // not_retrieved is not pending FT
+    assert.equal(counts.otherExcludedTA, 1);
+    assert.equal(counts.otherReportsSought, 0);
+
+    const lines = prisma.formatPrismaExclusionLines(counts.dbExclusionReasons, 4, 22);
+    assert.equal(lines.length, 4);
+    assert.equal(lines[3], "• Other reasons (n = 2)");
+    const svg = prisma.renderPrismaSvg(counts);
+    assert.ok(svg.includes("Other reasons (n = 2)"));
+    assert.ok(svg.includes("other T/A excluded (n = 1)"));
+
+    // Zero-variance Cohen's kappa must return null instead of 1
+    const zeroVar = prisma.computeCohensKappa([
+      { a: "include", b: "include" },
+      { a: "include", b: "include" },
+    ]);
+    assert.equal(zeroVar.observedAgreement, 1);
+    assert.equal(zeroVar.kappa, null);
+    assert.equal(zeroVar.label, "Undefined (zero variance)");
+
+    // Canonical 2-rater IRR must be invariant to vote insertion order
+    const irrA = prisma.computeReviewerStageIrr([
+      { studyId: "s1", reviewerId: "r1", vote: "include" },
+      { studyId: "s1", reviewerId: "r2", vote: "include" },
+      { studyId: "s2", reviewerId: "r2", vote: "exclude" },
+      { studyId: "s2", reviewerId: "r1", vote: "exclude" },
+      { studyId: "s3", reviewerId: "r1", vote: "include" },
+      { studyId: "s3", reviewerId: "r2", vote: "exclude" },
+    ]);
+    const irrB = prisma.computeReviewerStageIrr([
+      { studyId: "s1", reviewerId: "r2", vote: "include" },
+      { studyId: "s1", reviewerId: "r1", vote: "include" },
+      { studyId: "s2", reviewerId: "r1", vote: "exclude" },
+      { studyId: "s2", reviewerId: "r2", vote: "exclude" },
+      { studyId: "s3", reviewerId: "r2", vote: "exclude" },
+      { studyId: "s3", reviewerId: "r1", vote: "include" },
+    ]);
+    assert.equal(irrA.method, "cohen");
+    assert.equal(irrA.kappa, irrB.kappa);
+    assert.ok(irrA.kappa !== null && Math.abs(irrA.kappa - 2 / 5) < 1e-9);
+
+    // 3+ raters switches to generalized Fleiss' kappa
+    const fleiss = prisma.computeReviewerStageIrr([
+      { studyId: "s1", reviewerId: "r1", vote: "include" },
+      { studyId: "s1", reviewerId: "r2", vote: "include" },
+      { studyId: "s1", reviewerId: "r3", vote: "include" },
+      { studyId: "s2", reviewerId: "r1", vote: "exclude" },
+      { studyId: "s2", reviewerId: "r2", vote: "exclude" },
+      { studyId: "s2", reviewerId: "r3", vote: "exclude" },
+    ]);
+    assert.equal(fleiss.method, "fleiss");
+    assert.equal(fleiss.kappa, 1);
+    assert.equal(fleiss.label, "Almost perfect");
+  });
+
+  it("parses nested-brace BibTeX abstracts, deduplicates citation keys, fixes RIS authors/abstracts, and parses RFC 4180 CSV quotes", async () => {
+    const bib = await import("../../src/lib/bibtex");
+    const ris = await import("../../src/lib/ris");
+
+    const bibText = `@article{smith2024,
+      title = {Vision for {UAV} Navigation},
+      author = {Smith, Alice},
+      year = {2024},
+      doi = {10.1109/TRO\\_2024.1234},
+      abstract = {We evaluate {ROS 2} and {RGB-D} sensing under {GPS}-denied flight.}
+    }`;
+    const parsedBib = bib.parseBibtex(bibText);
+    assert.equal(parsedBib.ok, true);
+    if (parsedBib.ok) {
+      assert.equal(parsedBib.entries[0].doi, "10.1109/TRO_2024.1234");
+      assert.equal(parsedBib.entries[0].abstract, "We evaluate ROS 2 and RGB-D sensing under GPS-denied flight.");
+    }
+
+    // Colliding citation keys must be deduplicated in exported .bib
+    const exportedBib = bib.toBibtexFile([
+      {
+        citationKey: "smith2024",
+        entryType: "article",
+        title: "Paper A",
+        authors: null,
+        year: 2024,
+        venue: null,
+        volume: null,
+        pages: null,
+        doi: "10.1/a\ninjected",
+        url: null,
+      },
+      {
+        citationKey: "smith2024",
+        entryType: "article",
+        title: "Paper B",
+        authors: null,
+        year: 2024,
+        venue: null,
+        volume: null,
+        pages: null,
+        doi: "10.1/b",
+        url: null,
+      },
+    ]);
+    assert.ok(exportedBib.includes("@article{smith2024,"));
+    assert.ok(exportedBib.includes("@article{smith2024_2,"));
+    assert.equal(exportedBib.includes("\ninjected"), false);
+
+    // RIS prefers AU over A1 (no duplication), ignores A2 editors, prefers AB over N2
+    const risText = [
+      "TY  - CONF",
+      "TI  - Tactile Grasping",
+      "AU  - Doe, Jane",
+      "A1  - Doe, Jane",
+      "A2  - Editor, Bob",
+      "AB  - Primary abstract text.",
+      "N2  - Duplicate abstract note.",
+      "PY  - 2025",
+      "ER  -",
+    ].join("\n");
+    const parsedRis = ris.parseRis(risText);
+    assert.equal(parsedRis.ok, true);
+    if (parsedRis.ok) {
+      assert.equal(parsedRis.entries[0].authors, "Doe, Jane");
+      assert.equal(parsedRis.entries[0].abstract, "Primary abstract text.");
+    }
+
+    // RFC 4180 CSV handles unquoted mid-cell inch marks without swallowing rows
+    const csvText = [
+      "Title,Authors,Year",
+      '12" UAV Rotor Study,Alice Smith,2024',
+      "Second Paper,Bob Jones,2025",
+    ].join("\n");
+    const parsedCsv = ris.parseBibliographicCsv(csvText);
+    assert.equal(parsedCsv.ok, true);
+    if (parsedCsv.ok) {
+      assert.equal(parsedCsv.entries.length, 2);
+      assert.equal(parsedCsv.entries[0].title, '12" UAV Rotor Study');
+      assert.equal(parsedCsv.entries[1].title, "Second Paper");
+    }
+  });
+
+  it("separates unassessed quality rows, guards comparability, and safely escapes LaTeX, Markdown, and CSV exports", async () => {
+    const syn = await import("../../src/lib/review-synthesis");
+    const csv = await import("../../src/lib/csv");
+
+    // Missing quality judgments must be counted as unassessed, not unclear
+    const qaSummary = syn.summarizeQualityAssessments(
+      [{ id: "q1", code: "QA1", question: "Clear objective?" }],
+      ["s1", "s2", "s3"],
+      [
+        { studyId: "s1", criterionId: "q1", judgment: "yes" },
+        { studyId: "s2", criterionId: "q1", judgment: "na" },
+      ],
+    );
+    assert.equal(qaSummary[0].yes, 1);
+    assert.equal(qaSummary[0].na, 1);
+    assert.equal(qaSummary[0].unclear, 0);
+    assert.equal(qaSummary[0].unassessed, 1);
+    const qaSvg = syn.renderQualitySvg(qaSummary);
+    assert.ok(qaSvg.includes("100% Yes (1/3)"));
+    assert.ok(qaSvg.includes("Unassessed"));
+
+    // Comparability guardrail ignores `na` as missing and never leaks non-extracted values
+    const cmp = syn.checkComparisonComparability(
+      ["s1", "s2", "s3"],
+      [{ id: "f1", label: "Dataset" }],
+      new Map([
+        ["s1:f1", { status: "extracted", value: "KITTI" }],
+        ["s2:f1", { status: "extracted", value: "KITTI" }],
+        ["s3:f1", { status: "na", value: "ignored-note" }],
+      ]),
+    );
+    assert.equal(cmp.comparable, true);
+
+    // LaTeX backslash escaping and \cite{} preservation
+    assert.equal(syn.escapeLatex("a\\b{c}_d%"), "a\\textbackslash{}b\\{c\\}\\_d\\%");
+    assert.equal(
+      syn.escapeLatexProse("Prior work \\cite{smith2024, doe_2025} improved 50% of runs."),
+      "Prior work \\cite{smith2024,doe_2025} improved 50\\% of runs.",
+    );
+
+    // Markdown keeps live structured tables even when custom draft prose exists and escapes pipes
+    const md = syn.renderReviewMarkdown({
+      title: "Drone SLR",
+      topic: "Autonomous UAVs",
+      objective: "Evaluate SLAM",
+      phase: "manuscript",
+      frameworkType: "pico",
+      frameworkData: {},
+      synthesisApproach: "narrative",
+      synthesisRationale: null,
+      draft: {
+        introduction: "Custom intro prose.",
+        methodology: "Custom methods prose.",
+        results: "Custom results prose \\cite{smith2024}.",
+      },
+      rqs: [{ code: "RQ1", question: "How accurate?" }],
+      criteria: [{ kind: "inclusion", code: "IC1", description: "Peer reviewed" }],
+      searches: [{ databaseName: "IEEE | Scopus", queryString: "UAV\nAND SLAM", recordsRetrieved: 10, duplicatesRemoved: 2 }],
+      prisma: {
+        dbRecordsIdentified: 10,
+        dbDuplicatesRemoved: 2,
+        dbRecordsScreened: 8,
+        dbExcludedTA: 5,
+        dbReportsNotRetrieved: 1,
+        dbExcludedFT: 1,
+        otherRecordsIdentified: 2,
+        otherIncluded: 1,
+        totalIncluded: 2,
+      },
+      qualitySummary: qaSummary,
+      taxonomy: [{ name: "Visual SLAM", count: 2 }],
+      gaps: [{ title: "Edge latency", status: "verified", cautiousFormulation: "Few hardware benchmarks", supportsCount: 2, challengesCount: 0 }],
+      studies: [{ paperCode: "S1", citationKey: "bad key!", title: "Fast | SLAM\nv2", authors: "Smith", year: 2024, venue: "TRO" }],
+    });
+    assert.ok(md.includes("Custom intro prose."));
+    assert.ok(md.includes("### Research Questions"));
+    assert.ok(md.includes("Custom methods prose."));
+    assert.ok(md.includes("### Search Log (Formal)"));
+    assert.ok(md.includes("IEEE \\| Scopus"));
+    assert.ok(md.includes("Fast \\| SLAM v2"));
+    assert.ok(md.includes("1 reports not retrieved"));
+    assert.ok(md.includes("2 identified via other methods"));
+
+    const tex = syn.renderReviewLatex({
+      title: "Drone SLR",
+      topic: "Autonomous UAVs",
+      objective: "Evaluate SLAM",
+      phase: "manuscript",
+      frameworkType: "pico",
+      frameworkData: {},
+      synthesisApproach: "narrative",
+      synthesisRationale: null,
+      draft: { results: "As shown in \\cite{smith2024}, error dropped 10%." },
+      rqs: [],
+      criteria: [],
+      searches: [],
+      prisma: { dbRecordsIdentified: 1, dbDuplicatesRemoved: 0, dbRecordsScreened: 1, dbExcludedTA: 0, dbExcludedFT: 0, totalIncluded: 1 },
+      qualitySummary: [],
+      taxonomy: [],
+      gaps: [],
+      studies: [{ paperCode: "S1", citationKey: "bad key!", title: "Fast SLAM", authors: "Smith", year: 2024, venue: "TRO" }],
+    });
+    assert.ok(tex.includes("As shown in \\cite{smith2024}, error dropped 10\\%."));
+    assert.ok(tex.includes("\\cite{badkey}"));
+
+    // CSV formula injection with leading whitespace
+    assert.equal(csv.csvCell("  =SUM(1,2)"), `"'  =SUM(1,2)"`);
+    assert.equal(csv.csvCell("\t+cmd"), `"'\t+cmd"`);
+  });
+});

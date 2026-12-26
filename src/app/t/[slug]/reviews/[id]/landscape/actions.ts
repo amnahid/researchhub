@@ -9,7 +9,6 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { notFound } from "next/navigation";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
@@ -26,16 +25,11 @@ import {
 import { logActivity } from "@/lib/activity";
 import { DEFAULT_EXISTING_REVIEW_DIMENSIONS } from "@/lib/extraction-templates";
 import type { FormState } from "@/lib/form-state";
-import { getTenantReviewAccess, validateReviewStudyLink } from "@/lib/reviews";
-import { denyAccess } from "@/lib/security-log";
-import { requireTenantAccess } from "@/lib/tenant";
+import { requireReviewAccess } from "@/lib/review-access";
+import { validateReviewStudyLink } from "@/lib/reviews";
 
 async function loadReview(formData: FormData) {
-  const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
-  const access = await getTenantReviewAccess(ctx, String(formData.get("reviewId") ?? ""));
-  if (!access) notFound();
-  if (!access.canView) return denyAccess(ctx.user, "access review landscape", ctx.tenant.id);
-  return { ctx, access };
+  return requireReviewAccess(formData, { actionLabel: "modify review landscape" });
 }
 
 function refreshLandscape(basePath: string, reviewId: string) {

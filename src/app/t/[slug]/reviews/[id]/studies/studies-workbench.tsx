@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useActionState, useState } from "react";
+import { normalizeDoi } from "@/lib/bibtex";
 import {
   DISCOVERY_METHOD_LABELS,
   EXTRACTION_FIELD_TYPE_LABELS,
@@ -301,6 +302,7 @@ export function StudyFourPassReader({
   reviewId,
   currentUserId,
   canManage,
+  canContribute = true,
   closeHref,
   study,
   otherStudies,
@@ -312,6 +314,7 @@ export function StudyFourPassReader({
   reviewId: string;
   currentUserId: string;
   canManage: boolean;
+  canContribute?: boolean;
   closeHref: string;
   study: StudyDetail;
   otherStudies: StudyOption[];
@@ -353,11 +356,16 @@ export function StudyFourPassReader({
     undefined,
   );
 
+  const [isExtractionDirty, setIsExtractionDirty] = useState(false);
+
   const [extState, extAction, extPending] = useActionState(
     async (prev: Parameters<typeof saveStudyExtractionBatch>[0], fd: FormData) => {
       const res = await saveStudyExtractionBatch(prev, fd);
       if (res?.message) toast.error(res.message);
-      else if (res?.success) toast.success(res.success);
+      else if (res?.success) {
+        toast.success(res.success);
+        setIsExtractionDirty(false);
+      }
       return res;
     },
     undefined,
@@ -400,12 +408,12 @@ export function StudyFourPassReader({
               <>
                 {" · "}
                 <a
-                  href={`https://doi.org/${study.doi}`}
+                  href={`https://doi.org/${normalizeDoi(study.doi) ?? study.doi}`}
                   target="_blank"
                   rel="noopener noreferrer nofollow"
                   className="text-indigo-600 hover:underline"
                 >
-                  doi:{study.doi}
+                  doi:{normalizeDoi(study.doi) ?? study.doi}
                 </a>
               </>
             )}
@@ -462,7 +470,7 @@ export function StudyFourPassReader({
               >
                 Download PDF ({study.pdfFileName})
               </a>
-              {(canManage || study.pdfUploadedById === currentUserId) && (
+              {canContribute && (canManage || study.pdfUploadedById === currentUserId) && (
                 <form action={delPdfAction}>
                   <input type="hidden" name="tenantSlug" value={tenantSlug} />
                   <input type="hidden" name="reviewId" value={reviewId} />
@@ -476,25 +484,27 @@ export function StudyFourPassReader({
           )}
         </div>
         <FormMessage error={pdfState?.message ?? delPdfState?.message} />
-        <form action={pdfAction} className="mt-2 flex flex-wrap items-center gap-2">
-          <input type="hidden" name="tenantSlug" value={tenantSlug} />
-          <input type="hidden" name="reviewId" value={reviewId} />
-          <input type="hidden" name="studyId" value={study.id} />
-          <label htmlFor={`study-pdf-file-${study.id}`} className="sr-only">
-            Upload PDF for {study.paperCode}
-          </label>
-          <input
-            id={`study-pdf-file-${study.id}`}
-            type="file"
-            name="file"
-            accept="application/pdf"
-            required
-            className="text-xs text-slate-700 file:mr-2 file:rounded file:border-0 file:bg-slate-200 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 hover:file:bg-slate-300"
-          />
-          <Button type="submit" variant="secondary" disabled={pdfPending} className="px-3 py-1 text-xs">
-            {pdfPending ? "Uploading..." : study.pdfFileName ? "Replace PDF" : "Upload PDF"}
-          </Button>
-        </form>
+        {canContribute && (!study.pdfFileName || canManage || study.pdfUploadedById === currentUserId) && (
+          <form action={pdfAction} className="mt-2 flex flex-wrap items-center gap-2">
+            <input type="hidden" name="tenantSlug" value={tenantSlug} />
+            <input type="hidden" name="reviewId" value={reviewId} />
+            <input type="hidden" name="studyId" value={study.id} />
+            <label htmlFor={`study-pdf-file-${study.id}`} className="sr-only">
+              Upload PDF for {study.paperCode}
+            </label>
+            <input
+              id={`study-pdf-file-${study.id}`}
+              type="file"
+              name="file"
+              accept="application/pdf"
+              required
+              className="text-xs text-slate-700 file:mr-2 file:rounded file:border-0 file:bg-slate-200 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 hover:file:bg-slate-300"
+            />
+            <Button type="submit" variant="secondary" disabled={pdfPending} className="px-3 py-1 text-xs">
+              {pdfPending ? "Uploading..." : study.pdfFileName ? "Replace PDF" : "Upload PDF"}
+            </Button>
+          </form>
+        )}
       </div>
 
       {activePass === 3 && (
@@ -505,7 +515,11 @@ export function StudyFourPassReader({
       )}
 
       {/* Form 1: Technical extraction values (Sheet 2) */}
-      <form action={extAction} className="mt-5 space-y-3 rounded-md border border-slate-200 bg-surface p-4">
+      <form
+        action={extAction}
+        onChange={() => setIsExtractionDirty(true)}
+        className="mt-5 space-y-3 rounded-md border border-slate-200 bg-surface p-4"
+      >
         <input type="hidden" name="tenantSlug" value={tenantSlug} />
         <input type="hidden" name="reviewId" value={reviewId} />
         <input type="hidden" name="studyId" value={study.id} />
@@ -515,7 +529,7 @@ export function StudyFourPassReader({
               Technical data extraction ({showAllFields ? `All ${fields.length} fields` : `Pass ${activePass}`})
             </h3>
             <p className="text-xs text-slate-500">
-              Pilot flag (§24) marks early test extractions so ambiguous fields can be refined.
+              Pilot flag (§24) marks early test extractions so ambiguous fields can be refined. Switching pass tabs preserves unsaved entries.
             </p>
           </div>
           {fields.length > 0 && (
@@ -537,14 +551,16 @@ export function StudyFourPassReader({
             No extraction fields configured yet. Open <strong>Sheet 2: Technical Extraction</strong> to apply a domain
             template or add custom fields.
           </p>
-        ) : shownFields.length === 0 ? (
-          <p className="rounded bg-slate-50 p-3 text-xs text-slate-600">
-            No extraction fields are assigned to Pass {activePass}. Toggle &ldquo;Show all passes&rdquo; or use the
-            reading &amp; gap notes form below.
-          </p>
         ) : (
-          <div className="space-y-4">
-            {shownFields.map((field) => {
+          <fieldset disabled={!canContribute} className="space-y-4">
+            {shownFields.length === 0 && (
+              <p className="rounded bg-slate-50 p-3 text-xs text-slate-600">
+                No extraction fields are assigned to Pass {activePass}. Toggle &ldquo;Show all passes&rdquo; or use the
+                reading &amp; gap notes form below.
+              </p>
+            )}
+            {fields.map((field) => {
+              const isVisible = showAllFields || field.readingPass === activePass;
               const existing = valueByField.get(field.id);
               const currentStatus = statuses[field.id] ?? existing?.status ?? "empty";
               const selectedMulti = new Set(
@@ -561,7 +577,10 @@ export function StudyFourPassReader({
               const pilotId = `ext-pilot-${field.id}`;
 
               return (
-                <div key={field.id} className="rounded-md border border-slate-200 bg-slate-50/50 p-3">
+                <div
+                  key={field.id}
+                  className={cn("rounded-md border border-slate-200 bg-slate-50/50 p-3", !isVisible && "hidden")}
+                >
                   <input type="hidden" name="fieldIds" value={field.id} />
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -748,12 +767,19 @@ export function StudyFourPassReader({
                 </div>
               );
             })}
-            <div className="flex justify-end">
-              <Button type="submit" disabled={extPending}>
-                {extPending ? "Saving..." : "Save extraction values"}
-              </Button>
-            </div>
-          </div>
+            {canContribute && (
+              <div className="flex items-center justify-end gap-3">
+                {isExtractionDirty && (
+                  <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">
+                    Unsaved changes
+                  </span>
+                )}
+                <Button type="submit" disabled={extPending}>
+                  {extPending ? "Saving..." : "Save extraction values"}
+                </Button>
+              </div>
+            )}
+          </fieldset>
         )}
       </form>
 
@@ -766,6 +792,7 @@ export function StudyFourPassReader({
           Reading progress, citation provenance &amp; Sheet 3 gap notes
         </h3>
         <FormMessage error={metaState?.message} />
+        <fieldset disabled={!canContribute} className="space-y-4">
 
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div>
@@ -975,11 +1002,14 @@ export function StudyFourPassReader({
           </div>
         </div>
 
-        <div className="flex justify-end">
-          <Button type="submit" disabled={metaPending}>
-            {metaPending ? "Saving..." : "Save reading & gap notes"}
-          </Button>
-        </div>
+        {canContribute && (
+          <div className="flex justify-end">
+            <Button type="submit" disabled={metaPending}>
+              {metaPending ? "Saving..." : "Save reading & gap notes"}
+            </Button>
+          </div>
+        )}
+        </fieldset>
       </form>
     </Card>
   );

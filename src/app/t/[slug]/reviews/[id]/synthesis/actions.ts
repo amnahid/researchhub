@@ -7,7 +7,6 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { notFound } from "next/navigation";
 import { and, eq, inArray, max } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
@@ -23,20 +22,14 @@ import {
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { defaultQualityCriteriaRows } from "@/lib/review-synthesis";
+import { requireReviewAccess } from "@/lib/review-access";
 import {
-  getTenantReviewAccess,
   validateReviewStudyLink,
   validateReviewTaxonomyNodeLink,
 } from "@/lib/reviews";
-import { denyAccess } from "@/lib/security-log";
-import { requireTenantAccess } from "@/lib/tenant";
 
 async function loadReview(formData: FormData) {
-  const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
-  const access = await getTenantReviewAccess(ctx, String(formData.get("reviewId") ?? ""));
-  if (!access) notFound();
-  if (!access.canView) return denyAccess(ctx.user, "access review synthesis", ctx.tenant.id);
-  return { ctx, access };
+  return requireReviewAccess(formData, { actionLabel: "modify review synthesis" });
 }
 
 function refreshSynthesis(basePath: string, reviewId: string) {
@@ -172,21 +165,53 @@ export async function saveStudyQualityBatch(_prev: FormState, formData: FormData
   if (validCriteria.length === 0) return { message: "No valid quality criteria found." };
 
   const judgmentSchema = z.enum(QUALITY_JUDGMENTS);
-  const upserts = validCriteria.map((c) => {
-    const parsed = judgmentSchema.safeParse(String(formData.get(`judgment__${c.id}`) ?? "unclear"));
-    return {
+  const upserts: {
+    tenantId: string;
+    reviewId: string;
+    studyId: string;
+    criterionId: string;
+    judgment: (typeof QUALITY_JUDGMENTS)[number];
+    note: string | null;
+    assessedById: string;
+    updatedAt: Date;
+  }[] = [];
+  const clearedIds: string[] = [];
+
+  for (const c of validCriteria) {
+    const raw = String(formData.get(`judgment__${c.id}`) ?? "").trim();
+    if (!raw || raw === "unassessed") {
+      clearedIds.push(c.id);
+      continue;
+    }
+    const parsed = judgmentSchema.safeParse(raw);
+    if (!parsed.success) {
+      return { message: "Choose a valid quality judgment." };
+    }
+    upserts.push({
       tenantId: ctx.tenant.id,
       reviewId: review.id,
       studyId,
       criterionId: c.id,
-      judgment: parsed.success ? parsed.data : ("unclear" as const),
+      judgment: parsed.data,
       note: String(formData.get(`note__${c.id}`) ?? "").trim().slice(0, 500) || null,
       assessedById: ctx.user.id,
       updatedAt: new Date(),
-    };
-  });
+    });
+  }
 
   await db.transaction(async (tx) => {
+    if (clearedIds.length > 0) {
+      await tx
+        .delete(reviewQualityAssessments)
+        .where(
+          and(
+            eq(reviewQualityAssessments.tenantId, ctx.tenant.id),
+            eq(reviewQualityAssessments.reviewId, review.id),
+            eq(reviewQualityAssessments.studyId, studyId),
+            inArray(reviewQualityAssessments.criterionId, clearedIds),
+          ),
+        );
+    }
     for (const row of upserts) {
       await tx
         .insert(reviewQualityAssessments)
@@ -209,7 +234,7 @@ export async function saveStudyQualityBatch(_prev: FormState, formData: FormData
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `updated quality appraisal (${upserts.length} criteria)`,
+        action: `updated quality appraisal (${upserts.length} scored)`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
