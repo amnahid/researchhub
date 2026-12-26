@@ -11,6 +11,9 @@ import {
   comments,
   manuscriptVersions,
   notifications,
+  reviewExistingReviews,
+  reviewExtractionValues,
+  reviewGaps,
   reviewScreeningVotes,
   reviewStudies,
   tasks,
@@ -89,7 +92,7 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
   if (kind === "review") {
     const access = await getTenantReviewAccess(scope, id);
     if (!access?.canView) return null;
-    const [[row], [st], [vt]] = await Promise.all([
+    const [[row], [st], [vt], [ext], [gp], [er]] = await Promise.all([
       db
         .select({ n: count(), at: max(activityLogs.createdAt) })
         .from(activityLogs)
@@ -108,6 +111,18 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
         .select({ n: count(), at: max(reviewScreeningVotes.decidedAt) })
         .from(reviewScreeningVotes)
         .where(and(eq(reviewScreeningVotes.tenantId, scope.tenantId), eq(reviewScreeningVotes.reviewId, id))),
+      db
+        .select({ n: count(), at: max(reviewExtractionValues.updatedAt) })
+        .from(reviewExtractionValues)
+        .where(and(eq(reviewExtractionValues.tenantId, scope.tenantId), eq(reviewExtractionValues.reviewId, id))),
+      db
+        .select({ n: count(), at: max(reviewGaps.updatedAt) })
+        .from(reviewGaps)
+        .where(and(eq(reviewGaps.tenantId, scope.tenantId), eq(reviewGaps.reviewId, id))),
+      db
+        .select({ n: count(), at: max(reviewExistingReviews.updatedAt) })
+        .from(reviewExistingReviews)
+        .where(and(eq(reviewExistingReviews.tenantId, scope.tenantId), eq(reviewExistingReviews.reviewId, id))),
     ]);
     const { review } = access;
     return hash([
@@ -121,6 +136,12 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
       st.at,
       vt.n,
       vt.at,
+      ext.n,
+      ext.at,
+      gp.n,
+      gp.at,
+      er.n,
+      er.at,
     ]);
   }
 

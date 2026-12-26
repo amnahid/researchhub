@@ -7,6 +7,7 @@ import { db } from "@/db";
 import { tenants, users } from "@/db/schema";
 import { requireSuperAdmin } from "@/lib/auth";
 import type { FormState } from "@/lib/form-state";
+import { getPlatformSettings, resolvePrimaryTenant } from "@/lib/platform-settings";
 import { logSecurityEvent } from "@/lib/security-log";
 import { createTenantWithAdmin, TenantSlugSchema } from "@/lib/tenant-core";
 
@@ -19,6 +20,10 @@ const CreateTenantSchema = z.object({
 
 export async function createPlatformTenant(_prev: FormState, formData: FormData): Promise<FormState> {
   const admin = await requireSuperAdmin();
+  const settings = await getPlatformSettings();
+  if (!settings.multiTenantEnabled) {
+    return { message: "Re-enable multi-tenant mode on Platform overview before creating another workspace." };
+  }
   const values = {
     name: String(formData.get("name") ?? ""),
     slug: String(formData.get("slug") ?? ""),
@@ -78,6 +83,19 @@ export async function setTenantStatus(formData: FormData): Promise<FormState> {
     .where(eq(tenants.id, tenantId.data));
   if (!target) return { message: "Workspace not found." };
   if (target.status === status.data) return { success: "Status unchanged" };
+
+  if (status.data === "suspended") {
+    const settings = await getPlatformSettings();
+    if (!settings.multiTenantEnabled) {
+      const primary = await resolvePrimaryTenant(settings);
+      if (primary?.id === target.id) {
+        return {
+          message:
+            "Cannot suspend the primary workspace while single-tenant mode is active. Switch to multi-tenant mode or choose another primary workspace first.",
+        };
+      }
+    }
+  }
 
   await db
     .update(tenants)

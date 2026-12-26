@@ -4,6 +4,7 @@ import { db } from "@/db";
 import { pushSubscriptions, sessions, users } from "@/db/schema";
 import { KIND_LABELS, NOTIFY_KINDS, wantsEmail, wantsPush } from "@/lib/notify-prefs";
 import { getTheme } from "@/lib/theme";
+import { getPlatformSettingsCached } from "@/lib/tenant";
 import { getUserTenants } from "@/lib/tenant-core";
 import { ThemeSwitcher } from "@/components/theme-switcher";
 import { requireUser } from "@/lib/auth";
@@ -23,7 +24,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
   const user = await requireUser({ allowPasswordChange: true });
   const emailChanged = (await searchParams)["email-changed"] === "1";
 
-  const [devices, [prefs], pushDevices, theme, memberships] = await Promise.all([
+  const [devices, [prefs], pushDevices, theme, memberships, settings] = await Promise.all([
     db
       .select({ id: sessions.id, label: sessions.deviceLabel, ip: sessions.ip, createdAt: sessions.createdAt, lastSeenAt: sessions.lastSeenAt })
       .from(sessions)
@@ -40,6 +41,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
       .where(eq(pushSubscriptions.userId, user.id)),
     getTheme(),
     getUserTenants(user.id),
+    getPlatformSettingsCached(),
   ]);
   const others = devices.filter((d) => d.id !== user.sessionId);
   const pushAvailable = pushMode() !== "off";
@@ -117,17 +119,33 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
           <ThemeSwitcher current={theme} className="max-w-xs text-sm" />
         </Card>
         <Card className="lg:col-span-2">
-          <h2 id="calendar" className="scroll-mt-4 font-semibold text-slate-900">Workspaces &amp; calendar feeds</h2>
+          <h2 id="calendar" className="scroll-mt-4 font-semibold text-slate-900">
+            {settings.multiTenantEnabled ? "Workspaces & calendar feeds" : "Calendar feed"}
+          </h2>
           <p className="mt-1 mb-4 text-sm text-slate-600">
-            Each workspace has its own private <code className="rounded bg-slate-100 px-1 py-0.5 text-xs">.ics</code> calendar link, so removing access in one lab never breaks another.
+            {settings.multiTenantEnabled ? (
+              <>
+                Each workspace has its own private <code className="rounded bg-slate-100 px-1 py-0.5 text-xs">.ics</code> calendar link, so removing access in one lab never breaks another.
+              </>
+            ) : (
+              <>
+                Subscribe to your private <code className="rounded bg-slate-100 px-1 py-0.5 text-xs">.ics</code> calendar link from Google Calendar, Apple Calendar, or Outlook.
+              </>
+            )}
           </p>
           {memberships.length === 0 ? (
             <EmptyState>
-              You aren&apos;t in any workspace yet.{" "}
-              <Link href="/workspaces/new" className="font-medium text-indigo-600 hover:underline">
-                Create one
-              </Link>
-              .
+              {settings.multiTenantEnabled && settings.allowSelfServeWorkspaces ? (
+                <>
+                  You aren&apos;t in any workspace yet.{" "}
+                  <Link href="/workspaces/new" className="font-medium text-indigo-600 hover:underline">
+                    Create one
+                  </Link>
+                  .
+                </>
+              ) : (
+                "You aren't in a workspace yet."
+              )}
             </EmptyState>
           ) : (
             <ul className="divide-y divide-slate-100">

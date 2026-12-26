@@ -113,7 +113,7 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
     // Stage 2: verify exclude without EC/reason is refused
     await page.goto(tPath(`/reviews/${reviewId}/screening?view=ft`));
     await page.getByRole("button", { name: "Exclude" }).first().click();
-    await expect(page.getByText(/choose an exclusion criterion \(EC\) or write a reason/i)).toBeVisible();
+    await expect(page.getByRole("alert").filter({ hasText: /choose an exclusion criterion \(EC\) or write a reason/i })).toBeVisible();
 
     // Include P001
     await page.getByRole("button", { name: "Include" }).first().click();

@@ -20,6 +20,11 @@ import {
   type Tenant,
   type USER_ROLES,
 } from "@/db/schema";
+import {
+  getPlatformSettings,
+  isTenantEnabledByPlatform,
+  resolvePrimaryTenant,
+} from "./platform-settings";
 
 type Role = (typeof USER_ROLES)[number];
 
@@ -214,6 +219,14 @@ export async function getActiveTenantMemberRole(
 }
 
 export async function getUserTenants(userId: string, database: DbOrTx = db) {
+  const settings = await getPlatformSettings(database);
+  let primaryFilterId: string | null = null;
+  if (!settings.multiTenantEnabled) {
+    const primary = await resolvePrimaryTenant(settings, database);
+    if (!primary) return [];
+    primaryFilterId = primary.id;
+  }
+
   return database
     .select({
       tenant: tenants,
@@ -229,6 +242,7 @@ export async function getUserTenants(userId: string, database: DbOrTx = db) {
         eq(tenantMemberships.userId, userId),
         eq(tenantMemberships.disabled, false),
         eq(tenants.status, "active"),
+        primaryFilterId ? eq(tenants.id, primaryFilterId) : undefined,
       ),
     )
     .orderBy(asc(tenants.name));
@@ -325,45 +339,20 @@ export async function createTenantWithAdmin(
 
 // ---------- Join policies & invites ----------
 
-export type JoinEligibility =
-  | {
-      allowed: false;
-      reason:
-        | "suspended"
-        | "already_member"
-        | "membership_disabled"
-        | "email_unverified"
-        | "invite_required"
-        | "domain_not_allowed";
-    }
-  | {
-      allowed: true;
-      role: Role;
-      tenantInviteId?: string;
-    };
+export type RegistrationPolicyResult =
+  | { allowed: false; reason: "suspended" | "invite_required" | "domain_not_allowed" }
+  | { allowed: true; role: Role; tenantInviteId?: string };
 
-export async function evaluateJoinEligibility(
+export async function evaluateRegistrationPolicy(
   tenant: Tenant,
-  user: { id: string; email: string; emailVerified: boolean },
-  options: { requireVerifiedEmail?: boolean } = {},
+  rawEmail: string,
   database: DbOrTx = db,
-): Promise<JoinEligibility> {
+): Promise<RegistrationPolicyResult> {
   if (tenant.status !== "active") {
     return { allowed: false, reason: "suspended" };
   }
 
-  const existing = await getTenantMembership(tenant.id, user.id, database);
-  if (existing) {
-    return existing.disabled
-      ? { allowed: false, reason: "membership_disabled" }
-      : { allowed: false, reason: "already_member" };
-  }
-
-  if (options.requireVerifiedEmail && !user.emailVerified) {
-    return { allowed: false, reason: "email_unverified" };
-  }
-
-  const email = user.email.trim().toLowerCase();
+  const email = rawEmail.trim().toLowerCase();
   const now = new Date();
 
   const [[tenantInvite], [groupInvite]] = await Promise.all([
@@ -424,6 +413,52 @@ export async function evaluateJoinEligibility(
   };
 }
 
+export type JoinEligibility =
+  | {
+      allowed: false;
+      reason:
+        | "suspended"
+        | "multi_tenant_disabled"
+        | "already_member"
+        | "membership_disabled"
+        | "email_unverified"
+        | "invite_required"
+        | "domain_not_allowed";
+    }
+  | {
+      allowed: true;
+      role: Role;
+      tenantInviteId?: string;
+    };
+
+export async function evaluateJoinEligibility(
+  tenant: Tenant,
+  user: { id: string; email: string; emailVerified: boolean },
+  options: { requireVerifiedEmail?: boolean } = {},
+  database: DbOrTx = db,
+): Promise<JoinEligibility> {
+  if (tenant.status !== "active") {
+    return { allowed: false, reason: "suspended" };
+  }
+
+  if (!(await isTenantEnabledByPlatform(tenant.id, undefined, database))) {
+    return { allowed: false, reason: "multi_tenant_disabled" };
+  }
+
+  const existing = await getTenantMembership(tenant.id, user.id, database);
+  if (existing) {
+    return existing.disabled
+      ? { allowed: false, reason: "membership_disabled" }
+      : { allowed: false, reason: "already_member" };
+  }
+
+  if (options.requireVerifiedEmail && !user.emailVerified) {
+    return { allowed: false, reason: "email_unverified" };
+  }
+
+  return evaluateRegistrationPolicy(tenant, user.email, database);
+}
+
 export async function joinTenant(
   tenant: Tenant,
   user: { id: string; email: string; emailVerified: boolean; name?: string },
@@ -476,7 +511,7 @@ export async function acceptGroupInviteWithTenant(
   database: typeof db = db,
 ): Promise<
   | { ok: true; group: typeof researchGroups.$inferSelect; tenant: Tenant; addedToTenant: boolean }
-  | { ok: false; reason: "not_found" | "email_unverified" | "tenant_suspended" | "membership_disabled" }
+  | { ok: false; reason: "not_found" | "email_unverified" | "tenant_suspended" | "multi_tenant_disabled" | "membership_disabled" }
 > {
   if (opts.requireVerifiedEmail && !user.emailVerified) {
     return { ok: false, reason: "email_unverified" };
@@ -514,6 +549,9 @@ export async function acceptGroupInviteWithTenant(
     }
     if (tenant.status !== "active") {
       return { ok: false, reason: "tenant_suspended" };
+    }
+    if (!(await isTenantEnabledByPlatform(tenant.id, undefined, tx))) {
+      return { ok: false, reason: "multi_tenant_disabled" };
     }
 
     // Check existing tenant membership — NEVER re-enable a disabled membership!

@@ -184,6 +184,26 @@ export async function validateReviewReferenceLink(
   return !!row;
 }
 
+// Verify a linked study belongs to the exact same tenant AND review
+export async function validateReviewStudyLink(
+  tenantId: string,
+  reviewId: string,
+  studyId: string,
+  database: DbOrTx = db,
+): Promise<boolean> {
+  const [row] = await database
+    .select({ id: reviewStudies.id })
+    .from(reviewStudies)
+    .where(
+      and(
+        eq(reviewStudies.id, studyId),
+        eq(reviewStudies.tenantId, tenantId),
+        eq(reviewStudies.reviewId, reviewId),
+      ),
+    );
+  return !!row;
+}
+
 // Allocate sequential paper codes (P001, P002, ...) inside a review
 export async function nextPaperCodes(
   reviewId: string,

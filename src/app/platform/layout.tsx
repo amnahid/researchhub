@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { logout } from "@/app/(auth)/actions";
 import { requireSuperAdmin } from "@/lib/auth";
+import { getPlatformSettingsCached } from "@/lib/tenant";
 import { getTheme } from "@/lib/theme";
 import { Logo } from "@/components/logo";
 import { ServiceWorker } from "@/components/service-worker";
@@ -17,7 +18,7 @@ const PLATFORM_LINKS = [
 
 export default async function PlatformLayout({ children }: LayoutProps<"/platform">) {
   const user = await requireSuperAdmin();
-  const theme = await getTheme();
+  const [theme, settings] = await Promise.all([getTheme(), getPlatformSettingsCached()]);
 
   return (
     <ToastProvider>
@@ -48,8 +49,8 @@ export default async function PlatformLayout({ children }: LayoutProps<"/platfor
               <div className="truncate font-medium text-slate-900">{user.name}</div>
               <div className="truncate text-slate-500">{user.email}</div>
               <div className="flex flex-col gap-1 pt-1">
-                <Link href="/workspaces" className="text-indigo-600 hover:underline">
-                  ← My workspaces
+                <Link href={settings.multiTenantEnabled ? "/workspaces" : "/"} className="text-indigo-600 hover:underline">
+                  {settings.multiTenantEnabled ? "← My workspaces" : "← Back to workspace"}
                 </Link>
                 <Link href="/account" className="text-slate-600 hover:underline">
                   My account

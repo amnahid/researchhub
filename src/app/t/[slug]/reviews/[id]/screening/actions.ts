@@ -45,6 +45,8 @@ function refreshScreening(basePath: string, reviewId: string) {
   revalidatePath(`${basePath}/reviews/${reviewId}`);
   revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
   revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
 }
 
 // Validate exclusion criterion belongs to this review with kind="exclusion"

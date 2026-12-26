@@ -5,7 +5,12 @@ import { getCurrentUser } from "@/lib/auth";
 import { emailEnabled } from "@/lib/config";
 import { tenantLogoUrl } from "@/lib/settings";
 import { evaluateJoinEligibility } from "@/lib/tenant-core";
-import { getTenantBySlugCached } from "@/lib/tenant";
+import {
+  getPlatformSettingsCached,
+  getPrimaryTenantCached,
+  getTenantBySlugCached,
+  isTenantEnabledByPlatform,
+} from "@/lib/tenant";
 import { ActionForm } from "@/components/action-form";
 import { Logo } from "@/components/logo";
 import { SubmitButton } from "@/components/submit-button";
@@ -29,7 +34,9 @@ export default async function JoinWorkspacePage({ params }: PageProps<"/join/[sl
   const tenant = await getTenantBySlugCached(slug);
   if (!tenant) notFound();
 
-  const user = await getCurrentUser();
+  const [user, settings] = await Promise.all([getCurrentUser(), getPlatformSettingsCached()]);
+  const enabledByPlatform = await isTenantEnabledByPlatform(tenant.id, settings);
+  const primary = !enabledByPlatform ? await getPrimaryTenantCached() : null;
   const nextPath = `/join/${tenant.slug}`;
 
   const policyNote =
@@ -40,7 +47,7 @@ export default async function JoinWorkspacePage({ params }: PageProps<"/join/[sl
         : "Open to any ResearchHub account.";
 
   const eligibility =
-    user && tenant.status === "active"
+    user && enabledByPlatform && tenant.status === "active"
       ? await evaluateJoinEligibility(tenant, user, { requireVerifiedEmail: emailEnabled() })
       : null;
 
@@ -54,7 +61,18 @@ export default async function JoinWorkspacePage({ params }: PageProps<"/join/[sl
           <h1 className="text-xl font-semibold text-slate-900">Join {tenant.name}</h1>
           <p className="text-sm text-slate-600">{policyNote}</p>
 
-          {tenant.status !== "active" ? (
+          {!enabledByPlatform ? (
+            <div className="space-y-3">
+              <div role="alert" className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                This workspace is currently unavailable because single-tenant mode is enabled.
+              </div>
+              {primary && (
+                <Link href="/" className={`${primaryLinkClass} w-full`}>
+                  Go to {primary.name} →
+                </Link>
+              )}
+            </div>
+          ) : tenant.status !== "active" ? (
             <div role="alert" className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
               This workspace is currently suspended and isn&apos;t accepting new members.
             </div>

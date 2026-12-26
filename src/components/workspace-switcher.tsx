@@ -12,10 +12,12 @@ export function WorkspaceSwitcher({
   current,
   workspaces,
   isSuperAdmin,
+  allowCreate = true,
 }: {
   current: { slug: string; name: string };
   workspaces: { slug: string; name: string; role: Role }[];
   isSuperAdmin: boolean;
+  allowCreate?: boolean;
 }) {
   const detailsRef = useRef<HTMLDetailsElement>(null);
 
@@ -55,9 +57,11 @@ export function WorkspaceSwitcher({
           <Link href="/workspaces" onClick={close} className="block px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-50 hover:text-slate-900">
             All workspaces
           </Link>
-          <Link href="/workspaces/new" onClick={close} className="block px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-50 hover:text-slate-900">
-            + New workspace
-          </Link>
+          {allowCreate && (
+            <Link href="/workspaces/new" onClick={close} className="block px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-50 hover:text-slate-900">
+              + New workspace
+            </Link>
+          )}
           {isSuperAdmin && (
             <Link href="/platform" onClick={close} className="block px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50">
               Platform admin

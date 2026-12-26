@@ -138,6 +138,6 @@ export async function buildDigest(user: { id: string; email: string; name: strin
         : { label: "Open your workspaces", path: "/workspaces" },
     footer: `You get this ${frequency} summary because of your notification settings.`,
     unsubscribePath: unsubscribePath(user.id, "digest"),
-    tenantName: "ResearchHub",
+    tenantName: !multi && memberships.length === 1 ? memberships[0].tenant.name : "ResearchHub",
   });
 }

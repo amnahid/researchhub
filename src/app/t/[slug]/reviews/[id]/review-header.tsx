@@ -11,7 +11,7 @@ type Props = {
   linkedProject: { id: string; title: string } | null;
   approverName: string | null;
   lockerName: string | null;
-  activeTab: "topic" | "protocol" | "searches" | "screening";
+  activeTab: "topic" | "protocol" | "searches" | "screening" | "studies" | "landscape";
 };
 
 export function ReviewHeader({
@@ -154,6 +154,20 @@ export function ReviewHeader({
           className={tabClass(activeTab === "screening")}
         >
           Screening &amp; PRISMA
+        </Link>
+        <Link
+          href={`${basePath}/reviews/${review.id}/studies`}
+          aria-current={activeTab === "studies" ? "page" : undefined}
+          className={tabClass(activeTab === "studies")}
+        >
+          Studies &amp; Extraction
+        </Link>
+        <Link
+          href={`${basePath}/reviews/${review.id}/landscape`}
+          aria-current={activeTab === "landscape" ? "page" : undefined}
+          className={tabClass(activeTab === "landscape")}
+        >
+          Landscape &amp; Gaps
         </Link>
       </nav>
     </div>

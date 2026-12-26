@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { logout } from "@/app/(auth)/actions";
 import { tenantLogoUrl } from "@/lib/settings";
-import { getTenantBySlugCached, getUserTenants, requireTenantAccess } from "@/lib/tenant";
+import { getPlatformSettingsCached, getTenantBySlugCached, getUserTenants, requireTenantAccess } from "@/lib/tenant";
 import { getTheme, type Theme } from "@/lib/theme";
 import { LiveProvider } from "@/components/live";
 import { Logo } from "@/components/logo";
@@ -44,7 +44,11 @@ export default async function TenantLayout({ children, params }: LayoutProps<"/t
     );
   }
 
-  const [theme, memberships] = await Promise.all([getTheme(), getUserTenants(ctx.user.id)]);
+  const [theme, memberships, settings] = await Promise.all([
+    getTheme(),
+    getUserTenants(ctx.user.id),
+    getPlatformSettingsCached(),
+  ]);
   const workspaces = memberships.map((m) => ({
     slug: m.tenant.slug,
     name: m.tenant.name,
@@ -64,11 +68,23 @@ export default async function TenantLayout({ children, params }: LayoutProps<"/t
                 </Link>
                 <NotificationBell userId={ctx.user.id} tenantId={ctx.tenant.id} tenantSlug={ctx.tenant.slug} />
               </div>
-              <WorkspaceSwitcher
-                current={{ slug: ctx.tenant.slug, name: ctx.tenant.name }}
-                workspaces={workspaces}
-                isSuperAdmin={ctx.user.isSuperAdmin}
-              />
+              {settings.multiTenantEnabled ? (
+                <WorkspaceSwitcher
+                  current={{ slug: ctx.tenant.slug, name: ctx.tenant.name }}
+                  workspaces={workspaces}
+                  isSuperAdmin={ctx.user.isSuperAdmin}
+                  allowCreate={settings.allowSelfServeWorkspaces}
+                />
+              ) : (
+                ctx.user.isSuperAdmin && (
+                  <Link
+                    href="/platform"
+                    className="rounded-md bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+                  >
+                    Platform admin →
+                  </Link>
+                )
+              )}
               <SearchLauncher tenantSlug={ctx.tenant.slug} />
               <NavLinks basePath={ctx.basePath} role={ctx.membership.role} />
 

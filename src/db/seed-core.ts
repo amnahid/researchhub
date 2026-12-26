@@ -9,10 +9,12 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { createClient, type Client } from "@libsql/client";
 import bcrypt from "bcryptjs";
+import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
 import * as s from "./schema";
 import { removeFolder, saveFile } from "../lib/storage";
 import { DEMO_ADMIN_TOTP_SECRET } from "../lib/demo";
+import { templateFieldRows } from "../lib/extraction-templates";
 import { prismaChecklistRows } from "../lib/prisma";
 import { initialChecklistRows } from "../lib/review-templates";
 import { encryptTotpSecret } from "../lib/totp";
@@ -142,6 +144,11 @@ export async function seedDatabase(options: SeedOptions = {}) {
     await tx.delete(s.notifications);
     await tx.delete(s.submissionReferences);
     await tx.delete(s.projectReferences);
+    await tx.delete(s.reviewGapLinks);
+    await tx.delete(s.reviewGaps);
+    await tx.delete(s.reviewExistingReviews);
+    await tx.delete(s.reviewExtractionValues);
+    await tx.delete(s.reviewExtractionFields);
     await tx.delete(s.reviewScreeningVotes);
     await tx.delete(s.reviewStudies);
     await tx.delete(s.reviewSearches);
@@ -171,6 +178,7 @@ export async function seedDatabase(options: SeedOptions = {}) {
     await tx.delete(s.researchGroups);
     await tx.delete(s.tenantInvites);
     await tx.delete(s.tenantMemberships);
+    await tx.delete(s.platformSettings);
     await tx.delete(s.tenants);
     await tx.delete(s.users);
 
@@ -237,6 +245,13 @@ export async function seedDatabase(options: SeedOptions = {}) {
         createdById: bioAdmin.id,
       },
     ]);
+
+    await tx.insert(s.platformSettings).values({
+      id: 1,
+      multiTenantEnabled: true,
+      allowSelfServeWorkspaces: true,
+      primaryTenantId: tenantId,
+    });
 
     await tx.insert(s.tenantMemberships).values([
       // default tenant (original 7 users + dual as researcher)
@@ -605,6 +620,20 @@ export async function seedDatabase(options: SeedOptions = {}) {
           objective: "To systematically characterize and compare localization performance, computational requirements, and deployment evidence of VIO approaches for UAV navigation.",
           intendedContribution: "Synthesizing accuracy, latency, energy, and real-UAV validation reporting consistency across VIO categories.",
           contributionTypes: ["taxonomy", "comparison", "deployment", "evaluation_audit"],
+          extractionTemplate: "uav_vio",
+          existingReviewDimensions: [
+            "UAV-specific?",
+            "Embedded hardware?",
+            "Accuracy comparison?",
+            "Energy analysis?",
+          ],
+          proposedCoverageNote: "2018–2026",
+          proposedDimensionCells: {
+            "UAV-specific?": "Yes",
+            "Embedded hardware?": "Yes",
+            "Accuracy comparison?": "Yes",
+            "Energy analysis?": "Yes",
+          },
           topicApprovedById: kamal.id,
           topicApprovedAt: daysFromNow(-5),
           createdById: arif.id,
@@ -771,7 +800,7 @@ export async function seedDatabase(options: SeedOptions = {}) {
       ])
       .returning();
 
-    const [, uavP2] = await tx
+    const [uavP1, uavP2, , uavP4] = await tx
       .insert(s.reviewStudies)
       .values([
         {
@@ -791,6 +820,15 @@ export async function seedDatabase(options: SeedOptions = {}) {
           finalDecision: "included",
           fullTextStatus: "retrieved",
           rqIds: [uavRq1.id, uavRq2.id],
+          passCompleted: 4,
+          relevance: "high",
+          relevanceReason: "Core monocular optimization baseline validated on real UAV flight.",
+          authorsLimitations: "Scale observability depends on sufficient IMU excitation; loop closure adds compute overhead.",
+          futureWork: "Tightly integrate onboard power telemetry and low-light visual front-ends.",
+          criticalObservation: "Strong accuracy on EuRoC MAV, but power consumption is not measured on embedded flight hardware.",
+          debateEvidence: "Feature-based optimization vs. direct/learning-based estimators under aggressive motion.",
+          potentialGap: "Standardized reporting of energy consumption alongside trajectory accuracy on comparable UAV hardware.",
+          supportingPapersNote: "P004 confirms inconsistent benchmark conditions across VIO comparisons.",
           addedById: arif.id,
         },
         {
@@ -878,6 +916,201 @@ export async function seedDatabase(options: SeedOptions = {}) {
       vote: "include",
       reason: "Directly compares visual-inertial SLAM on aerial datasets.",
     });
+
+    // Phase 3 seeded extraction schema (UAV/VIO 16 columns), values, lineage, existing reviews & gaps
+    const uavFields = await tx
+      .insert(s.reviewExtractionFields)
+      .values(templateFieldRows(tenantId, uavReview.id, "uav_vio"))
+      .returning();
+    const fieldByKey = new Map(uavFields.map((f) => [f.key, f.id]));
+
+    await tx.insert(s.reviewExtractionValues).values([
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP1.id,
+        fieldId: fieldByKey.get("research_objective")!,
+        status: "extracted",
+        value: "Estimate 6-DoF UAV motion in GPS-denied environments using tightly coupled monocular vision and IMU.",
+        sourceLocation: "Section I, p. 1004",
+        updatedById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP1.id,
+        fieldId: fieldByKey.get("method_algorithm")!,
+        status: "extracted",
+        value: "Sliding-window nonlinear optimization VIO with online loop closure",
+        sourceLocation: "Section IV, p. 1007",
+        updatedById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP1.id,
+        fieldId: fieldByKey.get("vio_category")!,
+        status: "extracted",
+        value: "Feature-based",
+        sourceLocation: "Section III, p. 1006",
+        updatedById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP1.id,
+        fieldId: fieldByKey.get("hardware_platform")!,
+        status: "extracted",
+        value: "Intel i7 NUC & DJI Matrice onboard platform",
+        conditionNote: "Onboard real-time flight test",
+        sourceLocation: "Section VI, p. 1011",
+        updatedById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP1.id,
+        fieldId: fieldByKey.get("dataset_environment")!,
+        status: "extracted",
+        value: "EuRoC MAV; indoor & outdoor flights",
+        sourceLocation: "Table II, p. 1012",
+        updatedById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP1.id,
+        fieldId: fieldByKey.get("uav_deployment")!,
+        status: "extracted",
+        value: "Real UAV flight test",
+        sourceLocation: "Section VI-C, p. 1014",
+        updatedById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP1.id,
+        fieldId: fieldByKey.get("localization_accuracy")!,
+        status: "extracted",
+        value: "0.15",
+        unit: "m RMSE",
+        conditionNote: "EuRoC MH_01_easy, Intel i7",
+        sourceLocation: "Table II, p. 1012",
+        isPilot: true,
+        updatedById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP1.id,
+        fieldId: fieldByKey.get("power_consumption")!,
+        status: "nr",
+        sourceLocation: "Checked §VI & Tables I–III — not reported",
+        updatedById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP1.id,
+        fieldId: fieldByKey.get("memory_usage")!,
+        status: "na",
+        sourceLocation: "Memory profiling not evaluated in this benchmark protocol",
+        updatedById: arif.id,
+      },
+    ]);
+
+    // Link P004 citation provenance to P001
+    await tx
+      .update(s.reviewStudies)
+      .set({ seededFromStudyId: uavP1.id })
+      .where(
+        eq(s.reviewStudies.id, uavP4.id),
+      );
+
+    await tx.insert(s.reviewExistingReviews).values([
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        title: "A Comprehensive Survey on Visual-Inertial Odometry for General Robotics",
+        authorsYear: "Huang et al. (2019)",
+        reviewType: "narrative_survey",
+        publicationYear: 2019,
+        coverageStartYear: 2007,
+        coverageEndYear: 2017,
+        databasesSearched: "IEEE Xplore, Google Scholar",
+        criteriaSummary: "Narrative overview without formal eligibility criteria",
+        limitations: "Stops at 2017 and omits UAV-specific energy/embedded constraints.",
+        overlapDecision: "outdated_coverage",
+        matrixCells: {
+          "UAV-specific?": "No",
+          "Embedded hardware?": "No",
+          "Accuracy comparison?": "Yes",
+          "Energy analysis?": "No",
+        },
+        createdById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP4.id,
+        title: "A Benchmark Comparison of Monocular Visual-Inertial Odometry Algorithms for Flying Robots",
+        authorsYear: "Delmerico & Scaramuzza (2018)",
+        reviewType: "systematic_review",
+        publicationYear: 2018,
+        coverageStartYear: 2014,
+        coverageEndYear: 2017,
+        databasesSearched: "IEEE Xplore, ICRA/IROS proceedings",
+        criteriaSummary: "Open-source monocular VIO estimators evaluated on EuRoC",
+        limitations: "Evaluates CPU time and accuracy but omits power/energy measurement.",
+        overlapDecision: "omits_dimension",
+        matrixCells: {
+          "UAV-specific?": "Yes",
+          "Embedded hardware?": "Yes",
+          "Accuracy comparison?": "Yes",
+          "Energy analysis?": "No",
+        },
+        createdById: arif.id,
+      },
+    ]);
+
+    const [gap1, gap2] = await tx
+      .insert(s.reviewGaps)
+      .values([
+        {
+          tenantId,
+          reviewId: uavReview.id,
+          title: "Limited real-UAV power and energy reporting under comparable hardware",
+          cautiousFormulation:
+            "Several VIO studies report trajectory accuracy and CPU timing, while fewer measure actual power/energy consumption on standardized embedded UAV hardware.",
+          debateSignal: "Inconsistent evaluation",
+          previousReviewsChecked: "Huang (2019) and Delmerico (2018) did not synthesize energy consumption.",
+          importanceNote: "Flight endurance directly limits autonomous inspection and rescue missions.",
+          scopeNote: "Directly addressed by RQ3 and RQ4.",
+          status: "verified",
+          createdById: arif.id,
+        },
+        {
+          tenantId,
+          reviewId: uavReview.id,
+          title: "Degradation under aggressive low-light micro-UAV flight",
+          cautiousFormulation:
+            "One examined study notes increased drift under rapid motion and low illumination; further studies should be checked before generalizing.",
+          debateSignal: "Repeated limitations",
+          previousReviewsChecked: "Pending check against recent event-camera VIO surveys.",
+          importanceNote: "Relevant for indoor disaster response.",
+          scopeNote: "Covered under robustness conditions (RQ2).",
+          status: "candidate",
+          createdById: arif.id,
+        },
+      ])
+      .returning();
+
+    await tx.insert(s.reviewGapLinks).values([
+      { tenantId, reviewId: uavReview.id, gapId: gap1.id, studyId: uavP1.id, stance: "supports", note: "Reports accuracy and flight test, but energy is NR." },
+      { tenantId, reviewId: uavReview.id, gapId: gap1.id, studyId: uavP4.id, stance: "supports", note: "Benchmarks latency across embedded boards without energy meters." },
+      { tenantId, reviewId: uavReview.id, gapId: gap1.id, studyId: uavP2.id, stance: "challenges", note: "Check if follow-up evaluations add onboard power benchmarks." },
+      { tenantId, reviewId: uavReview.id, gapId: gap2.id, studyId: uavP1.id, stance: "supports", note: "Notes sensitivity to low-texture and aggressive motion." },
+    ]);
   });
 
   log("\n✅ Done! Sample logins (password for all: password123):");

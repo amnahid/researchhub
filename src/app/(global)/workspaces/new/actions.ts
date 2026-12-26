@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { requireUser } from "@/lib/auth";
 import type { FormState } from "@/lib/form-state";
+import { getPlatformSettings } from "@/lib/platform-settings";
 import { rateLimit } from "@/lib/rate-limit";
 import { logSecurityEvent } from "@/lib/security-log";
 import { createTenantWithAdmin, TenantSlugSchema } from "@/lib/tenant-core";
@@ -18,11 +19,18 @@ const CreateWorkspaceSchema = z.object({
 
 export async function createWorkspace(_prev: FormState, formData: FormData): Promise<FormState> {
   const user = await requireUser();
+  const settings = await getPlatformSettings();
   const values = {
     name: String(formData.get("name") ?? ""),
     slug: String(formData.get("slug") ?? ""),
     description: String(formData.get("description") ?? ""),
   };
+  if (!settings.multiTenantEnabled) {
+    return { message: "Workspace creation is disabled in single-tenant mode.", values };
+  }
+  if (!settings.allowSelfServeWorkspaces) {
+    return { message: "Self-serve workspace creation is disabled by the platform administrator.", values };
+  }
 
   if (!(await verifyTurnstile(formData))) return { message: BOT_CHECK_MESSAGE, values };
 

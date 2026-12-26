@@ -7,11 +7,13 @@ import { ServiceWorker } from "@/components/service-worker";
 import { ThemeSwitcher } from "@/components/theme-switcher";
 import { ToastProvider } from "@/components/toast";
 import { Button } from "@/components/ui";
+import { getPlatformSettingsCached, getPrimaryTenantCached } from "@/lib/tenant";
 import { getTheme } from "@/lib/theme";
 
 export default async function GlobalLayout({ children }: LayoutProps<"/">) {
   const user = await requireUser({ allowPasswordChange: true, allowUnverified: true, allowTwoStepSetup: true });
-  const theme = await getTheme();
+  const [theme, settings] = await Promise.all([getTheme(), getPlatformSettingsCached()]);
+  const primary = !settings.multiTenantEnabled ? await getPrimaryTenantCached() : null;
 
   return (
     <ToastProvider>
@@ -24,9 +26,18 @@ export default async function GlobalLayout({ children }: LayoutProps<"/">) {
                 <Logo withText />
               </Link>
               <nav aria-label="Global navigation" className="flex items-center gap-1 text-sm font-medium">
-                <Link href="/workspaces" className="rounded-md px-3 py-1.5 text-slate-700 hover:bg-slate-100 hover:text-slate-900">
-                  Workspaces
-                </Link>
+                {settings.multiTenantEnabled ? (
+                  <Link href="/workspaces" className="rounded-md px-3 py-1.5 text-slate-700 hover:bg-slate-100 hover:text-slate-900">
+                    Workspaces
+                  </Link>
+                ) : (
+                  <Link
+                    href={primary ? `/t/${primary.slug}/dashboard` : "/"}
+                    className="rounded-md px-3 py-1.5 text-slate-700 hover:bg-slate-100 hover:text-slate-900"
+                  >
+                    Dashboard
+                  </Link>
+                )}
                 <Link href="/account" className="rounded-md px-3 py-1.5 text-slate-700 hover:bg-slate-100 hover:text-slate-900">
                   My account
                 </Link>

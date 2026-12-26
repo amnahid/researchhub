@@ -36,6 +36,7 @@ type StatsModule = typeof import("../../src/lib/stats");
 type LiveModule = typeof import("../../src/lib/live");
 type UploadsModule = typeof import("../../src/lib/uploads");
 type AttachmentsModule = typeof import("../../src/lib/attachments");
+type PlatformSettingsModule = typeof import("../../src/lib/platform-settings");
 
 let db: DbModule["db"];
 let s: SchemaModule;
@@ -54,6 +55,7 @@ let stats: StatsModule;
 let live: LiveModule;
 let uploads: UploadsModule;
 let attachments: AttachmentsModule;
+let ps: PlatformSettingsModule;
 
 async function clearAllTables() {
   await db.delete(s.emailOutbox);
@@ -67,6 +69,11 @@ async function clearAllTables() {
   await db.delete(s.notifications);
   await db.delete(s.submissionReferences);
   await db.delete(s.projectReferences);
+  await db.delete(s.reviewGapLinks);
+  await db.delete(s.reviewGaps);
+  await db.delete(s.reviewExistingReviews);
+  await db.delete(s.reviewExtractionValues);
+  await db.delete(s.reviewExtractionFields);
   await db.delete(s.reviewScreeningVotes);
   await db.delete(s.reviewStudies);
   await db.delete(s.reviewSearches);
@@ -96,6 +103,7 @@ async function clearAllTables() {
   await db.delete(s.researchGroups);
   await db.delete(s.tenantInvites);
   await db.delete(s.tenantMemberships);
+  await db.delete(s.platformSettings);
   await db.delete(s.tenants);
   await db.delete(s.users);
 }
@@ -119,6 +127,7 @@ before(async () => {
   live = await import("../../src/lib/live");
   uploads = await import("../../src/lib/uploads");
   attachments = await import("../../src/lib/attachments");
+  ps = await import("../../src/lib/platform-settings");
 
   await migrate(db, { migrationsFolder: "drizzle" });
 });
@@ -881,6 +890,7 @@ describe("5. Additional DAL helper & edge-case coverage", () => {
   });
 });
 
+
 describe("6. Systematic Literature Review (SLR) multi-tenant DAL isolation", () => {
   before(async () => {
     await clearAllTables();
@@ -998,6 +1008,7 @@ describe("6. Systematic Literature Review (SLR) multi-tenant DAL isolation", () 
     }
   });
 });
+
 
 describe("7. SLR Phase 2 parsers, deduplication, PRISMA 2020, Cohen's kappa & cross-tenant refs", () => {
   it("parses RIS, CSV, and BibTeX (with abstracts), exports RIS, and deduplicates accurately", async () => {
@@ -1177,5 +1188,352 @@ describe("7. SLR Phase 2 parsers, deduplication, PRISMA 2020, Cohen's kappa & cr
     } finally {
       checkClient.close();
     }
+  });
+});
+
+describe("8. SLR Phase 3 extraction templates, cell formatting, gap corroboration, CSV safety & tenant isolation", () => {
+  it("validates templates, slugification, NR/NA cell formatting, gap corroboration & CSV formula escaping", async () => {
+    const extMod = await import("../../src/lib/extraction-templates");
+    const csvMod = await import("../../src/lib/csv");
+
+    assert.deepEqual(
+      extMod.EXTRACTION_TEMPLATES.map((t) => t.id),
+      ["general_cs", "uav_vio", "ml_benchmarks", "iot_security", "blank"],
+    );
+
+    const uav = extMod.getExtractionTemplate("uav_vio");
+    assert.ok(uav);
+    assert.equal(uav.fields.length, 16);
+    assert.equal(uav.fields.filter((f) => f.isStarter).length, 5);
+    assert.equal(uav.fields.filter((f) => f.isComparisonContext).length, 4);
+    assert.equal(extMod.getExtractionTemplate("blank")?.fields.length, 0);
+
+    // Slug collision handling
+    assert.equal(extMod.slugifyFieldKey("Power Usage (W)", []), "power_usage_w");
+    assert.equal(extMod.slugifyFieldKey("Power Usage (W)", ["power_usage_w"]), "power_usage_w_2");
+
+    // Formatting cells honestly (NR / NA / units / conditions / source)
+    assert.equal(extMod.formatExtractionCell(undefined), "");
+    assert.equal(extMod.formatExtractionCell({ status: "empty", value: "ignored" }), "");
+    assert.equal(extMod.formatExtractionCell({ status: "nr", value: "ignored" }), "NR");
+    assert.equal(extMod.formatExtractionCell({ status: "na" }), "NA");
+    assert.equal(
+      extMod.formatExtractionCell({
+        status: "extracted",
+        value: "0.15",
+        unit: "m RMSE",
+        conditionNote: "EuRoC MH_01",
+        sourceLocation: "Table II",
+      }),
+      "0.15 m RMSE [EuRoC MH_01] (Table II)",
+    );
+
+    // Principle #3 corroboration warning
+    assert.deepEqual(extMod.summarizeGapVerification([]), {
+      supportsCount: 0,
+      challengesCount: 0,
+      previousReviewsCount: 0,
+      needsCorroboration: true,
+    });
+    assert.deepEqual(extMod.summarizeGapVerification([{ stance: "supports" }]), {
+      supportsCount: 1,
+      challengesCount: 0,
+      previousReviewsCount: 0,
+      needsCorroboration: true,
+    });
+    assert.deepEqual(
+      extMod.summarizeGapVerification([
+        { stance: "supports" },
+        { stance: "supports" },
+        { stance: "challenges" },
+        { stance: "previous_review" },
+      ]),
+      {
+        supportsCount: 2,
+        challengesCount: 1,
+        previousReviewsCount: 1,
+        needsCorroboration: false,
+      },
+    );
+
+    // Formula-injection neutralization on extraction/gap CSV cells
+    const csv = csvMod.toCsv(
+      ["Paper ID", "Value"],
+      [
+        ["P001", "=SUM(A1:A2)"],
+        ["P002", "+cmd|' /C calc'!A0"],
+        ["P003", "-1+1"],
+        ["P004", "@SUM(1,2)"],
+      ],
+    );
+    assert.ok(csv.startsWith("\uFEFF"));
+    assert.ok(csv.includes('"\'=SUM(A1:A2)"'));
+    assert.ok(csv.includes('"\'+cmd|\' /C calc\'!A0"'));
+    assert.ok(csv.includes('"\'-1+1"'));
+    assert.ok(csv.includes('"\'@SUM(1,2)"'));
+  });
+
+  it("enforces cross-tenant/cross-review study links and updates live fingerprints on Phase 3 writes", async () => {
+    await clearAllTables();
+    await db.insert(s.tenants).values([
+      { id: "p3-t1", slug: "p3-one", name: "P3 One", status: "active" },
+      { id: "p3-t2", slug: "p3-two", name: "P3 Two", status: "active" },
+    ]);
+    await db.insert(s.users).values([
+      { id: "p3-u1", name: "User One", email: "u1@p3.test", passwordHash: "h" },
+      { id: "p3-u2", name: "User Two", email: "u2@p3.test", passwordHash: "h" },
+    ]);
+    await db.insert(s.tenantMemberships).values([
+      { tenantId: "p3-t1", userId: "p3-u1", role: "admin" },
+      { tenantId: "p3-t2", userId: "p3-u2", role: "admin" },
+    ]);
+    await db.insert(s.researchGroups).values([
+      { id: "p3-g1", tenantId: "p3-t1", name: "G1", supervisorId: "p3-u1" },
+      { id: "p3-g2", tenantId: "p3-t2", name: "G2", supervisorId: "p3-u2" },
+    ]);
+    await db.insert(s.libraryReferences).values([
+      { id: "p3-r1", tenantId: "p3-t1", groupId: "p3-g1", citationKey: "r1", title: "Ref 1" },
+      { id: "p3-r2", tenantId: "p3-t1", groupId: "p3-g1", citationKey: "r2", title: "Ref 2" },
+      { id: "p3-r3", tenantId: "p3-t2", groupId: "p3-g2", citationKey: "r3", title: "Ref 3" },
+    ]);
+    await db.insert(s.literatureReviews).values([
+      { id: "p3-rev1", tenantId: "p3-t1", groupId: "p3-g1", title: "R1", topic: "T1", createdById: "p3-u1" },
+      { id: "p3-rev2", tenantId: "p3-t1", groupId: "p3-g1", title: "R2", topic: "T2", createdById: "p3-u1" },
+      { id: "p3-rev3", tenantId: "p3-t2", groupId: "p3-g2", title: "R3", topic: "T3", createdById: "p3-u2" },
+    ]);
+    await db.insert(s.reviewStudies).values([
+      { id: "p3-s1", tenantId: "p3-t1", reviewId: "p3-rev1", referenceId: "p3-r1", paperCode: "P001" },
+      { id: "p3-s2", tenantId: "p3-t1", reviewId: "p3-rev2", referenceId: "p3-r2", paperCode: "P001" },
+      { id: "p3-s3", tenantId: "p3-t2", reviewId: "p3-rev3", referenceId: "p3-r3", paperCode: "P001" },
+    ]);
+
+    // validateReviewStudyLink rejects other reviews in the same tenant AND other tenants
+    assert.equal(await reviews.validateReviewStudyLink("p3-t1", "p3-rev1", "p3-s1"), true);
+    assert.equal(await reviews.validateReviewStudyLink("p3-t1", "p3-rev1", "p3-s2"), false);
+    assert.equal(await reviews.validateReviewStudyLink("p3-t1", "p3-rev1", "p3-s3"), false);
+
+    const scope1 = { tenantId: "p3-t1", tenantSlug: "p3-one", userId: "p3-u1", role: "admin" as const };
+    const scope2 = { tenantId: "p3-t2", tenantSlug: "p3-two", userId: "p3-u2", role: "admin" as const };
+    const fp0 = await live.tenantFingerprints(scope1, ["review:p3-rev1"]);
+    assert.ok(fp0["review:p3-rev1"]);
+    assert.equal((await live.tenantFingerprints(scope2, ["review:p3-rev1"]))["review:p3-rev1"], undefined);
+
+    // Fingerprint changes on extraction value insert
+    await db.insert(s.reviewExtractionFields).values({
+      id: "p3-f1",
+      tenantId: "p3-t1",
+      reviewId: "p3-rev1",
+      key: "method",
+      label: "Method",
+    });
+    await db.insert(s.reviewExtractionValues).values({
+      id: "p3-v1",
+      tenantId: "p3-t1",
+      reviewId: "p3-rev1",
+      studyId: "p3-s1",
+      fieldId: "p3-f1",
+      status: "nr",
+    });
+    const fp1 = await live.tenantFingerprints(scope1, ["review:p3-rev1"]);
+    assert.notEqual(fp1["review:p3-rev1"], fp0["review:p3-rev1"]);
+
+    // Fingerprint changes on gap insert
+    await db.insert(s.reviewGaps).values({
+      id: "p3-gap1",
+      tenantId: "p3-t1",
+      reviewId: "p3-rev1",
+      title: "Gap 1",
+    });
+    const fp2 = await live.tenantFingerprints(scope1, ["review:p3-rev1"]);
+    assert.notEqual(fp2["review:p3-rev1"], fp1["review:p3-rev1"]);
+
+    // Fingerprint changes on existing review insert
+    await db.insert(s.reviewExistingReviews).values({
+      id: "p3-er1",
+      tenantId: "p3-t1",
+      reviewId: "p3-rev1",
+      title: "Survey 1",
+      authorsYear: "Lee (2022)",
+    });
+    const fp3 = await live.tenantFingerprints(scope1, ["review:p3-rev1"]);
+    assert.notEqual(fp3["review:p3-rev1"], fp2["review:p3-rev1"]);
+
+    const checkClient = createClient({ url: TEST_DB_URL, timeout: 5000 });
+    try {
+      const fk = await checkClient.execute("PRAGMA foreign_key_check;");
+      assert.equal(fk.rows.length, 0, `FK violations found: ${JSON.stringify(fk.rows)}`);
+    } finally {
+      checkClient.close();
+    }
+  });
+});
+
+describe("9. Platform tenancy mode toggles (single-tenant & self-serve)", () => {
+  before(async () => {
+    await clearAllTables();
+    await db.insert(s.tenants).values([
+      { id: "t-1", slug: "primary-lab", name: "Primary Lab", status: "active", registrationMode: "open" },
+      { id: "t-2", slug: "second-lab", name: "Second Lab", status: "active", registrationMode: "open" },
+      { id: "t-susp", slug: "susp-lab", name: "Suspended Lab", status: "suspended", registrationMode: "open" },
+    ]);
+    await db.insert(s.users).values([
+      { id: "u-dual", name: "Dual", email: "dual@uni.edu", passwordHash: "h", emailVerifiedAt: new Date() },
+      { id: "u-joiner", name: "Joiner", email: "joiner@other.org", passwordHash: "h", emailVerifiedAt: new Date() },
+      { id: "u-sup", name: "Sup", email: "sup@uni.edu", passwordHash: "h", emailVerifiedAt: new Date() },
+    ]);
+    await db.insert(s.tenantMemberships).values([
+      { tenantId: "t-1", userId: "u-dual", role: "researcher", calendarTokenHash: "cal-t1" },
+      { tenantId: "t-2", userId: "u-dual", role: "supervisor", calendarTokenHash: "cal-t2" },
+    ]);
+  });
+
+  it("falls back to default multi-tenant settings when row id=1 is absent", async () => {
+    const current = await ps.getPlatformSettings(db);
+    assert.deepEqual(current, {
+      multiTenantEnabled: true,
+      allowSelfServeWorkspaces: true,
+      primaryTenantId: "tenant-default",
+    });
+  });
+
+  it("rejects switching to single-tenant mode with a missing or suspended primary tenant", async () => {
+    const missing = await ps.updatePlatformSettings(
+      { multiTenantEnabled: false, allowSelfServeWorkspaces: false, primaryTenantId: "nope" },
+      db,
+    );
+    assert.deepEqual(missing, { ok: false, reason: "invalid_primary_tenant" });
+
+    const suspended = await ps.updatePlatformSettings(
+      { multiTenantEnabled: false, allowSelfServeWorkspaces: false, primaryTenantId: "t-susp" },
+      db,
+    );
+    assert.deepEqual(suspended, { ok: false, reason: "invalid_primary_tenant" });
+
+    const blank = await ps.updatePlatformSettings(
+      { multiTenantEnabled: false, allowSelfServeWorkspaces: false, primaryTenantId: null },
+      db,
+    );
+    assert.deepEqual(blank, { ok: false, reason: "invalid_primary_tenant" });
+  });
+
+  it("scopes tenants, joins, and calendar feeds to the primary workspace in single-tenant mode", async () => {
+    const updated = await ps.updatePlatformSettings(
+      { multiTenantEnabled: false, allowSelfServeWorkspaces: true, primaryTenantId: "t-1" },
+      db,
+    );
+    assert.equal(updated.ok, true);
+
+    assert.equal(await ps.isTenantEnabledByPlatform("t-1", undefined, db), true);
+    assert.equal(await ps.isTenantEnabledByPlatform("t-2", undefined, db), false);
+
+    // getUserTenants filters out secondary workspace
+    const userTenants = await tc.getUserTenants("u-dual", db);
+    assert.deepEqual(
+      userTenants.map((m) => m.tenant.id),
+      ["t-1"],
+    );
+
+    // Joining secondary workspace returns multi_tenant_disabled
+    const t2 = (await tc.getTenantById("t-2", db))!;
+    const elig = await tc.evaluateJoinEligibility(
+      t2,
+      { id: "u-joiner", email: "joiner@other.org", emailVerified: true },
+      {},
+      db,
+    );
+    assert.deepEqual(elig, { allowed: false, reason: "multi_tenant_disabled" });
+
+    // Calendar feed resolves only for primary tenant
+    const cal1 = await calendar.resolveTenantCalendarToken("cal-t1");
+    const cal2 = await calendar.resolveTenantCalendarToken("cal-t2");
+    assert.equal(cal1?.tenantId, "t-1");
+    assert.equal(cal2, null);
+
+    // Re-enabling multi-tenant mode restores secondary workspace immediately
+    const restored = await ps.updatePlatformSettings(
+      { multiTenantEnabled: true, allowSelfServeWorkspaces: true, primaryTenantId: "t-1" },
+      db,
+    );
+    assert.equal(restored.ok, true);
+    assert.equal(await ps.isTenantEnabledByPlatform("t-2", undefined, db), true);
+    assert.deepEqual(
+      (await tc.getUserTenants("u-dual", db)).map((m) => m.tenant.id).sort(),
+      ["t-1", "t-2"],
+    );
+    assert.equal((await calendar.resolveTenantCalendarToken("cal-t2"))?.tenantId, "t-2");
+  });
+
+  it("evaluateRegistrationPolicy enforces open, domains (+group invite override), and invite (+role preservation)", async () => {
+    await db.insert(s.tenants).values([
+      { id: "t-pol-open", slug: "pol-open", name: "Open", status: "active", registrationMode: "open" },
+      {
+        id: "t-pol-dom",
+        slug: "pol-dom",
+        name: "Dom",
+        status: "active",
+        registrationMode: "domains",
+        allowedDomains: ["uni.edu"],
+      },
+      { id: "t-pol-inv", slug: "pol-inv", name: "Inv", status: "active", registrationMode: "invite" },
+    ]);
+
+    const openT = (await tc.getTenantById("t-pol-open", db))!;
+    const domT = (await tc.getTenantById("t-pol-dom", db))!;
+    const invT = (await tc.getTenantById("t-pol-inv", db))!;
+
+    // Open allows anyone as researcher
+    assert.deepEqual(await tc.evaluateRegistrationPolicy(openT, "anyone@example.com", db), {
+      allowed: true,
+      role: "researcher",
+      tenantInviteId: undefined,
+    });
+
+    // Domains blocks external, allows uni.edu, allows external with pending group invite
+    assert.deepEqual(await tc.evaluateRegistrationPolicy(domT, "ext@gmail.com", db), {
+      allowed: false,
+      reason: "domain_not_allowed",
+    });
+    assert.deepEqual(await tc.evaluateRegistrationPolicy(domT, "ok@uni.edu", db), {
+      allowed: true,
+      role: "researcher",
+      tenantInviteId: undefined,
+    });
+    await db.insert(s.researchGroups).values({
+      id: "g-pol-dom",
+      tenantId: domT.id,
+      name: "Dom Group",
+      supervisorId: "u-sup",
+    });
+    await db.insert(s.groupInvites).values({
+      id: "gi-pol-dom",
+      tenantId: domT.id,
+      groupId: "g-pol-dom",
+      email: "ext@gmail.com",
+      invitedById: "u-sup",
+      status: "pending",
+    });
+    assert.deepEqual(await tc.evaluateRegistrationPolicy(domT, "ext@gmail.com", db), {
+      allowed: true,
+      role: "researcher",
+    });
+
+    // Invite-only blocks uninvited, honors direct tenant invite role & ID
+    assert.deepEqual(await tc.evaluateRegistrationPolicy(invT, "stranger@uni.edu", db), {
+      allowed: false,
+      reason: "invite_required",
+    });
+    await db.insert(s.tenantInvites).values({
+      id: "ti-pol-inv",
+      tenantId: invT.id,
+      email: "vip@example.org",
+      role: "supervisor",
+      invitedById: "u-sup",
+      status: "pending",
+    });
+    assert.deepEqual(await tc.evaluateRegistrationPolicy(invT, "vip@example.org", db), {
+      allowed: true,
+      role: "supervisor",
+      tenantInviteId: "ti-pol-inv",
+    });
   });
 });

@@ -57,6 +57,8 @@ function refreshAll(basePath: string, reviewId: string, groupId: string) {
   revalidatePath(`${basePath}/reviews/${reviewId}`);
   revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
   revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
   revalidatePath(`${basePath}/groups/${groupId}/library`);
   revalidatePath(`${basePath}/library`);
 }

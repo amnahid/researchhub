@@ -13,14 +13,30 @@ import { notFound, redirect } from "next/navigation";
 import { gateError, getCurrentUser, requireUser, type CurrentUser, type RequireOptions, type Role } from "./auth";
 import { denyAccess, logSecurityEvent } from "./security-log";
 import {
+  getPlatformSettings,
+  isTenantEnabledByPlatform,
+  resolvePrimaryTenant,
+} from "./platform-settings";
+import {
   extractTenantSlugFromPathname,
   getTenantBySlug,
   getTenantMembership,
+  isActiveTenantMember,
   tenantPath,
   type TenantContext,
 } from "./tenant-core";
 
 export * from "./tenant-core";
+export { getPlatformSettings, isTenantEnabledByPlatform, resolvePrimaryTenant };
+
+export const getPlatformSettingsCached = cache(async () => {
+  return getPlatformSettings();
+});
+
+export const getPrimaryTenantCached = cache(async () => {
+  const settings = await getPlatformSettingsCached();
+  return resolvePrimaryTenant(settings);
+});
 
 export const getTenantBySlugCached = cache(async (slug: string) => {
   return getTenantBySlug(slug);
@@ -40,6 +56,18 @@ export async function requireTenantAccess(
   const user = await requireUser(options);
   const tenant = await getTenantBySlugCached(slug);
   if (!tenant) notFound();
+
+  const settings = await getPlatformSettingsCached();
+  if (!settings.multiTenantEnabled) {
+    const primary = await getPrimaryTenantCached();
+    if (!primary || primary.id !== tenant.id) {
+      if (primary && (await isActiveTenantMember(primary.id, user.id))) {
+        redirect(tenantPath(primary.slug, "/dashboard"));
+      }
+      if (user.isSuperAdmin) redirect("/platform");
+      redirect("/forbidden");
+    }
+  }
 
   const membership = await getTenantMembership(tenant.id, user.id);
   if (!membership || membership.disabled) {
@@ -105,6 +133,9 @@ export async function getTenantApiAccess(
   }
   if (tenant.status !== "active") {
     return { ok: false, response: Response.json({ error: "Workspace is suspended" }, { status: 403 }) };
+  }
+  if (!(await isTenantEnabledByPlatform(tenant.id))) {
+    return { ok: false, response: Response.json({ error: "Multi-tenant mode is disabled" }, { status: 403 }) };
   }
 
   const membership = await getTenantMembership(tenant.id, user.id);

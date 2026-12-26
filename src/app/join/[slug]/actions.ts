@@ -24,6 +24,7 @@ export async function joinWorkspaceAction(formData: FormData): Promise<FormState
     }
     const messages: Record<string, string> = {
       suspended: "This workspace is currently suspended.",
+      multi_tenant_disabled: "This workspace is currently unavailable because single-tenant mode is enabled.",
       membership_disabled: "Your access to this workspace is disabled. Contact its admin.",
       email_unverified: "Verify your email address before joining.",
       invite_required: "This workspace is invite-only.",

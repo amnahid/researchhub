@@ -110,6 +110,36 @@ export const REVIEW_FULL_TEXT_STATUSES = [
 ] as const;
 export const REVIEW_VOTE_CHOICES = ["include", "exclude", "maybe"] as const;
 
+// Phase 3 enums: extraction form, gap analysis & existing-review matrix
+export const EXTRACTION_FIELD_TYPES = [
+  "text",
+  "number_unit",
+  "select",
+  "multi_select",
+  "boolean",
+] as const;
+export const EXTRACTION_VALUE_STATUSES = ["empty", "extracted", "nr", "na"] as const;
+export const STUDY_RELEVANCE_LEVELS = ["high", "medium", "low"] as const;
+export const EXISTING_REVIEW_TYPES = [
+  "systematic_review",
+  "scoping_review",
+  "mapping_study",
+  "narrative_survey",
+  "bibliometric",
+  "other",
+] as const;
+export const OVERLAP_DECISIONS = [
+  "exact_duplicate",
+  "outdated_coverage",
+  "different_question",
+  "excludes_population",
+  "omits_dimension",
+  "ongoing_registered",
+  "narrative_only",
+] as const;
+export const GAP_STATUSES = ["candidate", "verified", "addressed", "out_of_scope"] as const;
+export const GAP_LINK_STANCES = ["supports", "challenges", "previous_review"] as const;
+
 export type ReviewSearchConcept = {
   concept: string;
   synonyms: string[];
@@ -175,6 +205,19 @@ export const tenants = sqliteTable(
   },
   (t) => [index("tenants_status_idx").on(t.status)],
 );
+
+// Singleton platform-wide tenancy configuration (managed on /platform).
+export const platformSettings = sqliteTable("platform_settings", {
+  id: integer("id").primaryKey().default(1),
+  multiTenantEnabled: integer("multi_tenant_enabled", { mode: "boolean" }).notNull().default(true),
+  allowSelfServeWorkspaces: integer("allow_self_serve_workspaces", { mode: "boolean" }).notNull().default(true),
+  primaryTenantId: text("primary_tenant_id").references(() => tenants.id, { onDelete: "set null" }),
+  updatedAt: integer("updated_at", { mode: "timestamp" })
+    .notNull()
+    .$defaultFn(() => new Date())
+    .$onUpdateFn(() => new Date()),
+});
+export type PlatformSettingsRow = typeof platformSettings.$inferSelect;
 
 // Per-tenant membership: one global user can belong to many tenants with different roles
 export const tenantMemberships = sqliteTable(
@@ -718,6 +761,7 @@ export const SECURITY_EVENT_TYPES = [
   "member_disabled",
   "member_enabled",
   "super_admin_changed",
+  "platform_settings_changed",
 ] as const;
 
 // Security log, shown to admins on /admin/security and super-admins on /platform/security.
@@ -956,6 +1000,16 @@ export const literatureReviews = sqliteTable(
     searchStrategyNotes: text("search_strategy_notes"),
     qualityPlan: text("quality_plan"),
     synthesisPlan: text("synthesis_plan"),
+    extractionTemplate: text("extraction_template"),
+    existingReviewDimensions: text("existing_review_dimensions", { mode: "json" })
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    proposedCoverageNote: text("proposed_coverage_note"),
+    proposedDimensionCells: text("proposed_dimension_cells", { mode: "json" })
+      .$type<Record<string, string>>()
+      .notNull()
+      .default({}),
     topicApprovedById: text("topic_approved_by_id").references(() => users.id, { onDelete: "set null" }),
     topicApprovedAt: integer("topic_approved_at", { mode: "timestamp" }),
     protocolLockedAt: integer("protocol_locked_at", { mode: "timestamp" }),
@@ -1102,6 +1156,16 @@ export const reviewStudies = sqliteTable(
     exclusionCriterionId: text("exclusion_criterion_id").references(() => reviewCriteria.id, { onDelete: "set null" }),
     exclusionReason: text("exclusion_reason"),
     rqIds: text("rq_ids", { mode: "json" }).$type<string[]>().notNull().default([]),
+    // Phase 3: progressive 4-pass reading & Sheet 3 per-study gap notes
+    passCompleted: integer("pass_completed").notNull().default(0),
+    relevance: text("relevance", { enum: STUDY_RELEVANCE_LEVELS }),
+    relevanceReason: text("relevance_reason"),
+    authorsLimitations: text("authors_limitations"),
+    futureWork: text("future_work"),
+    criticalObservation: text("critical_observation"),
+    debateEvidence: text("debate_evidence"),
+    potentialGap: text("potential_gap"),
+    supportingPapersNote: text("supporting_papers_note"),
     addedById: text("added_by_id").references(() => users.id, { onDelete: "set null" }),
     createdAt: createdAt(),
     updatedAt: integer("updated_at", { mode: "timestamp" })
@@ -1143,6 +1207,154 @@ export const reviewScreeningVotes = sqliteTable(
   (t) => [
     uniqueIndex("review_screening_votes_unique_idx").on(t.studyId, t.stage, t.reviewerId),
     index("review_screening_votes_tenant_review_idx").on(t.tenantId, t.reviewId, t.stage),
+  ],
+);
+
+// Phase 3: technical data extraction, existing-review matrix & gap verification
+export const reviewExtractionFields = sqliteTable(
+  "review_extraction_fields",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    label: text("label").notNull(),
+    readingPass: integer("reading_pass").notNull().default(2),
+    fieldType: text("field_type", { enum: EXTRACTION_FIELD_TYPES }).notNull().default("text"),
+    options: text("options", { mode: "json" }).$type<string[]>().notNull().default([]),
+    isStarter: integer("is_starter", { mode: "boolean" }).notNull().default(false),
+    isComparisonContext: integer("is_comparison_context", { mode: "boolean" }).notNull().default(false),
+    rqId: text("rq_id").references(() => reviewQuestions.id, { onDelete: "set null" }),
+    position: integer("position").notNull().default(0),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("review_extraction_fields_review_key_idx").on(t.reviewId, t.key),
+    index("review_extraction_fields_tenant_review_idx").on(t.tenantId, t.reviewId, t.position),
+  ],
+);
+
+export const reviewExtractionValues = sqliteTable(
+  "review_extraction_values",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    studyId: text("study_id")
+      .notNull()
+      .references(() => reviewStudies.id, { onDelete: "cascade" }),
+    fieldId: text("field_id")
+      .notNull()
+      .references(() => reviewExtractionFields.id, { onDelete: "cascade" }),
+    status: text("status", { enum: EXTRACTION_VALUE_STATUSES }).notNull().default("empty"),
+    value: text("value"),
+    unit: text("unit"),
+    conditionNote: text("condition_note"),
+    sourceLocation: text("source_location"),
+    isPilot: integer("is_pilot", { mode: "boolean" }).notNull().default(false),
+    updatedById: text("updated_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("review_extraction_values_study_field_idx").on(t.studyId, t.fieldId),
+    index("review_extraction_values_tenant_review_idx").on(t.tenantId, t.reviewId),
+  ],
+);
+
+export const reviewExistingReviews = sqliteTable(
+  "review_existing_reviews",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    studyId: text("study_id").references(() => reviewStudies.id, { onDelete: "set null" }),
+    title: text("title").notNull(),
+    authorsYear: text("authors_year").notNull(),
+    reviewType: text("review_type", { enum: EXISTING_REVIEW_TYPES }).notNull().default("systematic_review"),
+    publicationYear: integer("publication_year"),
+    coverageStartYear: integer("coverage_start_year"),
+    coverageEndYear: integer("coverage_end_year"),
+    databasesSearched: text("databases_searched"),
+    criteriaSummary: text("criteria_summary"),
+    limitations: text("limitations"),
+    overlapDecision: text("overlap_decision", { enum: OVERLAP_DECISIONS }).notNull().default("omits_dimension"),
+    matrixCells: text("matrix_cells", { mode: "json" }).$type<Record<string, string>>().notNull().default({}),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [index("review_existing_reviews_tenant_review_idx").on(t.tenantId, t.reviewId)],
+);
+
+export const reviewGaps = sqliteTable(
+  "review_gaps",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    cautiousFormulation: text("cautious_formulation"),
+    debateSignal: text("debate_signal"),
+    previousReviewsChecked: text("previous_reviews_checked"),
+    importanceNote: text("importance_note"),
+    scopeNote: text("scope_note"),
+    status: text("status", { enum: GAP_STATUSES }).notNull().default("candidate"),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [index("review_gaps_tenant_review_idx").on(t.tenantId, t.reviewId)],
+);
+
+export const reviewGapLinks = sqliteTable(
+  "review_gap_links",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    gapId: text("gap_id")
+      .notNull()
+      .references(() => reviewGaps.id, { onDelete: "cascade" }),
+    studyId: text("study_id")
+      .notNull()
+      .references(() => reviewStudies.id, { onDelete: "cascade" }),
+    stance: text("stance", { enum: GAP_LINK_STANCES }).notNull().default("supports"),
+    note: text("note"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("review_gap_links_unique_idx").on(t.gapId, t.studyId, t.stance),
+    index("review_gap_links_tenant_review_idx").on(t.tenantId, t.reviewId),
   ],
 );
 
@@ -1387,6 +1599,11 @@ export const literatureReviewsRelations = relations(literatureReviews, ({ one, m
   searches: many(reviewSearches),
   studies: many(reviewStudies),
   screeningVotes: many(reviewScreeningVotes),
+  extractionFields: many(reviewExtractionFields),
+  extractionValues: many(reviewExtractionValues),
+  existingReviews: many(reviewExistingReviews),
+  gaps: many(reviewGaps),
+  gapLinks: many(reviewGapLinks),
 }));
 
 export const reviewQuestionsRelations = relations(reviewQuestions, ({ one }) => ({
@@ -1422,6 +1639,9 @@ export const reviewStudiesRelations = relations(reviewStudies, ({ one, many }) =
   exclusionCriterion: one(reviewCriteria, { fields: [reviewStudies.exclusionCriterionId], references: [reviewCriteria.id] }),
   addedBy: one(users, { fields: [reviewStudies.addedById], references: [users.id] }),
   votes: many(reviewScreeningVotes),
+  extractionValues: many(reviewExtractionValues),
+  existingReviews: many(reviewExistingReviews),
+  gapLinks: many(reviewGapLinks),
 }));
 
 export const reviewScreeningVotesRelations = relations(reviewScreeningVotes, ({ one }) => ({
@@ -1430,6 +1650,42 @@ export const reviewScreeningVotesRelations = relations(reviewScreeningVotes, ({ 
   study: one(reviewStudies, { fields: [reviewScreeningVotes.studyId], references: [reviewStudies.id] }),
   reviewer: one(users, { fields: [reviewScreeningVotes.reviewerId], references: [users.id] }),
   criterion: one(reviewCriteria, { fields: [reviewScreeningVotes.criterionId], references: [reviewCriteria.id] }),
+}));
+
+export const reviewExtractionFieldsRelations = relations(reviewExtractionFields, ({ one, many }) => ({
+  tenant: one(tenants, { fields: [reviewExtractionFields.tenantId], references: [tenants.id] }),
+  review: one(literatureReviews, { fields: [reviewExtractionFields.reviewId], references: [literatureReviews.id] }),
+  rq: one(reviewQuestions, { fields: [reviewExtractionFields.rqId], references: [reviewQuestions.id] }),
+  values: many(reviewExtractionValues),
+}));
+
+export const reviewExtractionValuesRelations = relations(reviewExtractionValues, ({ one }) => ({
+  tenant: one(tenants, { fields: [reviewExtractionValues.tenantId], references: [tenants.id] }),
+  review: one(literatureReviews, { fields: [reviewExtractionValues.reviewId], references: [literatureReviews.id] }),
+  study: one(reviewStudies, { fields: [reviewExtractionValues.studyId], references: [reviewStudies.id] }),
+  field: one(reviewExtractionFields, { fields: [reviewExtractionValues.fieldId], references: [reviewExtractionFields.id] }),
+  updatedBy: one(users, { fields: [reviewExtractionValues.updatedById], references: [users.id] }),
+}));
+
+export const reviewExistingReviewsRelations = relations(reviewExistingReviews, ({ one }) => ({
+  tenant: one(tenants, { fields: [reviewExistingReviews.tenantId], references: [tenants.id] }),
+  review: one(literatureReviews, { fields: [reviewExistingReviews.reviewId], references: [literatureReviews.id] }),
+  study: one(reviewStudies, { fields: [reviewExistingReviews.studyId], references: [reviewStudies.id] }),
+  createdBy: one(users, { fields: [reviewExistingReviews.createdById], references: [users.id] }),
+}));
+
+export const reviewGapsRelations = relations(reviewGaps, ({ one, many }) => ({
+  tenant: one(tenants, { fields: [reviewGaps.tenantId], references: [tenants.id] }),
+  review: one(literatureReviews, { fields: [reviewGaps.reviewId], references: [literatureReviews.id] }),
+  createdBy: one(users, { fields: [reviewGaps.createdById], references: [users.id] }),
+  links: many(reviewGapLinks),
+}));
+
+export const reviewGapLinksRelations = relations(reviewGapLinks, ({ one }) => ({
+  tenant: one(tenants, { fields: [reviewGapLinks.tenantId], references: [tenants.id] }),
+  review: one(literatureReviews, { fields: [reviewGapLinks.reviewId], references: [literatureReviews.id] }),
+  gap: one(reviewGaps, { fields: [reviewGapLinks.gapId], references: [reviewGaps.id] }),
+  study: one(reviewStudies, { fields: [reviewGapLinks.studyId], references: [reviewStudies.id] }),
 }));
 
 // Handy TypeScript types, e.g. `User` = one row of the users table
@@ -1451,3 +1707,8 @@ export type ReviewChecklistItem = typeof reviewChecklists.$inferSelect;
 export type ReviewSearch = typeof reviewSearches.$inferSelect;
 export type ReviewStudy = typeof reviewStudies.$inferSelect;
 export type ReviewScreeningVote = typeof reviewScreeningVotes.$inferSelect;
+export type ReviewExtractionField = typeof reviewExtractionFields.$inferSelect;
+export type ReviewExtractionValue = typeof reviewExtractionValues.$inferSelect;
+export type ReviewExistingReview = typeof reviewExistingReviews.$inferSelect;
+export type ReviewGap = typeof reviewGaps.$inferSelect;
+export type ReviewGapLink = typeof reviewGapLinks.$inferSelect;

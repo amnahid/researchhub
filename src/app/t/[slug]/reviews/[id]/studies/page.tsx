@@ -1,0 +1,601 @@
+// =============================================================
+// 3-SHEET PAPER TRACKER & PROGRESSIVE 4-PASS READING
+// (/t/[slug]/reviews/[id]/studies)
+// Implements Guide Part IV (§12–§17, §24):
+//   • Sheet 1: Paper Inventory (+ citation-chasing lineage)
+//   • Sheet 2: Technical Data Extraction (+ templates, NR/NA, Starter mode)
+//   • Sheet 3: Research Gap Analysis
+// =============================================================
+
+import Link from "next/link";
+import { notFound, redirect } from "next/navigation";
+import { and, asc, eq } from "drizzle-orm";
+import { db } from "@/db";
+import {
+  libraryReferences,
+  projects,
+  reviewExtractionFields,
+  reviewExtractionValues,
+  reviewQuestions,
+  reviewStudies,
+  users,
+} from "@/db/schema";
+import {
+  DISCOVERY_METHOD_LABELS,
+  READING_STATUS_LABELS,
+  RELEVANCE_LABELS,
+  formatExtractionCell,
+} from "@/lib/extraction-templates";
+import { getTenantReviewAccess } from "@/lib/reviews";
+import { requireTenantAccess } from "@/lib/tenant";
+import { textParam } from "@/lib/url";
+import { ActionForm } from "@/components/action-form";
+import { Button, Card, EmptyState, FilterLinks, cn } from "@/components/ui";
+import { ReviewHeader } from "../review-header";
+import { deleteExtractionField } from "./actions";
+import {
+  AddExtractionFieldForm,
+  ExtractionTemplateForm,
+  SchemaManagerDetails,
+  StudyFourPassReader,
+} from "./studies-workbench";
+
+export const metadata = { title: "Studies & Extraction" };
+
+export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/reviews/[id]/studies">) {
+  const { slug, id } = await props.params;
+  const ctx = await requireTenantAccess(slug);
+  const access = await getTenantReviewAccess(ctx, id);
+  if (!access) notFound();
+  if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
+
+  const { review, group } = access;
+  const sp = await props.searchParams;
+  const sheetParam = textParam(sp.sheet);
+  const activeSheet = ["inventory", "extraction", "gaps"].includes(sheetParam) ? sheetParam : "inventory";
+  const poolParam = textParam(sp.pool);
+  const activePool = ["all", "included", "formal", "exploratory"].includes(poolParam) ? poolParam : "all";
+  const modeParam = textParam(sp.mode);
+  const isStarterMode = modeParam === "starter";
+  const selectedStudyId = textParam(sp.study);
+
+  const [studies, fields, values, rqs, [linkedProject], [approver], [locker]] = await Promise.all([
+    db
+      .select({
+        id: reviewStudies.id,
+        paperCode: reviewStudies.paperCode,
+        pool: reviewStudies.pool,
+        discoveryMethod: reviewStudies.discoveryMethod,
+        seededFromStudyId: reviewStudies.seededFromStudyId,
+        isReview: reviewStudies.isReview,
+        isFoundational: reviewStudies.isFoundational,
+        isPrimary: reviewStudies.isPrimary,
+        abstract: reviewStudies.abstract,
+        readingStatus: reviewStudies.readingStatus,
+        finalDecision: reviewStudies.finalDecision,
+        passCompleted: reviewStudies.passCompleted,
+        relevance: reviewStudies.relevance,
+        relevanceReason: reviewStudies.relevanceReason,
+        authorsLimitations: reviewStudies.authorsLimitations,
+        futureWork: reviewStudies.futureWork,
+        criticalObservation: reviewStudies.criticalObservation,
+        debateEvidence: reviewStudies.debateEvidence,
+        potentialGap: reviewStudies.potentialGap,
+        supportingPapersNote: reviewStudies.supportingPapersNote,
+        rqIds: reviewStudies.rqIds,
+        title: libraryReferences.title,
+        authors: libraryReferences.authors,
+        year: libraryReferences.year,
+        venue: libraryReferences.venue,
+        doi: libraryReferences.doi,
+      })
+      .from(reviewStudies)
+      .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+      .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)))
+      .orderBy(asc(reviewStudies.paperCode)),
+    db
+      .select()
+      .from(reviewExtractionFields)
+      .where(and(eq(reviewExtractionFields.tenantId, ctx.tenant.id), eq(reviewExtractionFields.reviewId, review.id)))
+      .orderBy(asc(reviewExtractionFields.position)),
+    db
+      .select()
+      .from(reviewExtractionValues)
+      .where(and(eq(reviewExtractionValues.tenantId, ctx.tenant.id), eq(reviewExtractionValues.reviewId, review.id))),
+    db
+      .select()
+      .from(reviewQuestions)
+      .where(eq(reviewQuestions.reviewId, review.id))
+      .orderBy(asc(reviewQuestions.position)),
+    review.projectId
+      ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
+      : Promise.resolve([]),
+    review.topicApprovedById
+      ? db.select({ name: users.name }).from(users).where(eq(users.id, review.topicApprovedById))
+      : Promise.resolve([]),
+    review.protocolLockedById
+      ? db.select({ name: users.name }).from(users).where(eq(users.id, review.protocolLockedById))
+      : Promise.resolve([]),
+  ]);
+
+  const codeById = new Map(studies.map((s) => [s.id, s.paperCode]));
+  const valueMap = new Map(values.map((v) => [`${v.studyId}:${v.fieldId}`, v]));
+  const rqById = new Map(rqs.map((q) => [q.id, q.code]));
+
+  const filteredStudies = studies.filter((s) => {
+    if (activePool === "included") return s.pool === "formal" && s.finalDecision === "included";
+    if (activePool === "formal") return s.pool === "formal";
+    if (activePool === "exploratory") return s.pool === "exploratory";
+    return true;
+  });
+
+  const visibleFields = isStarterMode ? fields.filter((f) => f.isStarter) : fields;
+  const selectedStudy = selectedStudyId ? studies.find((s) => s.id === selectedStudyId) ?? null : null;
+
+  const baseStudiesUrl = `${ctx.basePath}/reviews/${review.id}/studies`;
+  const buildHref = (overrides: { sheet?: string; pool?: string; mode?: string; study?: string | null }) => {
+    const q = new URLSearchParams();
+    q.set("sheet", overrides.sheet ?? activeSheet);
+    if ((overrides.pool ?? activePool) !== "all") q.set("pool", overrides.pool ?? activePool);
+    if ((overrides.mode ?? (isStarterMode ? "starter" : "full")) === "starter") q.set("mode", "starter");
+    const st = overrides.study === undefined ? selectedStudyId : (overrides.study ?? "");
+    if (st) q.set("study", st);
+    return `${baseStudiesUrl}?${q.toString()}`;
+  };
+
+  const csvFormat =
+    activeSheet === "extraction"
+      ? "csv-extraction"
+      : activeSheet === "gaps"
+        ? "csv-gaps"
+        : "csv-inventory";
+  const csvHref = `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=${csvFormat}&pool=${activePool}${activeSheet === "extraction" && isStarterMode ? "&starter=1" : ""}`;
+
+  return (
+    <>
+      <ReviewHeader
+        basePath={ctx.basePath}
+        review={review}
+        group={group}
+        linkedProject={linkedProject ?? null}
+        approverName={approver?.name ?? null}
+        lockerName={locker?.name ?? null}
+        activeTab="studies"
+      />
+
+      <div className="space-y-5">
+        {/* Toolbar: Sheet selector, Pool filter, Starter toggle, CSV export */}
+        <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+          <FilterLinks
+            label="Tracker sheets"
+            items={[
+              { href: buildHref({ sheet: "inventory", study: null }), label: `Sheet 1: Paper Inventory (${filteredStudies.length})`, active: activeSheet === "inventory" },
+              { href: buildHref({ sheet: "extraction", study: null }), label: `Sheet 2: Technical Extraction`, active: activeSheet === "extraction" },
+              { href: buildHref({ sheet: "gaps", study: null }), label: `Sheet 3: Research Gap Analysis`, active: activeSheet === "gaps" },
+            ]}
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href={csvHref}
+              download
+              className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              Export CSV
+            </a>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+          <FilterLinks
+            label="Pool filter"
+            items={[
+              { href: buildHref({ pool: "all" }), label: `All (${studies.length})`, active: activePool === "all" },
+              {
+                href: buildHref({ pool: "included" }),
+                label: `Included (${studies.filter((s) => s.pool === "formal" && s.finalDecision === "included").length})`,
+                active: activePool === "included",
+              },
+              {
+                href: buildHref({ pool: "formal" }),
+                label: `Formal (${studies.filter((s) => s.pool === "formal").length})`,
+                active: activePool === "formal",
+              },
+              {
+                href: buildHref({ pool: "exploratory" }),
+                label: `Exploratory (${studies.filter((s) => s.pool === "exploratory").length})`,
+                active: activePool === "exploratory",
+              },
+            ]}
+          />
+          {activeSheet === "extraction" && (
+            <div className="flex items-center gap-1 rounded-md border border-slate-200 bg-surface p-0.5 text-xs">
+              <Link
+                href={buildHref({ mode: "full" })}
+                className={cn(
+                  "rounded px-2.5 py-1 font-medium",
+                  !isStarterMode ? "bg-indigo-50 text-indigo-700" : "text-slate-600 hover:text-slate-900",
+                )}
+              >
+                Full schema ({fields.length})
+              </Link>
+              <Link
+                href={buildHref({ mode: "starter" })}
+                className={cn(
+                  "rounded px-2.5 py-1 font-medium",
+                  isStarterMode ? "bg-indigo-50 text-indigo-700" : "text-slate-600 hover:text-slate-900",
+                )}
+              >
+                Starter mode ({fields.filter((f) => f.isStarter).length})
+              </Link>
+            </div>
+          )}
+        </div>
+
+        {/* Progressive 4-Pass Reading & Extraction Drawer (inline when ?study= selected) */}
+        {selectedStudy && (
+          <StudyFourPassReader
+            key={selectedStudy.id}
+            tenantSlug={ctx.tenant.slug}
+            reviewId={review.id}
+            closeHref={buildHref({ study: null })}
+            study={selectedStudy}
+            otherStudies={studies
+              .filter((s) => s.id !== selectedStudy.id)
+              .map((s) => ({ id: s.id, paperCode: s.paperCode, title: s.title }))}
+            researchQuestions={rqs.map((q) => ({ id: q.id, code: q.code, question: q.question }))}
+            fields={fields}
+            values={values
+              .filter((v) => v.studyId === selectedStudy.id)
+              .map((v) => ({
+                fieldId: v.fieldId,
+                status: v.status,
+                value: v.value,
+                unit: v.unit,
+                conditionNote: v.conditionNote,
+                sourceLocation: v.sourceLocation,
+                isPilot: v.isPilot,
+              }))}
+          />
+        )}
+
+        {/* Extraction Schema Manager on Sheet 2 */}
+        {activeSheet === "extraction" && (
+          <SchemaManagerDetails fieldCount={fields.length} initialOpen={fields.length === 0}>
+            <ExtractionTemplateForm
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              currentTemplate={review.extractionTemplate}
+            />
+            <AddExtractionFieldForm
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              researchQuestions={rqs.map((q) => ({ id: q.id, code: q.code, question: q.question }))}
+            />
+            {fields.length > 0 && (
+              <div className="border-t border-slate-200 pt-3">
+                <h3 className="mb-2 text-xs font-semibold tracking-wide text-slate-500 uppercase">
+                  Active columns
+                </h3>
+                <ul className="flex flex-wrap gap-2">
+                  {fields.map((f) => (
+                    <li
+                      key={f.id}
+                      className="flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 py-1 pr-1.5 pl-2.5 text-xs text-slate-700"
+                    >
+                      <span className="font-medium">{f.label}</span>
+                      <span className="text-[10px] text-slate-500">P{f.readingPass}</span>
+                      {f.isStarter && (
+                        <span className="rounded bg-emerald-100 px-1 text-[10px] text-emerald-800">S</span>
+                      )}
+                      <ActionForm action={deleteExtractionField} success="Field removed">
+                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                        <input type="hidden" name="reviewId" value={review.id} />
+                        <input type="hidden" name="fieldId" value={f.id} />
+                        <Button
+                          type="submit"
+                          variant="ghost"
+                          aria-label={`Remove field ${f.label}`}
+                          className="size-5 rounded-full p-0 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                        >
+                          ×
+                        </Button>
+                      </ActionForm>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </SchemaManagerDetails>
+        )}
+
+        {/* ---------- Sheet 1: Paper Inventory ---------- */}
+        {activeSheet === "inventory" && (
+          <Card className="overflow-x-auto p-0">
+            {filteredStudies.length === 0 ? (
+              <div className="p-6">
+                <EmptyState>
+                  No studies match this filter. Import papers on{" "}
+                  <Link href={`${ctx.basePath}/reviews/${review.id}/searches`} className="text-indigo-600 underline">
+                    Searches &amp; Import
+                  </Link>
+                  .
+                </EmptyState>
+              </div>
+            ) : (
+              <table className="w-full min-w-[820px] divide-y divide-slate-200 text-left text-xs">
+                <thead className="bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2.5 font-semibold">Paper ID</th>
+                    <th className="px-3 py-2.5 font-semibold">Title &amp; Venue</th>
+                    <th className="px-3 py-2.5 font-semibold">Year</th>
+                    <th className="px-3 py-2.5 font-semibold">Types</th>
+                    <th className="px-3 py-2.5 font-semibold">Pool &amp; Provenance</th>
+                    <th className="px-3 py-2.5 font-semibold">Reading</th>
+                    <th className="px-3 py-2.5 font-semibold">Pass</th>
+                    <th className="px-3 py-2.5 font-semibold">Decision</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-surface">
+                  {filteredStudies.map((s) => (
+                    <tr key={s.id} className={selectedStudyId === s.id ? "bg-indigo-50/40" : "hover:bg-slate-50/60"}>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <code className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700">
+                          {s.paperCode}
+                        </code>
+                      </td>
+                      <td className="max-w-xs px-3 py-2.5">
+                        <div className="font-medium text-slate-900">{s.title}</div>
+                        <div className="mt-0.5 text-slate-500">
+                          {[s.authors, s.venue].filter(Boolean).join(" · ")}
+                        </div>
+                        {s.rqIds.length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {s.rqIds.map((qid) =>
+                              rqById.has(qid) ? (
+                                <span key={qid} className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                                  {rqById.get(qid)}
+                                </span>
+                              ) : null,
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap text-slate-700">{s.year ?? "—"}</td>
+                      <td className="px-3 py-2.5">
+                        <div className="flex flex-wrap gap-1">
+                          {s.isPrimary && (
+                            <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
+                              Primary
+                            </span>
+                          )}
+                          {s.isReview && (
+                            <span className="rounded bg-purple-50 px-1.5 py-0.5 text-[10px] font-medium text-purple-700">
+                              Review
+                            </span>
+                          )}
+                          {s.isFoundational && (
+                            <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                              Foundational
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 text-slate-600">
+                        <div className="capitalize">{s.pool}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {DISCOVERY_METHOD_LABELS[s.discoveryMethod] ?? s.discoveryMethod}
+                        </div>
+                        {s.seededFromStudyId && codeById.has(s.seededFromStudyId) && (
+                          <div className="mt-0.5 text-[11px] font-medium text-indigo-700">
+                            Seeded from {codeById.get(s.seededFromStudyId)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap text-slate-700">
+                        {READING_STATUS_LABELS[s.readingStatus] ?? s.readingStatus}
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
+                          {s.passCompleted}/4
+                        </span>
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap capitalize text-slate-600">
+                        {s.finalDecision.replace(/_/g, " ")}
+                      </td>
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <Link
+                          href={buildHref({ study: s.id })}
+                          className="font-medium text-indigo-600 hover:text-indigo-700"
+                        >
+                          4-Pass Read
+                        </Link>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </Card>
+        )}
+
+        {/* ---------- Sheet 2: Technical Data Extraction ---------- */}
+        {activeSheet === "extraction" && (
+          <div className="space-y-3">
+            {isStarterMode && (
+              <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                <strong>Starter mode (§17):</strong> Showing core starter fields only so you can map your first 10 papers
+                quickly without extracting every metric prematurely.
+              </div>
+            )}
+            <Card className="overflow-x-auto p-0">
+              {filteredStudies.length === 0 ? (
+                <div className="p-6">
+                  <EmptyState>No studies match this filter.</EmptyState>
+                </div>
+              ) : visibleFields.length === 0 ? (
+                <div className="p-6">
+                  <EmptyState>
+                    {isStarterMode
+                      ? "No fields are flagged as Starter yet. Switch to Full schema or flag fields as Starter."
+                      : "Apply a domain extraction template or add a custom field above to start extracting data."}
+                  </EmptyState>
+                </div>
+              ) : (
+                <table className="w-full min-w-[780px] divide-y divide-slate-200 text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600">
+                    <tr>
+                      <th className="sticky left-0 z-10 bg-slate-50 px-3 py-2.5 font-semibold">Paper ID</th>
+                      <th className="min-w-44 px-3 py-2.5 font-semibold">Title</th>
+                      <th className="px-3 py-2.5 font-semibold">Year</th>
+                      {visibleFields.map((f) => (
+                        <th key={f.id} className="min-w-36 px-3 py-2.5 font-semibold">
+                          <div>{f.label}</div>
+                          <div className="mt-0.5 flex gap-1 text-[10px] font-normal text-slate-500">
+                            <span>Pass {f.readingPass}</span>
+                            {f.isComparisonContext && <span className="text-amber-700">· Context</span>}
+                          </div>
+                        </th>
+                      ))}
+                      <th className="px-3 py-2.5 font-semibold text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 bg-surface">
+                    {filteredStudies.map((s) => (
+                      <tr key={s.id} className={selectedStudyId === s.id ? "bg-indigo-50/40" : "hover:bg-slate-50/60"}>
+                        <td className="sticky left-0 z-10 bg-inherit px-3 py-2.5 whitespace-nowrap">
+                          <code className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700">
+                            {s.paperCode}
+                          </code>
+                        </td>
+                        <td className="max-w-xs px-3 py-2.5 font-medium text-slate-900">{s.title}</td>
+                        <td className="px-3 py-2.5 whitespace-nowrap text-slate-600">{s.year ?? "—"}</td>
+                        {visibleFields.map((f) => {
+                          const cell = valueMap.get(`${s.id}:${f.id}`);
+                          const text = formatExtractionCell(cell);
+                          return (
+                            <td key={f.id} className="max-w-52 px-3 py-2.5 align-top text-slate-700">
+                              {cell?.status === "nr" ? (
+                                <span
+                                  title={cell.sourceLocation ?? "Not Reported"}
+                                  className="inline-flex rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800"
+                                >
+                                  NR
+                                </span>
+                              ) : cell?.status === "na" ? (
+                                <span
+                                  title={cell.sourceLocation ?? "Not Applicable"}
+                                  className="inline-flex rounded bg-slate-200 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700"
+                                >
+                                  NA
+                                </span>
+                              ) : text ? (
+                                <div className="space-y-0.5">
+                                  <div className="break-words">{text}</div>
+                                  {cell?.isPilot && (
+                                    <span className="inline-flex rounded bg-indigo-50 px-1 py-0.5 text-[10px] font-medium text-indigo-700">
+                                      Pilot
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-slate-300">—</span>
+                              )}
+                            </td>
+                          );
+                        })}
+                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                          <Link
+                            href={buildHref({ study: s.id })}
+                            className="font-medium text-indigo-600 hover:text-indigo-700"
+                          >
+                            Extract
+                          </Link>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </Card>
+          </div>
+        )}
+
+        {/* ---------- Sheet 3: Research Gap Analysis ---------- */}
+        {activeSheet === "gaps" && (
+          <Card className="overflow-x-auto p-0">
+            {filteredStudies.length === 0 ? (
+              <div className="p-6">
+                <EmptyState>No studies match this filter.</EmptyState>
+              </div>
+            ) : (
+              <table className="w-full min-w-[920px] divide-y divide-slate-200 text-left text-xs">
+                <thead className="bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2.5 font-semibold">Paper ID</th>
+                    <th className="min-w-40 px-3 py-2.5 font-semibold">Title</th>
+                    <th className="min-w-40 px-3 py-2.5 font-semibold">Authors&apos; Limitations</th>
+                    <th className="min-w-36 px-3 py-2.5 font-semibold">Future Work</th>
+                    <th className="min-w-40 px-3 py-2.5 font-semibold">Critical Observation</th>
+                    <th className="min-w-36 px-3 py-2.5 font-semibold">Debate Evidence</th>
+                    <th className="min-w-40 px-3 py-2.5 font-semibold">Potential Gap</th>
+                    <th className="min-w-32 px-3 py-2.5 font-semibold">Supporting Papers</th>
+                    <th className="px-3 py-2.5 font-semibold">Relevance</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-surface">
+                  {filteredStudies.map((s) => (
+                    <tr key={s.id} className={selectedStudyId === s.id ? "bg-indigo-50/40" : "hover:bg-slate-50/60"}>
+                      <td className="px-3 py-2.5 align-top whitespace-nowrap">
+                        <code className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700">
+                          {s.paperCode}
+                        </code>
+                      </td>
+                      <td className="px-3 py-2.5 align-top font-medium text-slate-900">{s.title}</td>
+                      <td className="px-3 py-2.5 align-top text-slate-700">{s.authorsLimitations || <span className="text-slate-300">—</span>}</td>
+                      <td className="px-3 py-2.5 align-top text-slate-700">{s.futureWork || <span className="text-slate-300">—</span>}</td>
+                      <td className="px-3 py-2.5 align-top text-slate-700">{s.criticalObservation || <span className="text-slate-300">—</span>}</td>
+                      <td className="px-3 py-2.5 align-top text-slate-700">{s.debateEvidence || <span className="text-slate-300">—</span>}</td>
+                      <td className="px-3 py-2.5 align-top text-slate-700">{s.potentialGap || <span className="text-slate-300">—</span>}</td>
+                      <td className="px-3 py-2.5 align-top text-slate-700">{s.supportingPapersNote || <span className="text-slate-300">—</span>}</td>
+                      <td className="px-3 py-2.5 align-top whitespace-nowrap">
+                        {s.relevance ? (
+                          <div>
+                            <span
+                              className={cn(
+                                "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                                s.relevance === "high" && "bg-emerald-50 text-emerald-800",
+                                s.relevance === "medium" && "bg-amber-50 text-amber-800",
+                                s.relevance === "low" && "bg-slate-100 text-slate-600",
+                              )}
+                            >
+                              {RELEVANCE_LABELS[s.relevance]}
+                            </span>
+                            {s.relevanceReason && (
+                              <div className="mt-1 max-w-36 text-[11px] text-slate-500">{s.relevanceReason}</div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-300">—</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 align-top text-right whitespace-nowrap">
+                        <Link
+                          href={buildHref({ study: s.id })}
+                          className="font-medium text-indigo-600 hover:text-indigo-700"
+                        >
+                          Edit notes
+                        </Link>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </Card>
+        )}
+      </div>
+    </>
+  );
+}

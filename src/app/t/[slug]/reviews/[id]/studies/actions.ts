@@ -1,0 +1,474 @@
+// =============================================================
+// 3-SHEET PAPER TRACKER & TECHNICAL EXTRACTION ACTIONS (Phase 3)
+// All actions verify tenant membership, review access, and
+// cross-tenant / cross-review foreign keys on the server.
+// =============================================================
+
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { notFound } from "next/navigation";
+import { and, eq, inArray, max } from "drizzle-orm";
+import { z } from "zod";
+import { db } from "@/db";
+import {
+  EXTRACTION_FIELD_TYPES,
+  EXTRACTION_VALUE_STATUSES,
+  REVIEW_DISCOVERY_METHODS,
+  REVIEW_READING_STATUSES,
+  STUDY_RELEVANCE_LEVELS,
+  literatureReviews,
+  reviewExtractionFields,
+  reviewExtractionValues,
+  reviewQuestions,
+  reviewStudies,
+} from "@/db/schema";
+import { logActivity } from "@/lib/activity";
+import {
+  EXTRACTION_TEMPLATES,
+  getExtractionTemplate,
+  slugifyFieldKey,
+  templateFieldRows,
+} from "@/lib/extraction-templates";
+import type { FormState } from "@/lib/form-state";
+import { getTenantReviewAccess, validateReviewStudyLink } from "@/lib/reviews";
+import { denyAccess } from "@/lib/security-log";
+import { requireTenantAccess } from "@/lib/tenant";
+
+async function loadReview(formData: FormData) {
+  const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
+  const access = await getTenantReviewAccess(ctx, String(formData.get("reviewId") ?? ""));
+  if (!access) notFound();
+  if (!access.canView) return denyAccess(ctx.user, "access review studies", ctx.tenant.id);
+  return { ctx, access };
+}
+
+function refreshTracker(basePath: string, reviewId: string) {
+  revalidatePath(`${basePath}/reviews/${reviewId}`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
+}
+
+// ---------------- APPLY EXTRACTION TEMPLATE ----------------
+
+const TEMPLATE_IDS = EXTRACTION_TEMPLATES.map((t) => t.id) as [string, ...string[]];
+
+export async function applyExtractionTemplate(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+
+  const parsed = z.enum(TEMPLATE_IDS).safeParse(String(formData.get("templateId") ?? ""));
+  if (!parsed.success) return { message: "Choose a valid extraction template." };
+  const tpl = getExtractionTemplate(parsed.data);
+  if (!tpl) return { message: "Extraction template not found." };
+
+  const rows = templateFieldRows(ctx.tenant.id, review.id, tpl.id);
+
+  await db.transaction(async (tx) => {
+    if (rows.length > 0) {
+      await tx.insert(reviewExtractionFields).values(rows).onConflictDoNothing();
+    }
+    await tx
+      .update(literatureReviews)
+      .set({ extractionTemplate: tpl.id, updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `applied extraction template "${tpl.name}"`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshTracker(ctx.basePath, review.id);
+  return {
+    success:
+      rows.length > 0
+        ? `Applied "${tpl.name}" (${rows.length} fields; existing fields preserved).`
+        : `Switched template to "${tpl.name}".`,
+  };
+}
+
+// ---------------- ADD / DELETE CUSTOM EXTRACTION FIELD ----------------
+
+const AddFieldSchema = z.object({
+  label: z.string().trim().min(2, "Field label must be at least 2 characters.").max(100),
+  readingPass: z.coerce.number().int().min(1).max(4),
+  fieldType: z.enum(EXTRACTION_FIELD_TYPES),
+  optionsRaw: z.string().trim().max(1000),
+  rqId: z.string().max(100),
+  isStarter: z.boolean(),
+  isComparisonContext: z.boolean(),
+});
+
+export async function addExtractionField(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+
+  const parsed = AddFieldSchema.safeParse({
+    label: String(formData.get("label") ?? ""),
+    readingPass: formData.get("readingPass") ?? 2,
+    fieldType: String(formData.get("fieldType") ?? "text"),
+    optionsRaw: String(formData.get("optionsRaw") ?? ""),
+    rqId: String(formData.get("rqId") ?? ""),
+    isStarter: formData.get("isStarter") === "1",
+    isComparisonContext: formData.get("isComparisonContext") === "1",
+  });
+  if (!parsed.success) {
+    return {
+      message: "Please fix the field details.",
+      errors: z.flattenError(parsed.error).fieldErrors,
+    };
+  }
+  const d = parsed.data;
+
+  const options =
+    d.fieldType === "select" || d.fieldType === "multi_select"
+      ? [...new Set(d.optionsRaw.split(",").map((s) => s.trim()).filter(Boolean))].slice(0, 30)
+      : [];
+  if ((d.fieldType === "select" || d.fieldType === "multi_select") && options.length === 0) {
+    return { message: "Add at least one comma-separated option for select / multi-select fields." };
+  }
+
+  let rqId: string | null = null;
+  if (d.rqId) {
+    const [rq] = await db
+      .select({ id: reviewQuestions.id })
+      .from(reviewQuestions)
+      .where(and(eq(reviewQuestions.id, d.rqId), eq(reviewQuestions.reviewId, review.id)));
+    if (!rq) return { message: "Selected research question does not belong to this review." };
+    rqId = rq.id;
+  }
+
+  const existing = await db
+    .select({ key: reviewExtractionFields.key })
+    .from(reviewExtractionFields)
+    .where(and(eq(reviewExtractionFields.tenantId, ctx.tenant.id), eq(reviewExtractionFields.reviewId, review.id)));
+  const [posRow] = await db
+    .select({ maxPos: max(reviewExtractionFields.position) })
+    .from(reviewExtractionFields)
+    .where(and(eq(reviewExtractionFields.tenantId, ctx.tenant.id), eq(reviewExtractionFields.reviewId, review.id)));
+
+  const key = slugifyFieldKey(d.label, existing.map((e) => e.key));
+
+  await db.transaction(async (tx) => {
+    await tx.insert(reviewExtractionFields).values({
+      tenantId: ctx.tenant.id,
+      reviewId: review.id,
+      key,
+      label: d.label,
+      readingPass: d.readingPass,
+      fieldType: d.fieldType,
+      options,
+      isStarter: d.isStarter,
+      isComparisonContext: d.isComparisonContext,
+      rqId,
+      position: (posRow?.maxPos ?? -1) + 1,
+    });
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `added extraction field "${d.label}"`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshTracker(ctx.basePath, review.id);
+  return { success: `Added field "${d.label}"` };
+}
+
+export async function deleteExtractionField(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const fieldId = String(formData.get("fieldId") ?? "");
+
+  const [deleted] = await db
+    .delete(reviewExtractionFields)
+    .where(
+      and(
+        eq(reviewExtractionFields.id, fieldId),
+        eq(reviewExtractionFields.tenantId, ctx.tenant.id),
+        eq(reviewExtractionFields.reviewId, review.id),
+      ),
+    )
+    .returning({ label: reviewExtractionFields.label });
+  if (!deleted) return { message: "Extraction field not found." };
+
+  await db
+    .update(literatureReviews)
+    .set({ updatedAt: new Date() })
+    .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+
+  refreshTracker(ctx.basePath, review.id);
+  return { success: `Removed field "${deleted.label}"` };
+}
+
+// ---------------- UPDATE STUDY READING, PROVENANCE & SHEET 3 GAPS ----------------
+
+const StudyMetaSchema = z.object({
+  studyId: z.string().min(1).max(100),
+  readingStatus: z.enum(REVIEW_READING_STATUSES),
+  passCompleted: z.coerce.number().int().min(0).max(4),
+  discoveryMethod: z.enum(REVIEW_DISCOVERY_METHODS),
+  seededFromStudyId: z.string().max(100),
+  relevance: z.enum(["", ...STUDY_RELEVANCE_LEVELS]),
+  relevanceReason: z.string().trim().max(500),
+  authorsLimitations: z.string().trim().max(4000),
+  futureWork: z.string().trim().max(4000),
+  criticalObservation: z.string().trim().max(4000),
+  debateEvidence: z.string().trim().max(4000),
+  potentialGap: z.string().trim().max(4000),
+  supportingPapersNote: z.string().trim().max(2000),
+});
+
+export async function updateStudyReadingAndGaps(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+
+  const parsed = StudyMetaSchema.safeParse({
+    studyId: String(formData.get("studyId") ?? ""),
+    readingStatus: String(formData.get("readingStatus") ?? "not_screened"),
+    passCompleted: formData.get("passCompleted") ?? 0,
+    discoveryMethod: String(formData.get("discoveryMethod") ?? "database"),
+    seededFromStudyId: String(formData.get("seededFromStudyId") ?? ""),
+    relevance: String(formData.get("relevance") ?? ""),
+    relevanceReason: String(formData.get("relevanceReason") ?? ""),
+    authorsLimitations: String(formData.get("authorsLimitations") ?? ""),
+    futureWork: String(formData.get("futureWork") ?? ""),
+    criticalObservation: String(formData.get("criticalObservation") ?? ""),
+    debateEvidence: String(formData.get("debateEvidence") ?? ""),
+    potentialGap: String(formData.get("potentialGap") ?? ""),
+    supportingPapersNote: String(formData.get("supportingPapersNote") ?? ""),
+  });
+  if (!parsed.success) {
+    return {
+      message: "Please check the study reading fields.",
+      errors: z.flattenError(parsed.error).fieldErrors,
+    };
+  }
+  const d = parsed.data;
+
+  const [study] = await db
+    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+    .from(reviewStudies)
+    .where(
+      and(
+        eq(reviewStudies.id, d.studyId),
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+        eq(reviewStudies.reviewId, review.id),
+      ),
+    );
+  if (!study) return { message: "Study not found in this review." };
+
+  let seededFromStudyId: string | null = null;
+  if (d.seededFromStudyId) {
+    if (d.seededFromStudyId === study.id) {
+      return { message: "A study cannot be seeded from itself." };
+    }
+    const validSeed = await validateReviewStudyLink(ctx.tenant.id, review.id, d.seededFromStudyId);
+    if (!validSeed) return { message: "Selected parent paper does not belong to this review." };
+    seededFromStudyId = d.seededFromStudyId;
+  }
+
+  const submittedRqs = formData.getAll("rqIds").map((v) => String(v).slice(0, 100));
+  let validRqIds: string[] = [];
+  if (submittedRqs.length > 0) {
+    const allowedRqs = await db
+      .select({ id: reviewQuestions.id })
+      .from(reviewQuestions)
+      .where(eq(reviewQuestions.reviewId, review.id));
+    const allowedSet = new Set(allowedRqs.map((r) => r.id));
+    validRqIds = [...new Set(submittedRqs.filter((id) => allowedSet.has(id)))];
+  }
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(reviewStudies)
+      .set({
+        readingStatus: d.readingStatus,
+        passCompleted: d.passCompleted,
+        discoveryMethod: d.discoveryMethod,
+        seededFromStudyId,
+        relevance: d.relevance === "" ? null : d.relevance,
+        relevanceReason: d.relevanceReason || null,
+        authorsLimitations: d.authorsLimitations || null,
+        futureWork: d.futureWork || null,
+        criticalObservation: d.criticalObservation || null,
+        debateEvidence: d.debateEvidence || null,
+        potentialGap: d.potentialGap || null,
+        supportingPapersNote: d.supportingPapersNote || null,
+        rqIds: validRqIds,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(reviewStudies.id, study.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+          eq(reviewStudies.reviewId, review.id),
+        ),
+      );
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated reading & gap notes for ${study.paperCode} (pass ${d.passCompleted}/4)`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshTracker(ctx.basePath, review.id);
+  return { success: `Saved reading & gap notes for ${study.paperCode}` };
+}
+
+// ---------------- SAVE STUDY TECHNICAL EXTRACTION BATCH (SHEET 2) ----------------
+
+export async function saveStudyExtractionBatch(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const studyId = String(formData.get("studyId") ?? "");
+
+  const [study] = await db
+    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+    .from(reviewStudies)
+    .where(
+      and(
+        eq(reviewStudies.id, studyId),
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+        eq(reviewStudies.reviewId, review.id),
+      ),
+    );
+  if (!study) return { message: "Study not found in this review." };
+
+  const submittedFieldIds = [...new Set(formData.getAll("fieldIds").map((v) => String(v).slice(0, 100)).filter(Boolean))];
+  if (submittedFieldIds.length === 0) {
+    return { message: "No extraction fields submitted." };
+  }
+
+  const validFields = await db
+    .select({ id: reviewExtractionFields.id, fieldType: reviewExtractionFields.fieldType })
+    .from(reviewExtractionFields)
+    .where(
+      and(
+        eq(reviewExtractionFields.tenantId, ctx.tenant.id),
+        eq(reviewExtractionFields.reviewId, review.id),
+        inArray(reviewExtractionFields.id, submittedFieldIds),
+      ),
+    );
+  if (validFields.length === 0) {
+    return { message: "No valid extraction fields found for this review." };
+  }
+
+  const statusSchema = z.enum(EXTRACTION_VALUE_STATUSES);
+
+  const upserts = validFields.map((field) => {
+    const rawStatus = String(formData.get(`status__${field.id}`) ?? "empty");
+    const statusParsed = statusSchema.safeParse(rawStatus);
+    let status = statusParsed.success ? statusParsed.data : "empty";
+
+    const rawValues =
+      field.fieldType === "multi_select"
+        ? formData
+            .getAll(`value__${field.id}`)
+            .map((v) => String(v).trim())
+            .filter(Boolean)
+            .join("; ")
+        : String(formData.get(`value__${field.id}`) ?? "").trim();
+
+    const value = rawValues.slice(0, 4000);
+    const unit = String(formData.get(`unit__${field.id}`) ?? "").trim().slice(0, 100);
+    const conditionNote = String(formData.get(`condition__${field.id}`) ?? "").trim().slice(0, 500);
+    const sourceLocation = String(formData.get(`source__${field.id}`) ?? "").trim().slice(0, 200);
+    const isPilot = formData.get(`pilot__${field.id}`) === "1";
+
+    // Honesty semantics (§14 & Principle #9): NR/NA/empty never keep stale extracted values/units
+    if (status === "extracted" && !value) {
+      status = "empty";
+    }
+    const storeValue = status === "extracted" ? value || null : null;
+    const storeUnit = status === "extracted" ? unit || null : null;
+    const storeCondition = status === "extracted" ? conditionNote || null : null;
+    const storeSource = status === "empty" ? null : sourceLocation || null;
+
+    return {
+      tenantId: ctx.tenant.id,
+      reviewId: review.id,
+      studyId: study.id,
+      fieldId: field.id,
+      status,
+      value: storeValue,
+      unit: storeUnit,
+      conditionNote: storeCondition,
+      sourceLocation: storeSource,
+      isPilot,
+      updatedById: ctx.user.id,
+      updatedAt: new Date(),
+    };
+  });
+
+  await db.transaction(async (tx) => {
+    for (const row of upserts) {
+      await tx
+        .insert(reviewExtractionValues)
+        .values(row)
+        .onConflictDoUpdate({
+          target: [reviewExtractionValues.studyId, reviewExtractionValues.fieldId],
+          set: {
+            status: row.status,
+            value: row.value,
+            unit: row.unit,
+            conditionNote: row.conditionNote,
+            sourceLocation: row.sourceLocation,
+            isPilot: row.isPilot,
+            updatedById: row.updatedById,
+            updatedAt: row.updatedAt,
+          },
+        });
+    }
+    await tx
+      .update(reviewStudies)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated extraction data for ${study.paperCode} (${upserts.length} fields)`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshTracker(ctx.basePath, review.id);
+  return { success: `Saved extraction data for ${study.paperCode}` };
+}

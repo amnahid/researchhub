@@ -40,6 +40,7 @@ const TYPE_LABEL: Record<(typeof SECURITY_EVENT_TYPES)[number], string> = {
   member_disabled: "Member disabled",
   member_enabled: "Member enabled",
   super_admin_changed: "Super-admin changed",
+  platform_settings_changed: "Platform settings",
 };
 
 const TYPE_STYLE: Partial<Record<(typeof SECURITY_EVENT_TYPES)[number], string>> = {

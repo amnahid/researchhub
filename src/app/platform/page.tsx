@@ -1,13 +1,15 @@
-import { count, eq } from "drizzle-orm";
+import { asc, count, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { projects, researchGroups, submissions, tenants, users } from "@/db/schema";
 import { requireSuperAdmin } from "@/lib/auth";
 import { emailMode } from "@/lib/config";
+import { getPlatformSettingsCached } from "@/lib/tenant";
 import { ActionForm } from "@/components/action-form";
 import { SetupChecklist } from "@/components/setup-checklist";
 import { SubmitButton } from "@/components/submit-button";
 import { Card, PageHeader } from "@/components/ui";
 import { sendPlatformTestEmail } from "./actions";
+import { TenantModeForm } from "./tenant-mode-form";
 
 export const metadata = { title: "Platform overview" };
 
@@ -23,6 +25,8 @@ export default async function PlatformOverviewPage() {
     [totalGroups],
     [totalProjects],
     [totalSubmissions],
+    settings,
+    activeTenantList,
   ] = await Promise.all([
     db.select({ n: count() }).from(tenants),
     db.select({ n: count() }).from(tenants).where(eq(tenants.status, "active")),
@@ -32,6 +36,12 @@ export default async function PlatformOverviewPage() {
     db.select({ n: count() }).from(researchGroups),
     db.select({ n: count() }).from(projects),
     db.select({ n: count() }).from(submissions),
+    getPlatformSettingsCached(),
+    db
+      .select({ id: tenants.id, slug: tenants.slug, name: tenants.name })
+      .from(tenants)
+      .where(eq(tenants.status, "active"))
+      .orderBy(asc(tenants.name)),
   ]);
 
   const stats: [string, number, string?][] = [
@@ -60,6 +70,13 @@ export default async function PlatformOverviewPage() {
       </div>
 
       <div className="mt-6 max-w-2xl space-y-6">
+        <Card>
+          <h2 className="mb-1 font-semibold text-slate-900">Tenancy &amp; workspace mode</h2>
+          <p className="mb-4 text-sm text-slate-600">
+            Toggle between multi-tenant and single-tenant operation, or control whether users can create new workspaces.
+          </p>
+          <TenantModeForm settings={settings} activeTenants={activeTenantList} />
+        </Card>
         <SetupChecklist />
         <Card>
           <h2 className="font-semibold text-slate-900">Send test email</h2>

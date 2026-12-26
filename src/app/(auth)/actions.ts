@@ -10,7 +10,16 @@ import { redirect } from "next/navigation";
 import { and, count, eq, gte, isNull, lt, min, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { emailTokens, loginAttempts, recoveryCodes, sessions, users } from "@/db/schema";
+import {
+  activityLogs,
+  emailTokens,
+  loginAttempts,
+  recoveryCodes,
+  sessions,
+  tenantInvites,
+  tenantMemberships,
+  users,
+} from "@/db/schema";
 import { sendNoticeLater, sendResetEmailLater, sendVerificationEmail } from "@/lib/account-emails";
 import { totpAvailable } from "@/lib/config";
 import { startSession } from "@/lib/devices";
@@ -19,9 +28,11 @@ import { createPendingLogin, deletePendingLogin, deleteSession, getPendingLogin,
 import type { FormState } from "@/lib/form-state";
 import { NewPasswordSchema, checkPassword, fakePasswordCheck, hashPassword } from "@/lib/passwords";
 import { leakedPasswordError } from "@/lib/password-checks";
+import { getPlatformSettings, resolvePrimaryTenant } from "@/lib/platform-settings";
 import { rateLimit } from "@/lib/rate-limit";
 import { getClientIp } from "@/lib/request-info";
 import { logSecurityEvent } from "@/lib/security-log";
+import { evaluateRegistrationPolicy } from "@/lib/tenant-core";
 import { checkTotp, decryptTotpSecret, hashRecoveryCode, looksLikeRecoveryCode } from "@/lib/totp";
 import { BOT_CHECK_MESSAGE, verifyTurnstile } from "@/lib/turnstile";
 import { safeLocalPath } from "@/lib/url";
@@ -252,24 +263,72 @@ export async function register(_prev: FormState, formData: FormData): Promise<Fo
   const leaked = await leakedPasswordError(password, email);
   if (leaked) return { errors: { password: [leaked] }, values };
 
-  // Global registration creates a platform account; workspace join rules
-  // (open / domains / invite) are enforced at /join/<slug>.
+  // In single-tenant mode, enforce the primary workspace's registration policy
+  // right at /register and auto-join newly created users in the same transaction.
+  // In multi-tenant mode, global registration creates a platform account and
+  // workspace join rules (open / domains / invite) are enforced at /join/<slug>.
+  const settings = await getPlatformSettings();
+  const primary = !settings.multiTenantEnabled ? await resolvePrimaryTenant(settings) : null;
+  const policy = primary ? await evaluateRegistrationPolicy(primary, email) : null;
+
   const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, email));
   if (existing) {
     return { errors: { email: ["An account with this email already exists"] }, values };
   }
 
+  if (primary && policy && !policy.allowed) {
+    const reason =
+      policy.reason === "domain_not_allowed"
+        ? `Registration is limited to ${primary.allowedDomains.map((d) => `@${d}`).join(", ")} emails`
+        : policy.reason === "invite_required"
+          ? "Registration is by invitation only"
+          : "Registration is currently unavailable";
+    return { errors: { email: [reason] }, values };
+  }
+
   const passwordHash = await hashPassword(password);
-  const [created] = await db
-    .insert(users)
-    .values({
-      name,
-      email,
-      passwordHash,
-      designation: designation || null,
-    })
-    .onConflictDoNothing({ target: users.email })
-    .returning({ id: users.id, sessionVersion: users.sessionVersion });
+  const created = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .insert(users)
+      .values({
+        name,
+        email,
+        passwordHash,
+        designation: designation || null,
+      })
+      .onConflictDoNothing({ target: users.email })
+      .returning({ id: users.id, sessionVersion: users.sessionVersion });
+    if (!row) return null;
+
+    if (primary && policy?.allowed) {
+      await tx
+        .insert(tenantMemberships)
+        .values({
+          tenantId: primary.id,
+          userId: row.id,
+          role: policy.role,
+          designation: designation || null,
+        })
+        .onConflictDoNothing({ target: [tenantMemberships.tenantId, tenantMemberships.userId] });
+
+      if (policy.tenantInviteId) {
+        await tx
+          .update(tenantInvites)
+          .set({ status: "accepted" })
+          .where(eq(tenantInvites.id, policy.tenantInviteId));
+      }
+
+      await tx.insert(activityLogs).values({
+        tenantId: primary.id,
+        actorId: row.id,
+        action: `joined workspace ${primary.name}`,
+        entityType: "tenant",
+        entityId: primary.id,
+      });
+    }
+
+    return row;
+  });
   if (!created) return { errors: { email: ["An account with this email already exists"] }, values };
 
   await startSession({ id: created.id, email, sessionVersion: created.sessionVersion });

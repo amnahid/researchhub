@@ -244,11 +244,15 @@ test.describe("platform super-admin and tenant-admin boundaries", () => {
     await resRow.getByLabel("Role for Nadia Chowdhury").selectOption("supervisor");
     await resRow.getByRole("button", { name: "Save" }).click();
     await expect(toast(page, "success")).toBeVisible();
-    const [m] = await dbQuery(
-      "select role from tenant_memberships where tenant_id = 'tenant-bio-lab' and user_id = ?",
-      [userId("bio-res")],
-    );
-    expect(m.role).toBe("supervisor");
+    await expect
+      .poll(async () => {
+        const [m] = await dbQuery(
+          "select role from tenant_memberships where tenant_id = 'tenant-bio-lab' and user_id = ?",
+          [userId("bio-res")],
+        );
+        return m?.role;
+      })
+      .toBe("supervisor");
 
     // Per-tenant disable & re-enable
     page.once("dialog", (d) => d.accept());
@@ -393,5 +397,174 @@ test.describe("per-tenant calendar feeds", () => {
     // bio-lab feed is revoked (404), default feed remains active (200)
     expect((await page.request.get(bioUrl)).status()).toBe(404);
     expect((await page.request.get(defaultUrl)).status()).toBe(200);
+  });
+});
+
+test.describe("platform tenancy toggles", () => {
+  test("disabling self-serve workspace creation blocks regular users while super-admin can still provision", async ({
+    page,
+    browser,
+  }) => {
+    await login(page, "admin@lab.test");
+    await page.goto("/platform");
+    await page.getByLabel(/Allow self-serve workspace creation/).uncheck();
+    await page.getByRole("button", { name: "Save tenancy settings" }).click();
+    await expect(toast(page, "success")).toBeVisible();
+
+    // Regular user (arif) sees no Create workspace button / sidebar link and gets /forbidden on /workspaces/new
+    const userCtx = await browser.newContext({ baseURL: WORKER_ORIGIN });
+    const userPage = await userCtx.newPage();
+    await login(userPage, "arif@lab.test");
+    await userPage.goto("/workspaces");
+    await expect(userPage.getByRole("link", { name: /Create workspace/i })).toHaveCount(0);
+    await userPage.goto("/t/default/dashboard");
+    await userPage.locator("details summary", { hasText: "Workspace: ResearchHub" }).click();
+    await expect(userPage.locator('aside a[href="/workspaces/new"]')).toHaveCount(0);
+    await userPage.goto("/workspaces/new");
+    await expect(userPage).toHaveURL(/\/forbidden$/);
+    await userCtx.close();
+
+    // Super-admin can still create a tenant in /platform/tenants
+    await page.goto("/platform/tenants");
+    const slug = unique("adminlab").replace(/[^a-z0-9-]/g, "").slice(0, 40);
+    await page.getByLabel("Workspace name").fill("Admin Provisioned Lab");
+    await page.getByLabel("Workspace URL").fill(slug);
+    await page.getByRole("button", { name: "Create workspace" }).click();
+    await expect(toast(page, "success")).toBeVisible();
+    await expect(page.getByText("Admin Provisioned Lab", { exact: true })).toBeVisible();
+  });
+
+  test("single-tenant mode pauses secondary workspaces, enforces classic /register, protects primary, and restores cleanly", async ({
+    page,
+    browser,
+  }) => {
+    test.setTimeout(60_000);
+    // 0. Create per-tenant .ics calendar feeds for dual@lab.test BEFORE toggling single-tenant mode
+    const dualCtx = await browser.newContext({ baseURL: WORKER_ORIGIN });
+    const dualPage = await dualCtx.newPage();
+    await login(dualPage, "dual@lab.test");
+    await dualPage.goto("/t/default/calendar");
+    await dualPage.getByRole("button", { name: "Make my calendar link" }).click();
+    const defaultCalUrl = await dualPage.getByLabel(/Your calendar link/).inputValue();
+    await dualPage.goto("/t/bio-lab/calendar");
+    await dualPage.getByRole("button", { name: "Make my calendar link" }).click();
+    const bioCalUrl = await dualPage.getByLabel(/Your calendar link/).inputValue();
+
+    // 1. Super-admin switches to Single-tenant mode (primary = default)
+    await login(page, "admin@lab.test");
+    await page.goto("/platform");
+    await page.getByLabel("Primary workspace", { exact: true }).selectOption("tenant-default");
+    await page.getByRole("radio", { name: /Single-tenant mode/ }).check();
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "Save tenancy settings" }).click();
+    await expect(toast(page, "success")).toBeVisible();
+
+    // platform_settings_changed logged on /platform/security
+    await page.goto("/platform/security?type=platform_settings_changed");
+    await expect(page.getByText("Platform settings").first()).toBeVisible();
+
+    // 2. Super-admin still sees "Platform admin →" link in primary workspace sidebar and can open /platform
+    await page.goto("/t/default/dashboard");
+    await expect(page.locator("details summary", { hasText: "Workspace:" })).toHaveCount(0);
+    await expect(page.locator('aside a[href="/platform"]')).toBeVisible();
+
+    // 3. On /platform/tenants, default is Primary / Protected while primary; bio-lab is Paused (single-tenant)
+    await page.goto("/platform/tenants");
+    await expect(page.getByRole("status").getByText(/Single-tenant mode is active/)).toBeVisible();
+    const defaultRow = page.getByRole("row", { name: /ResearchHub/ });
+    await expect(defaultRow.getByText("Primary", { exact: true })).toBeVisible();
+    await expect(defaultRow.getByText("Protected while primary")).toBeVisible();
+    await expect(defaultRow.getByRole("button", { name: "Suspend" })).toHaveCount(0);
+    const bioRow = page.getByRole("row", { name: /BioAI Lab/ });
+    await expect(bioRow.getByText("Paused (single-tenant)")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Create a workspace" })).toHaveCount(0);
+
+    // 4. dual@lab.test: bio-lab redirects to /t/default/dashboard; API 403; /join/bio-lab unavailable; bio .ics 404 vs default 200
+    await dualPage.goto("/t/bio-lab/dashboard");
+    await expect(dualPage).toHaveURL(/\/t\/default\/dashboard$/);
+    expect((await dualPage.request.get("/api/t/bio-lab/search?q=Protein")).status()).toBe(403);
+    await dualPage.goto("/join/bio-lab");
+    await expect(dualPage.getByText(/currently unavailable because single-tenant mode is enabled/i)).toBeVisible();
+    await dualCtx.close();
+
+    const anonCtx = await browser.newContext({ baseURL: WORKER_ORIGIN });
+    const anonPage = await anonCtx.newPage();
+    expect((await anonPage.request.get(bioCalUrl)).status()).toBe(404);
+    expect((await anonPage.request.get(defaultCalUrl)).status()).toBe(200);
+    await anonCtx.close();
+
+    // 5. bio-only user is blocked from bio-lab and redirected to /forbidden
+    const bioOnlyCtx = await browser.newContext({ baseURL: WORKER_ORIGIN });
+    const bioOnlyPage = await bioOnlyCtx.newPage();
+    await login(bioOnlyPage, "bio-res@bio.test", undefined, /\/join\/default$/);
+    await bioOnlyPage.goto("/t/bio-lab/dashboard");
+    await expect(bioOnlyPage).toHaveURL(/\/forbidden$/);
+    await bioOnlyCtx.close();
+
+    // 6. Regular primary member sees no workspace switcher, and /workspaces redirects straight to /t/default/dashboard
+    const arifCtx = await browser.newContext({ baseURL: WORKER_ORIGIN });
+    const arifPage = await arifCtx.newPage();
+    await login(arifPage, "arif@lab.test");
+    await expect(arifPage).toHaveURL(/\/t\/default\/dashboard$/);
+    await expect(arifPage.locator("details summary", { hasText: "Workspace:" })).toHaveCount(0);
+    await arifPage.goto("/workspaces");
+    await expect(arifPage).toHaveURL(/\/t\/default\/dashboard$/);
+    await arifCtx.close();
+
+    // 7. Classic /register enforces primary workspace's registrationMode
+    //    a) domains = ["uni.edu"] -> @gmail.com refused at /register with 0 users created
+    await page.goto("/t/default/admin/settings");
+    await page.getByRole("radio", { name: /Restricted to email domains/ }).check();
+    await page.getByLabel("Allowed email domains").fill("uni.edu");
+    await page.getByRole("button", { name: /Save settings/i }).click();
+    await expect(toast(page, "success")).toBeVisible();
+
+    const regCtx = await browser.newContext({ baseURL: WORKER_ORIGIN });
+    const regPage = await regCtx.newPage();
+    const blockedEmail = `${unique("blocked")}@gmail.com`;
+    await regPage.goto("/register");
+    await regPage.getByLabel("Full name").fill("Blocked User");
+    await regPage.getByLabel("Email").fill(blockedEmail);
+    await regPage.getByLabel("Password", { exact: true }).fill("longpass123");
+    await regPage.getByLabel("Confirm password").fill("longpass123");
+    await regPage.getByRole("button", { name: "Create account" }).click();
+    await expect(regPage.getByText(/Registration is limited to @uni\.edu emails/)).toBeVisible();
+    const blockedRows = await dbQuery("select id from users where email = ?", [blockedEmail]);
+    expect(blockedRows).toHaveLength(0);
+
+    //    b) open -> new user registers, verifies email, and lands straight on /t/default/dashboard?verified=1
+    await page.goto("/t/default/admin/settings");
+    await page.getByRole("radio", { name: /^Open\b/ }).check();
+    await page.getByRole("button", { name: /Save settings/i }).click();
+    await expect(toast(page, "success")).toBeVisible();
+
+    const openEmail = `${unique("classic")}@example.org`;
+    await registerAndVerify(regPage, openEmail);
+    await regPage.goto("/?verified=1");
+    await expect(regPage).toHaveURL(/\/t\/default\/dashboard\?verified=1$/);
+    const [newUser] = await dbQuery("select id from users where email = ?", [openEmail]);
+    const [newMembership] = await dbQuery(
+      "select role, disabled from tenant_memberships where tenant_id = 'tenant-default' and user_id = ?",
+      [String(newUser.id)],
+    );
+    expect(newMembership).toMatchObject({ role: "researcher", disabled: 0 });
+    await regCtx.close();
+
+    // 8. Re-enabling Multi-tenant mode restores bio-lab pages, APIs, workspace switcher, and .ics feed immediately
+    await page.goto("/platform");
+    await page.getByRole("radio", { name: /Multi-tenant mode/ }).check();
+    await page.getByRole("button", { name: "Save tenancy settings" }).click();
+    await expect(toast(page, "success")).toBeVisible();
+
+    const restoredCtx = await browser.newContext({ baseURL: WORKER_ORIGIN });
+    const restoredPage = await restoredCtx.newPage();
+    await login(restoredPage, "dual@lab.test");
+    await expect(restoredPage).toHaveURL(/\/workspaces$/);
+    await restoredPage.goto("/t/bio-lab/dashboard");
+    await expect(restoredPage).toHaveURL(/\/t\/bio-lab\/dashboard$/);
+    await expect(restoredPage.locator("details summary", { hasText: "Workspace: BioAI Lab" })).toBeVisible();
+    expect((await restoredPage.request.get("/api/t/bio-lab/search?q=Protein")).status()).toBe(200);
+    expect((await restoredPage.request.get(bioCalUrl)).status()).toBe(200);
+    await restoredCtx.close();
   });
 });

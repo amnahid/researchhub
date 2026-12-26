@@ -1,10 +1,58 @@
 "use server";
 
+import { revalidatePath } from "next/cache";
 import { requireSuperAdmin } from "@/lib/auth";
 import { emailMode } from "@/lib/config";
 import { renderEmail, sendEmail } from "@/lib/email";
 import type { FormState } from "@/lib/form-state";
+import { getPlatformSettings, updatePlatformSettings } from "@/lib/platform-settings";
 import { rateLimit } from "@/lib/rate-limit";
+import { logSecurityEvent } from "@/lib/security-log";
+
+export async function savePlatformSettings(_prev: FormState, formData: FormData): Promise<FormState> {
+  const admin = await requireSuperAdmin();
+  const limit = await rateLimit("settings", `platform:${admin.id}`, admin.id);
+  if (!limit.ok) return { message: limit.message };
+
+  const multiTenantEnabled = String(formData.get("multiTenantEnabled") ?? "") === "true";
+  const allowSelfServeWorkspaces = String(formData.get("allowSelfServeWorkspaces") ?? "") === "true";
+  const rawPrimary = String(formData.get("primaryTenantId") ?? "").trim();
+  const primaryTenantId = rawPrimary || null;
+
+  const old = await getPlatformSettings();
+  const res = await updatePlatformSettings({
+    multiTenantEnabled,
+    allowSelfServeWorkspaces,
+    primaryTenantId,
+  });
+  if (!res.ok) {
+    return { message: "Choose an active primary workspace before enabling single-tenant mode." };
+  }
+
+  const changes: string[] = [];
+  if (old.multiTenantEnabled !== res.settings.multiTenantEnabled) {
+    changes.push(`mode: ${res.settings.multiTenantEnabled ? "multi-tenant" : "single-tenant"}`);
+  }
+  if (old.allowSelfServeWorkspaces !== res.settings.allowSelfServeWorkspaces) {
+    changes.push(`self-serve creation: ${res.settings.allowSelfServeWorkspaces ? "enabled" : "disabled"}`);
+  }
+  if (old.primaryTenantId !== res.settings.primaryTenantId) {
+    changes.push(`primary workspace: ${res.settings.primaryTenantId ?? "none"}`);
+  }
+
+  if (changes.length > 0) {
+    await logSecurityEvent({
+      tenantId: null,
+      type: "platform_settings_changed",
+      userId: admin.id,
+      email: admin.email,
+      detail: `Changed ${changes.join(", ")}`,
+    });
+  }
+
+  revalidatePath("/", "layout");
+  return { success: changes.length > 0 ? "Platform tenancy settings saved" : "Nothing changed" };
+}
 
 export async function sendPlatformTestEmail(): Promise<FormState> {
   const admin = await requireSuperAdmin();

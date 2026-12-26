@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
-import { getTenantFromPath } from "@/lib/tenant";
+import { getPlatformSettingsCached, getPrimaryTenantCached, getTenantFromPath } from "@/lib/tenant";
 import { getTheme, themeClass } from "@/lib/theme";
 import "./globals.css";
 
@@ -20,8 +20,13 @@ export default async function RootLayout({ children }: LayoutProps<"/">) {
   // Reading request headers forces dynamic rendering per request (needed for
   // the per-request CSP nonce and resolving the active tenant accent colour).
   await headers();
-  const [tenant, theme] = await Promise.all([getTenantFromPath(), getTheme()]);
-  const accent = tenant?.accentColor ?? "indigo";
+  const [pathTenant, settings, theme] = await Promise.all([
+    getTenantFromPath(),
+    getPlatformSettingsCached(),
+    getTheme(),
+  ]);
+  const primary = !pathTenant && !settings.multiTenantEnabled ? await getPrimaryTenantCached() : null;
+  const accent = pathTenant?.accentColor ?? primary?.accentColor ?? "indigo";
   return (
     // accent-* MUST live on <html> so dark mode color-mix() rules pick it up.
     <html lang="en" className={`accent-${accent} ${themeClass(theme)} h-full antialiased`}>

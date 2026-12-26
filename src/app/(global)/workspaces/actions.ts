@@ -47,6 +47,7 @@ export async function acceptTenantInviteAction(formData: FormData) {
   if (!res.ok) {
     const messages: Record<string, string> = {
       suspended: "This workspace is suspended.",
+      multi_tenant_disabled: "This workspace is currently unavailable while single-tenant mode is active.",
       already_member: "You are already a member of this workspace.",
       membership_disabled: "Your access to this workspace is disabled. Contact its admin.",
       email_unverified: "Verify your email address before accepting invites.",
@@ -90,6 +91,7 @@ export async function acceptGroupInviteAction(formData: FormData) {
       not_found: "That invitation was not found.",
       email_unverified: "Verify your email address before accepting invites.",
       tenant_suspended: "This workspace is suspended.",
+      multi_tenant_disabled: "This workspace is currently unavailable while single-tenant mode is active.",
       membership_disabled: "Your access to this workspace is disabled. Contact its admin.",
     };
     return { message: messages[res.reason] ?? "Could not accept invitation." };

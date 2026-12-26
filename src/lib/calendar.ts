@@ -12,6 +12,7 @@ import "server-only";
 import { and, eq, gte, inArray, isNotNull, lt } from "drizzle-orm";
 import { db } from "@/db";
 import { milestones, projects, tasks, tenantMemberships, tenants, users, venues } from "@/db/schema";
+import { isTenantEnabledByPlatform } from "./platform-settings";
 import { viewableTenantGroupIds } from "./projects";
 import { tenantPath, toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
 
@@ -157,5 +158,7 @@ export async function resolveTenantCalendarToken(tokenHash: string) {
         eq(tenants.status, "active"),
       ),
     );
-  return row ?? null;
+  if (!row) return null;
+  if (!(await isTenantEnabledByPlatform(row.tenantId))) return null;
+  return row;
 }

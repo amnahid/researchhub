@@ -1,6 +1,8 @@
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { requireUser } from "@/lib/auth";
 import { getAllPendingInvitesForEmail } from "@/lib/groups";
+import { getPlatformSettingsCached } from "@/lib/tenant";
 import { getUserTenants } from "@/lib/tenant-core";
 import { ActionForm } from "@/components/action-form";
 import { SubmitButton } from "@/components/submit-button";
@@ -16,6 +18,8 @@ export const metadata = { title: "Workspaces" };
 
 export default async function WorkspacesPage({ searchParams }: PageProps<"/workspaces">) {
   const user = await requireUser();
+  const settings = await getPlatformSettingsCached();
+  if (!settings.multiTenantEnabled) redirect("/");
   const verified = (await searchParams).verified === "1";
   const [memberships, pending] = await Promise.all([
     getUserTenants(user.id),
@@ -29,9 +33,15 @@ export default async function WorkspacesPage({ searchParams }: PageProps<"/works
         title="Your workspaces"
         description="Choose a lab or department workspace, answer invitations, or start a new one."
         actions={
-          <Link href="/workspaces/new" className={primaryLinkClass}>
-            Create workspace
-          </Link>
+          settings.allowSelfServeWorkspaces ? (
+            <Link href="/workspaces/new" className={primaryLinkClass}>
+              Create workspace
+            </Link>
+          ) : user.isSuperAdmin ? (
+            <Link href="/platform/tenants" className={primaryLinkClass}>
+              Manage workspaces
+            </Link>
+          ) : undefined
         }
       />
 
@@ -96,10 +106,16 @@ export default async function WorkspacesPage({ searchParams }: PageProps<"/works
       {memberships.length === 0 ? (
         <EmptyState>
           You don&apos;t belong to any workspace yet.{" "}
-          <Link href="/workspaces/new" className="font-medium text-indigo-600 hover:underline">
-            Create your first workspace
-          </Link>{" "}
-          or open an invitation link from your lab admin.
+          {settings.allowSelfServeWorkspaces ? (
+            <>
+              <Link href="/workspaces/new" className="font-medium text-indigo-600 hover:underline">
+                Create your first workspace
+              </Link>{" "}
+              or open an invitation link from your lab admin.
+            </>
+          ) : (
+            "Ask a workspace admin or platform super-admin for an invitation link."
+          )}
         </EmptyState>
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
