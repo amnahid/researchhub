@@ -1,0 +1,142 @@
+// =============================================================
+// SYSTEMATIC LITERATURE REVIEWS (Phase 1) — E2E tests
+// Covers creation, topic evaluation, PICOC/PCC, checklists, RQs,
+// IC/EC criteria, protocol lock + change log, linked SLR project,
+// and strict group & tenant isolation.
+// =============================================================
+
+import { dbQuery, expect, login, resetDb, switchUser, tApi, tPath, test } from "./helpers";
+
+test.describe("Systematic literature reviews (Phase 1)", () => {
+  test.beforeEach(async () => {
+    await resetDb();
+  });
+
+  test("researcher creates a review, fills topic evaluation, PICOC, checklists, RQs & criteria", async ({ page }) => {
+    await login(page, "arif@lab.test");
+    await page.getByRole("link", { name: "Reviews" }).click();
+    await expect(page).toHaveURL(/\/t\/default\/reviews$/);
+
+    // Seeded review is visible
+    await expect(page.getByText(/Visual-Inertial Odometry for Resource-Constrained UAV Navigation/)).toBeVisible();
+
+    // Create a brand new review
+    await page.getByRole("link", { name: "New review" }).click();
+    await expect(page).toHaveURL(/\/t\/default\/reviews\/new$/);
+    await page.getByLabel("Core research problem / topic").fill("Evaluating lightweight anomaly detection on constrained IoT edge nodes.");
+    await page.getByLabel("Working title").fill("Edge Anomaly Detection SLR");
+    await page.getByRole("button", { name: "Create review" }).click();
+
+    await expect(page).toHaveURL(/\/t\/default\/reviews\/[a-f0-9-]+$/);
+    const reviewUrl = page.url();
+    await expect(page.getByRole("heading", { name: "Edge Anomaly Detection SLR" })).toBeVisible();
+
+    // Save Topic Assessment (Grandma + Newspaper + Citation tests)
+    await page.getByLabel("Plain-language version").fill("How can tiny sensors spot hacks without draining their battery?");
+    await page.getByLabel("Real-world need / why it matters").fill("Smart-home and industrial IoT devices face constant attacks.");
+    await page.getByRole("checkbox", { name: /Missing real-world deployment evidence/ }).check();
+    await page.getByRole("button", { name: "Save topic assessment" }).click();
+    await expect(page.getByText("Topic assessment saved")).toBeVisible();
+
+    // Add a research question
+    await page.getByRole("textbox", { name: "Research question" }).fill("Which lightweight anomaly detectors run on microcontrollers?");
+    await page.getByRole("button", { name: "Add research question" }).click();
+    await expect(page.getByText("Which lightweight anomaly detectors run on microcontrollers?")).toBeVisible();
+
+    // Toggle a preliminary checklist item
+    await page.getByRole("button", { name: /Check: Find 5 foundational or influential papers/ }).click();
+    await expect(page.getByRole("button", { name: /Uncheck: Find 5 foundational or influential papers/ })).toBeVisible();
+
+    // Reload and confirm persistence
+    await page.reload();
+    await expect(page.getByLabel("Plain-language version")).toHaveValue("How can tiny sensors spot hacks without draining their battery?");
+    await expect(page.getByRole("button", { name: /Uncheck: Find 5 foundational or influential papers/ })).toBeVisible();
+
+    // Navigate to Protocol & Criteria and add IC1 & EC1
+    await page.goto(`${reviewUrl}/protocol`);
+    await page.getByLabel("Inclusion criterion").fill("Evaluates anomaly detection on IoT or edge devices.");
+    await page.getByRole("button", { name: "Add IC" }).click();
+    await expect(page.getByText("Evaluates anomaly detection on IoT or edge devices.")).toBeVisible();
+
+    await page.getByLabel("Exclusion criterion").fill("Cloud-only approaches with no edge evaluation.");
+    await page.getByRole("button", { name: "Add EC" }).click();
+    await expect(page.getByText("Cloud-only approaches with no edge evaluation.")).toBeVisible();
+  });
+
+  test("enforces tenant and group isolation, server-side checks, and scoped search", async ({ page }) => {
+    // 1. Mim (different group in default tenant) cannot view or see Arif's UAV review
+    await login(page, "mim@lab.test");
+    await page.goto(tPath("/reviews"));
+    await expect(page.getByText(/Visual-Inertial Odometry for Resource-Constrained UAV Navigation/)).toHaveCount(0);
+    await page.goto(tPath("/reviews/review-uav-vio"));
+    await expect(page).toHaveURL(/\/t\/default\/forbidden$/);
+
+    // 2. Bio-lab admin cannot view default tenant's review (renders 404 not-found page)
+    await page.context().clearCookies();
+    await login(page, "bio-admin@bio.test");
+    await page.goto(tPath("/reviews/review-uav-vio", "bio-lab"));
+    await expect(page.getByRole("heading", { name: "That systematic review doesn't exist" })).toBeVisible();
+
+    // 3. Search in default tenant finds default review and never leaks bio-lab review
+    await page.context().clearCookies();
+    await login(page, "arif@lab.test");
+    const searchUav = await page.request.get(tApi("/search?q=Odometry"));
+    expect(searchUav.ok()).toBe(true);
+    const uavJson = (await searchUav.json()) as { results: { type: string; title: string }[] };
+    expect(uavJson.results.some((r) => r.type === "Review" && r.title.includes("Visual-Inertial Odometry"))).toBe(true);
+
+    const searchBio = await page.request.get(tApi("/search?q=Protein"));
+    const bioJson = (await searchBio.json()) as { results: { type: string; title: string }[] };
+    expect(bioJson.results.some((r) => r.type === "Review")).toBe(false);
+
+    // 4. Stale form submission after switching to non-member (Mim) is refused by the server
+    await page.goto(tPath("/reviews/review-uav-vio"));
+    await switchUser(page, "mim@lab.test");
+    await page.getByLabel("Plain-language version").fill("Tampered text");
+    await page.getByRole("button", { name: "Save topic assessment" }).click();
+    await expect(page).toHaveURL(/\/forbidden$/);
+
+    const [row] = await dbQuery("select topic_evaluation from literature_reviews where id = ?", ["review-uav-vio"]);
+    expect(String(row.topic_evaluation)).not.toContain("Tampered text");
+  });
+
+  test("supervisor approves topic, locks protocol, logs post-lock amendment, and creates linked SLR project", async ({ page }) => {
+    // First test lock validation on a review with 0 RQs and 0 ICs
+    await login(page, "arif@lab.test");
+    await page.goto(tPath("/reviews/new"));
+    await page.getByLabel("Core research problem / topic").fill("Testing protocol lock validation requirements.");
+    await page.getByLabel("Working title").fill("Empty Protocol Check");
+    await page.getByRole("button", { name: "Create review" }).click();
+    await expect(page).toHaveURL(/\/t\/default\/reviews\/[a-f0-9-]+$/);
+    const emptyId = page.url().split("/").pop()!;
+
+    await page.context().clearCookies();
+    await login(page, "kamal@lab.test");
+    await page.goto(tPath(`/reviews/${emptyId}/protocol`));
+    await page.getByRole("button", { name: "Lock protocol" }).click();
+    await expect(page.getByText(/at least 1 research question/i)).toBeVisible();
+
+    // Now lock the seeded UAV review (already has 3 RQs and 3 ICs)
+    await page.goto(tPath("/reviews/review-uav-vio/protocol"));
+    await page.getByRole("button", { name: "Lock protocol" }).click();
+    await expect(page.getByText("Formal protocol is locked")).toBeVisible();
+    await expect(page.getByText(/Protocol locked \(3 RQs, 3 ICs\)/)).toBeVisible();
+
+    // Post-lock criterion addition records an amendment with rationale
+    await page.getByLabel("Inclusion criterion").fill("Provides open-source evaluation scripts or reproducible benchmark config.");
+    await page.locator("#inclusion-changeRationale").fill("Ensure reproducibility assessment is explicit.");
+    await page.getByRole("button", { name: "Add IC" }).click();
+    await expect(page.getByText("Added IC4: Provides open-source evaluation scripts or reproducible benchmark config.")).toBeVisible();
+    await expect(page.getByText(/Ensure reproducibility assessment is explicit\./)).toBeVisible();
+
+    // Create linked SLR project with 5 milestones
+    await page.goto(tPath("/reviews/review-uav-vio"));
+    await page.getByRole("button", { name: "Create linked SLR project" }).click();
+    await expect(page.getByRole("link", { name: /Open linked project/ })).toBeVisible();
+
+    await page.getByRole("link", { name: /Open linked project/ }).click();
+    await expect(page.getByRole("heading", { name: /Milestones \(5\)/ })).toBeVisible();
+    await expect(page.getByRole("listitem", { name: /Milestone Exploratory investigation & topic approval/ })).toBeVisible();
+    await expect(page.getByRole("listitem", { name: /Milestone Evidence synthesis & manuscript drafting/ })).toBeVisible();
+  });
+});

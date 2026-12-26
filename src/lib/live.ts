@@ -9,10 +9,11 @@ import { db } from "@/db";
 import { activityLogs, comments, manuscriptVersions, notifications, tasks } from "@/db/schema";
 import { canViewTenantGroup } from "./groups";
 import { getTenantProjectAccess } from "./projects";
+import { getTenantReviewAccess } from "./reviews";
 import { getTenantSubmissionAccess } from "./submissions";
 import { toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
 
-const SCOPE = /^(notifications|(project|task|submission|group):[A-Za-z0-9-]{1,64})$/;
+const SCOPE = /^(notifications|(project|task|submission|group|review):[A-Za-z0-9-]{1,64})$/;
 export const MAX_SCOPES = 8;
 
 export function parseScopes(raw: string | null) {
@@ -75,6 +76,30 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
     if (!access?.canView) return null;
     const [c] = await db.select({ n: count(), at: max(comments.createdAt) }).from(comments).where(eq(comments.taskId, id));
     return hash([task.updatedAt, c.n, c.at]);
+  }
+
+  if (kind === "review") {
+    const access = await getTenantReviewAccess(scope, id);
+    if (!access?.canView) return null;
+    const [row] = await db
+      .select({ n: count(), at: max(activityLogs.createdAt) })
+      .from(activityLogs)
+      .where(
+        and(
+          eq(activityLogs.tenantId, scope.tenantId),
+          eq(activityLogs.entityType, "review"),
+          eq(activityLogs.entityId, id),
+        ),
+      );
+    const { review } = access;
+    return hash([
+      review.updatedAt,
+      review.phase,
+      review.protocolLockedAt,
+      review.topicApprovedAt,
+      row.n,
+      row.at,
+    ]);
   }
 
   const access = await getTenantSubmissionAccess(scope, id);

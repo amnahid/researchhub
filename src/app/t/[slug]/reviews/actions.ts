@@ -1,0 +1,141 @@
+// =============================================================
+// REVIEW COLLECTION ACTIONS — create & delete systematic reviews.
+// =============================================================
+
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { notFound, redirect } from "next/navigation";
+import { and, eq } from "drizzle-orm";
+import { z } from "zod";
+import { db } from "@/db";
+import {
+  REVIEW_FRAMEWORKS,
+  REVIEW_SCREENING_MODES,
+  REVIEW_TITLE_STYLES,
+  literatureReviews,
+  reviewChecklists,
+} from "@/db/schema";
+import { logActivity } from "@/lib/activity";
+import type { FormState } from "@/lib/form-state";
+import { initialChecklistRows } from "@/lib/review-templates";
+import { getTenantReviewAccess, reviewableTenantGroups } from "@/lib/reviews";
+import { denyAccess } from "@/lib/security-log";
+import { requireTenantAccess } from "@/lib/tenant";
+
+const CreateReviewSchema = z.object({
+  groupId: z.string().trim().min(1, "Choose a research group").max(100),
+  topic: z
+    .string()
+    .trim()
+    .min(5, "Describe the research problem or topic (at least 5 characters)")
+    .max(500, "Keep the topic under 500 characters"),
+  title: z
+    .string()
+    .trim()
+    .min(3, "Working title must be at least 3 characters")
+    .max(200, "Keep the title under 200 characters"),
+  titleStyle: z.enum(REVIEW_TITLE_STYLES, "Choose a title style"),
+  frameworkType: z.enum(REVIEW_FRAMEWORKS, "Choose a framework"),
+  screeningMode: z.enum(REVIEW_SCREENING_MODES, "Choose a screening mode"),
+  researchArea: z.string().max(60),
+});
+
+export async function createReview(_prev: FormState, formData: FormData): Promise<FormState> {
+  const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
+  const groups = await reviewableTenantGroups(ctx);
+  if (groups.length === 0) {
+    return denyAccess(ctx.user, "create review (no accessible group)", ctx.tenant.id);
+  }
+
+  const values = {
+    groupId: String(formData.get("groupId") ?? ""),
+    topic: String(formData.get("topic") ?? ""),
+    title: String(formData.get("title") ?? ""),
+    titleStyle: String(formData.get("titleStyle") ?? "descriptive"),
+    frameworkType: String(formData.get("frameworkType") ?? "picoc"),
+    screeningMode: String(formData.get("screeningMode") ?? "single"),
+    researchArea: String(formData.get("researchArea") ?? ""),
+  };
+
+  const parsed = CreateReviewSchema.safeParse(values);
+  const group = groups.find((g) => g.id === values.groupId);
+  if (!parsed.success || !group) {
+    const errors: Record<string, string[] | undefined> = parsed.success
+      ? {}
+      : z.flattenError(parsed.error).fieldErrors;
+    if (!group) errors.groupId = ["Choose a research group you belong to"];
+    return { errors, values };
+  }
+
+  const d = parsed.data;
+  if (d.researchArea && !ctx.tenant.researchAreas.includes(d.researchArea)) {
+    return { errors: { researchArea: ["Choose a research area from the list"] }, values };
+  }
+
+  const reviewId = await db.transaction(async (tx) => {
+    const [created] = await tx
+      .insert(literatureReviews)
+      .values({
+        tenantId: ctx.tenant.id,
+        groupId: group.id,
+        title: d.title,
+        topic: d.topic,
+        titleStyle: d.titleStyle,
+        frameworkType: d.frameworkType,
+        screeningMode: d.screeningMode,
+        researchArea: d.researchArea || null,
+        phase: "exploratory",
+        createdById: ctx.user.id,
+      })
+      .returning({ id: literatureReviews.id });
+
+    await tx.insert(reviewChecklists).values(initialChecklistRows(created.id));
+
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `created systematic review ${d.title}`,
+        entityType: "review",
+        entityId: created.id,
+        groupId: group.id,
+      },
+      tx,
+    );
+    return created.id;
+  });
+
+  revalidatePath(`${ctx.basePath}/reviews`);
+  revalidatePath(`${ctx.basePath}/groups/${group.id}`);
+  redirect(`${ctx.basePath}/reviews/${reviewId}`);
+}
+
+export async function deleteReview(formData: FormData): Promise<FormState> {
+  const ctx = await requireTenantAccess(String(formData.get("tenantSlug") ?? ""));
+  const access = await getTenantReviewAccess(ctx, String(formData.get("reviewId") ?? ""));
+  if (!access) notFound();
+  if (!access.canManage) return denyAccess(ctx.user, "delete review", ctx.tenant.id);
+  const { review } = access;
+
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(literatureReviews)
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `deleted systematic review ${review.title}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  revalidatePath(`${ctx.basePath}/reviews`);
+  revalidatePath(`${ctx.basePath}/groups/${review.groupId}`);
+  redirect(`${ctx.basePath}/reviews`);
+}

@@ -1,0 +1,163 @@
+// =============================================================
+// SYSTEMATIC REVIEW PERMISSIONS & QUERIES (pure DAL, tenant-scoped)
+// No next/* or react imports so Node unit tests can import directly.
+//
+//   canView       → tenant admin, group supervisor, or group member
+//   canContribute → same as canView (group members + managers)
+//   canManage     → tenant admin or the group's supervisor
+// =============================================================
+
+import "server-only";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { db } from "@/db";
+import {
+  groupMembers,
+  literatureReviews,
+  projects,
+  researchGroups,
+  submissions,
+} from "@/db/schema";
+import { viewableTenantGroupIds } from "./projects";
+import type { ReviewPhase } from "./review-templates";
+import { contains } from "./search";
+import { toTenantScope, type TenantContext, type TenantScope } from "./tenant-core";
+
+export async function getTenantReviewAccess(ctx: TenantContext | TenantScope, reviewId: string) {
+  const scope = toTenantScope(ctx);
+  const [row] = await db
+    .select({
+      review: literatureReviews,
+      group: {
+        id: researchGroups.id,
+        name: researchGroups.name,
+        supervisorId: researchGroups.supervisorId,
+      },
+    })
+    .from(literatureReviews)
+    .innerJoin(researchGroups, eq(literatureReviews.groupId, researchGroups.id))
+    .where(
+      and(
+        eq(literatureReviews.id, reviewId.slice(0, 100)),
+        eq(literatureReviews.tenantId, scope.tenantId),
+        eq(researchGroups.tenantId, scope.tenantId),
+      ),
+    );
+  if (!row) return undefined;
+
+  const canManage = scope.role === "admin" || row.group.supervisorId === scope.userId;
+  const [groupMember] = canManage
+    ? [{ userId: scope.userId }]
+    : await db
+        .select({ userId: groupMembers.userId })
+        .from(groupMembers)
+        .where(and(eq(groupMembers.groupId, row.review.groupId), eq(groupMembers.userId, scope.userId)));
+
+  const canView = canManage || !!groupMember;
+  return {
+    review: row.review,
+    group: row.group,
+    supervisorId: row.group.supervisorId,
+    canView,
+    canContribute: canView,
+    canManage,
+  };
+}
+
+export async function listViewableTenantReviews(
+  ctx: TenantContext | TenantScope,
+  filters?: {
+    phaseGroup?: "exploratory" | "protocol" | "formal" | "completed";
+    phase?: ReviewPhase;
+    groupId?: string;
+    area?: string;
+    q?: string;
+  },
+) {
+  const scope = toTenantScope(ctx);
+  const groupIds = await viewableTenantGroupIds(scope);
+  if (groupIds.length === 0) return [];
+
+  let phaseFilter;
+  if (filters?.phase) {
+    phaseFilter = eq(literatureReviews.phase, filters.phase);
+  } else if (filters?.phaseGroup === "exploratory") {
+    phaseFilter = eq(literatureReviews.phase, "exploratory");
+  } else if (filters?.phaseGroup === "protocol") {
+    phaseFilter = inArray(literatureReviews.phase, ["protocol_draft", "protocol_locked"]);
+  } else if (filters?.phaseGroup === "formal") {
+    phaseFilter = inArray(literatureReviews.phase, ["searching", "screening", "extraction", "synthesis", "manuscript"]);
+  } else if (filters?.phaseGroup === "completed") {
+    phaseFilter = eq(literatureReviews.phase, "completed");
+  }
+
+  return db
+    .select({
+      id: literatureReviews.id,
+      groupId: literatureReviews.groupId,
+      groupName: researchGroups.name,
+      title: literatureReviews.title,
+      topic: literatureReviews.topic,
+      phase: literatureReviews.phase,
+      researchArea: literatureReviews.researchArea,
+      frameworkType: literatureReviews.frameworkType,
+      topicApprovedAt: literatureReviews.topicApprovedAt,
+      protocolLockedAt: literatureReviews.protocolLockedAt,
+      updatedAt: literatureReviews.updatedAt,
+      createdAt: literatureReviews.createdAt,
+    })
+    .from(literatureReviews)
+    .innerJoin(researchGroups, eq(literatureReviews.groupId, researchGroups.id))
+    .where(
+      and(
+        eq(literatureReviews.tenantId, scope.tenantId),
+        eq(researchGroups.tenantId, scope.tenantId),
+        inArray(literatureReviews.groupId, groupIds),
+        filters?.groupId ? eq(literatureReviews.groupId, filters.groupId) : undefined,
+        phaseFilter,
+        filters?.area ? eq(literatureReviews.researchArea, filters.area) : undefined,
+        filters?.q
+          ? or(contains(literatureReviews.title, filters.q), contains(literatureReviews.topic, filters.q))
+          : undefined,
+      ),
+    )
+    .orderBy(desc(literatureReviews.updatedAt));
+}
+
+// Groups in this tenant where the user can start a systematic review
+// (admin → all tenant groups; supervisor/researcher → groups they lead or belong to)
+export async function reviewableTenantGroups(ctx: TenantContext | TenantScope) {
+  const scope = toTenantScope(ctx);
+  const groupIds = await viewableTenantGroupIds(scope);
+  if (groupIds.length === 0) return [];
+  return db
+    .select({ id: researchGroups.id, name: researchGroups.name, supervisorId: researchGroups.supervisorId })
+    .from(researchGroups)
+    .where(and(eq(researchGroups.tenantId, scope.tenantId), inArray(researchGroups.id, groupIds)))
+    .orderBy(researchGroups.name);
+}
+
+// Verify a linked project belongs to the exact same tenant AND group
+export async function validateReviewProjectLink(
+  tenantId: string,
+  groupId: string,
+  projectId: string,
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: projects.id })
+    .from(projects)
+    .where(and(eq(projects.id, projectId), eq(projects.tenantId, tenantId), eq(projects.groupId, groupId)));
+  return !!row;
+}
+
+// Verify a linked submission belongs to the exact same tenant AND group
+export async function validateReviewSubmissionLink(
+  tenantId: string,
+  groupId: string,
+  submissionId: string,
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: submissions.id })
+    .from(submissions)
+    .where(and(eq(submissions.id, submissionId), eq(submissions.tenantId, tenantId), eq(submissions.groupId, groupId)));
+  return !!row;
+}

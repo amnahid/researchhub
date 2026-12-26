@@ -1,0 +1,340 @@
+// =============================================================
+// REVIEW OVERVIEW & TOPIC WORKBENCH (/t/[slug]/reviews/[id])
+// Part I (§1–6) + Part VII (§31–32) checklists + supervisor tools.
+// =============================================================
+
+import Link from "next/link";
+import { notFound, redirect } from "next/navigation";
+import { asc, eq } from "drizzle-orm";
+import { db } from "@/db";
+import {
+  REVIEW_PHASES,
+  projects,
+  reviewChecklists,
+  reviewQuestions,
+  users,
+} from "@/db/schema";
+import { requireTenantAccess } from "@/lib/tenant";
+import { getTenantReviewAccess } from "@/lib/reviews";
+import { FORMAL_POST_LOCK_PHASES, REVIEW_PHASE_META } from "@/lib/review-templates";
+import { ActionForm } from "@/components/action-form";
+import { ConfirmButton } from "@/components/confirm-button";
+import { SubmitButton } from "@/components/submit-button";
+import { Button, Card, EmptyState, ProgressBar, cn } from "@/components/ui";
+import { deleteReview } from "../actions";
+import {
+  approveTopic,
+  createLinkedSlrProject,
+  deleteResearchQuestion,
+  revokeTopicApproval,
+  toggleChecklistItem,
+  updateReviewPhase,
+} from "./actions";
+import { ReviewHeader } from "./review-header";
+import { AddResearchQuestionForm, ScopeFrameworkForm, TopicAssessmentForm } from "./topic-workbench";
+
+export const metadata = { title: "Systematic review" };
+
+export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id]">) {
+  const { slug, id } = await props.params;
+  const ctx = await requireTenantAccess(slug);
+  const access = await getTenantReviewAccess(ctx, id);
+  if (!access) notFound();
+  if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
+
+  const { review, group, canManage } = access;
+  const isLocked = !!review.protocolLockedAt;
+
+  const [rqs, checklistItems, [linkedProject], [approver], [locker]] = await Promise.all([
+    db
+      .select()
+      .from(reviewQuestions)
+      .where(eq(reviewQuestions.reviewId, review.id))
+      .orderBy(asc(reviewQuestions.position), asc(reviewQuestions.createdAt)),
+    db
+      .select()
+      .from(reviewChecklists)
+      .where(eq(reviewChecklists.reviewId, review.id))
+      .orderBy(asc(reviewChecklists.position)),
+    review.projectId
+      ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
+      : Promise.resolve([]),
+    review.topicApprovedById
+      ? db.select({ name: users.name }).from(users).where(eq(users.id, review.topicApprovedById))
+      : Promise.resolve([]),
+    review.protocolLockedById
+      ? db.select({ name: users.name }).from(users).where(eq(users.id, review.protocolLockedById))
+      : Promise.resolve([]),
+  ]);
+
+  const prelimItems = checklistItems.filter((i) => i.kind === "preliminary");
+  const topicItems = checklistItems.filter((i) => i.kind === "topic_selection");
+  const prelimDone = prelimItems.filter((i) => i.done).length;
+  const topicDone = topicItems.filter((i) => i.done).length;
+  const nextRqCode = `RQ${rqs.length + 1}`;
+
+  return (
+    <>
+      <ReviewHeader
+        basePath={ctx.basePath}
+        review={review}
+        group={group}
+        linkedProject={linkedProject ?? null}
+        approverName={approver?.name ?? null}
+        lockerName={locker?.name ?? null}
+        activeTab="topic"
+      />
+
+      <div className="space-y-6">
+        {/* ---------- Supervisor actions & project link ---------- */}
+        <Card>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="font-semibold text-slate-900">Supervisor sign-off &amp; workflow</h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Keep exploratory reading separate from formal systematic-review inclusion.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {canManage ? (
+                <>
+                  {review.topicApprovedAt ? (
+                    <ActionForm action={revokeTopicApproval} success="Topic approval revoked">
+                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                      <input type="hidden" name="reviewId" value={review.id} />
+                      <SubmitButton variant="secondary" className="px-3 py-1.5 text-xs">
+                        Revoke topic approval
+                      </SubmitButton>
+                    </ActionForm>
+                  ) : (
+                    <ActionForm action={approveTopic} success="Topic approved">
+                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                      <input type="hidden" name="reviewId" value={review.id} />
+                      <SubmitButton className="px-3 py-1.5 text-xs" pendingText="Approving...">
+                        Approve topic
+                      </SubmitButton>
+                    </ActionForm>
+                  )}
+
+                  {!linkedProject && (
+                    <ActionForm action={createLinkedSlrProject} success="Linked SLR project created">
+                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                      <input type="hidden" name="reviewId" value={review.id} />
+                      <SubmitButton variant="secondary" className="px-3 py-1.5 text-xs" pendingText="Creating...">
+                        Create linked SLR project
+                      </SubmitButton>
+                    </ActionForm>
+                  )}
+
+                  <ActionForm action={updateReviewPhase} success="Phase updated" className="flex items-center gap-2">
+                    <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                    <input type="hidden" name="reviewId" value={review.id} />
+                    <label htmlFor="phase-select" className="sr-only">
+                      Review phase
+                    </label>
+                    <select
+                      id="phase-select"
+                      name="phase"
+                      defaultValue={review.phase}
+                      className="rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900 shadow-xs"
+                    >
+                      {REVIEW_PHASES.map((p) => (
+                        <option
+                          key={p}
+                          value={p}
+                          disabled={!isLocked && (p === "protocol_locked" || FORMAL_POST_LOCK_PHASES.includes(p))}
+                        >
+                          {REVIEW_PHASE_META[p].label}
+                        </option>
+                      ))}
+                    </select>
+                    <SubmitButton variant="secondary" className="px-3 py-1.5 text-xs">
+                      Set phase
+                    </SubmitButton>
+                  </ActionForm>
+                </>
+              ) : (
+                <span className="text-xs text-slate-500">
+                  {review.topicApprovedAt
+                    ? "Topic approved by supervisor."
+                    : "Waiting for supervisor topic approval."}
+                </span>
+              )}
+              {linkedProject && (
+                <Link
+                  href={`${ctx.basePath}/projects/${linkedProject.id}`}
+                  className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-indigo-600 hover:bg-slate-50"
+                >
+                  Open linked project →
+                </Link>
+              )}
+            </div>
+          </div>
+        </Card>
+
+        {/* ---------- Topic balance + Three exploratory tests ---------- */}
+        <TopicAssessmentForm tenantSlug={ctx.tenant.slug} review={review} />
+
+        {/* ---------- PICOC / PCC scope, contribution & working title ---------- */}
+        <Card>
+          <h2 className="font-semibold text-slate-900">Scope, framework &amp; intended contribution (§3–6)</h2>
+          <p className="mt-1 mb-4 text-xs text-slate-500">
+            Structure your question with PICOC or PCC, define your intended contribution, and refine your working title.
+          </p>
+          <ScopeFrameworkForm tenantSlug={ctx.tenant.slug} review={review} areas={ctx.tenant.researchAreas} />
+        </Card>
+
+        {/* ---------- Research questions ---------- */}
+        <Card>
+          <h2 className="font-semibold text-slate-900">Research questions ({rqs.length})</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Every included primary study should contribute evidence to at least one research question (§10).
+          </p>
+          {rqs.length === 0 ? (
+            <div className="my-4">
+              <EmptyState>No research questions yet. Add at least one before locking the formal protocol.</EmptyState>
+            </div>
+          ) : (
+            <ul className="my-3 divide-y divide-slate-100" aria-label="Research questions">
+              {rqs.map((rq) => (
+                <li key={rq.id} className="flex flex-wrap items-start justify-between gap-3 py-3">
+                  <div className="min-w-0 flex-1 text-sm">
+                    <span className="mr-2 inline-flex rounded bg-indigo-50 px-1.5 py-0.5 text-xs font-semibold text-indigo-700">
+                      {rq.code}
+                    </span>
+                    <span className="text-slate-900">{rq.question}</span>
+                  </div>
+                  <ActionForm action={deleteResearchQuestion} className="flex flex-wrap items-center gap-2">
+                    <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                    <input type="hidden" name="reviewId" value={review.id} />
+                    <input type="hidden" name="questionId" value={rq.id} />
+                    {isLocked && (
+                      <input
+                        type="text"
+                        name="changeRationale"
+                        required
+                        placeholder="Rationale to remove"
+                        aria-label={`Rationale to remove ${rq.code}`}
+                        className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                      />
+                    )}
+                    <ConfirmButton
+                      variant="ghost"
+                      className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                      message={`Remove ${rq.code}?`}
+                    >
+                      Remove
+                    </ConfirmButton>
+                  </ActionForm>
+                </li>
+              ))}
+            </ul>
+          )}
+          <AddResearchQuestionForm
+            tenantSlug={ctx.tenant.slug}
+            reviewId={review.id}
+            nextCode={nextRqCode}
+            isLocked={isLocked}
+          />
+        </Card>
+
+        {/* ---------- Interactive Checklists (§31 & §32) ---------- */}
+        <div className="grid gap-6 lg:grid-cols-2">
+          <ChecklistCard
+            title="Preliminary investigation (§31)"
+            description="Exploratory learning targets before finalizing the review topic."
+            tenantSlug={ctx.tenant.slug}
+            reviewId={review.id}
+            items={prelimItems}
+            done={prelimDone}
+          />
+          <ChecklistCard
+            title="Topic-selection checklist (§32)"
+            description="Verify readiness before committing to a formal systematic review."
+            tenantSlug={ctx.tenant.slug}
+            reviewId={review.id}
+            items={topicItems}
+            done={topicDone}
+          />
+        </div>
+
+        {/* ---------- Danger zone (managers only) ---------- */}
+        {canManage && (
+          <Card className="border-rose-200">
+            <h2 className="font-semibold text-slate-900">Delete systematic review</h2>
+            <p className="mt-1 text-sm text-slate-600">
+              Permanently deletes this review, its research questions, eligibility criteria, checklists, and change log.
+              Linked projects and submissions remain untouched.
+            </p>
+            <ActionForm action={deleteReview} className="mt-3">
+              <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+              <input type="hidden" name="reviewId" value={review.id} />
+              <ConfirmButton
+                variant="danger"
+                message={`Delete "${review.title}"? This can't be undone.`}
+              >
+                Delete review
+              </ConfirmButton>
+            </ActionForm>
+          </Card>
+        )}
+      </div>
+    </>
+  );
+}
+
+function ChecklistCard({
+  title,
+  description,
+  tenantSlug,
+  reviewId,
+  items,
+  done,
+}: {
+  title: string;
+  description: string;
+  tenantSlug: string;
+  reviewId: string;
+  items: { id: string; label: string; done: boolean }[];
+  done: number;
+}) {
+  return (
+    <Card>
+      <h2 className="font-semibold text-slate-900">{title}</h2>
+      <p className="mt-0.5 text-xs text-slate-500">{description}</p>
+      <div className="mt-3">
+        <ProgressBar done={done} total={items.length} label={`${title} progress`} />
+      </div>
+      <ul className="mt-3 divide-y divide-slate-100" aria-label={title}>
+        {items.map((item) => (
+          <li key={item.id} className="py-2">
+            <ActionForm
+              action={toggleChecklistItem}
+              success={item.done ? "Marked incomplete" : "Marked complete"}
+              className="flex items-start justify-between gap-3"
+            >
+              <input type="hidden" name="tenantSlug" value={tenantSlug} />
+              <input type="hidden" name="reviewId" value={reviewId} />
+              <input type="hidden" name="itemId" value={item.id} />
+              <span className={cn("text-sm", item.done ? "text-slate-500 line-through" : "text-slate-800")}>
+                {item.label}
+              </span>
+              <Button
+                type="submit"
+                variant="secondary"
+                aria-label={item.done ? `Uncheck: ${item.label}` : `Check: ${item.label}`}
+                aria-pressed={item.done}
+                className={cn(
+                  "shrink-0 px-2 py-1 text-xs",
+                  item.done && "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100",
+                )}
+              >
+                {item.done ? "✓ Done" : "Mark"}
+              </Button>
+            </ActionForm>
+          </li>
+        ))}
+      </ul>
+    </Card>
+  );
+}

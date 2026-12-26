@@ -28,6 +28,7 @@ type ProjectsModule = typeof import("../../src/lib/projects");
 type SubmissionsModule = typeof import("../../src/lib/submissions");
 type TasksModule = typeof import("../../src/lib/tasks");
 type LibraryModule = typeof import("../../src/lib/library");
+type ReviewsModule = typeof import("../../src/lib/reviews");
 type CommentsModule = typeof import("../../src/lib/comments");
 type ReportsModule = typeof import("../../src/lib/reports");
 type CalendarModule = typeof import("../../src/lib/calendar");
@@ -45,6 +46,7 @@ let projects: ProjectsModule;
 let submissions: SubmissionsModule;
 let tasks: TasksModule;
 let library: LibraryModule;
+let reviews: ReviewsModule;
 let comments: CommentsModule;
 let reports: ReportsModule;
 let calendar: CalendarModule;
@@ -66,6 +68,11 @@ async function clearAllTables() {
   await db.delete(s.submissionReferences);
   await db.delete(s.projectReferences);
   await db.delete(s.libraryReferences);
+  await db.delete(s.reviewChecklists);
+  await db.delete(s.reviewProtocolChanges);
+  await db.delete(s.reviewCriteria);
+  await db.delete(s.reviewQuestions);
+  await db.delete(s.literatureReviews);
   await db.delete(s.taskAttachments);
   await db.delete(s.taskChecklistItems);
   await db.delete(s.pushOutbox);
@@ -101,6 +108,7 @@ before(async () => {
   submissions = await import("../../src/lib/submissions");
   tasks = await import("../../src/lib/tasks");
   library = await import("../../src/lib/library");
+  reviews = await import("../../src/lib/reviews");
   comments = await import("../../src/lib/comments");
   reports = await import("../../src/lib/reports");
   calendar = await import("../../src/lib/calendar");
@@ -577,7 +585,7 @@ describe("4. Real pre-0009 → 0009 → 0010 live-upgrade simulations", () => {
     const allMigrations = readdirSync("drizzle")
       .filter((f) => f.endsWith(".sql"))
       .sort();
-    const pre0009 = allMigrations.filter((f) => !f.startsWith("0009_") && !f.startsWith("0010_"));
+    const pre0009 = allMigrations.filter((f) => f < "0009_");
     const mig0009 = allMigrations.find((f) => f.startsWith("0009_"));
     const mig0010 = allMigrations.find((f) => f.startsWith("0010_"));
     assert.ok(pre0009.length >= 9, "expected migrations 0000 through 0008");
@@ -860,6 +868,124 @@ describe("5. Additional DAL helper & edge-case coverage", () => {
     assert.equal(attachments.tenantAttachmentPrefix("t-1", "tk-1"), "tenants/t-1/tasks/tk-1/");
 
     // PRAGMA foreign_key_check on test-tenancy.db
+    const checkClient = createClient({ url: TEST_DB_URL, timeout: 5000 });
+    try {
+      const fk = await checkClient.execute("PRAGMA foreign_key_check;");
+      assert.equal(fk.rows.length, 0, `FK violations found: ${JSON.stringify(fk.rows)}`);
+    } finally {
+      checkClient.close();
+    }
+  });
+});
+
+describe("6. Systematic Literature Review (SLR) multi-tenant DAL isolation", () => {
+  before(async () => {
+    await clearAllTables();
+    await db.insert(s.tenants).values([
+      { id: "slr-t1", slug: "slr-lab-one", name: "SLR Lab One", status: "active" },
+      { id: "slr-t2", slug: "slr-lab-two", name: "SLR Lab Two", status: "active" },
+    ]);
+    await db.insert(s.users).values([
+      { id: "slr-super", name: "Super Outsider", email: "super@slr.test", passwordHash: "h", isSuperAdmin: true },
+      { id: "slr-a1", name: "Admin T1", email: "a1@slr.test", passwordHash: "h" },
+      { id: "slr-s1", name: "Sup G1", email: "s1@slr.test", passwordHash: "h" },
+      { id: "slr-r1", name: "Res G1", email: "r1@slr.test", passwordHash: "h" },
+      { id: "slr-r2", name: "Res G2", email: "r2@slr.test", passwordHash: "h" },
+      { id: "slr-a2", name: "Admin T2", email: "a2@slr.test", passwordHash: "h" },
+    ]);
+    await db.insert(s.tenantMemberships).values([
+      { tenantId: "slr-t1", userId: "slr-a1", role: "admin" },
+      { tenantId: "slr-t1", userId: "slr-s1", role: "supervisor" },
+      { tenantId: "slr-t1", userId: "slr-r1", role: "researcher" },
+      { tenantId: "slr-t1", userId: "slr-r2", role: "researcher" },
+      { tenantId: "slr-t2", userId: "slr-a2", role: "admin" },
+    ]);
+    await db.insert(s.researchGroups).values([
+      { id: "slr-g1", tenantId: "slr-t1", name: "Group 1", supervisorId: "slr-s1" },
+      { id: "slr-g2", tenantId: "slr-t1", name: "Group 2", supervisorId: "slr-a1" },
+      { id: "slr-g3", tenantId: "slr-t2", name: "Group 3", supervisorId: "slr-a2" },
+    ]);
+    await db.insert(s.groupMembers).values([
+      { groupId: "slr-g1", userId: "slr-s1", role: "lead" },
+      { groupId: "slr-g1", userId: "slr-r1", role: "member" },
+      { groupId: "slr-g2", userId: "slr-r2", role: "member" },
+      { groupId: "slr-g3", userId: "slr-a2", role: "lead" },
+    ]);
+    await db.insert(s.projects).values([
+      { id: "slr-p1", tenantId: "slr-t1", groupId: "slr-g1", title: "P1", createdById: "slr-s1" },
+      { id: "slr-p2", tenantId: "slr-t1", groupId: "slr-g2", title: "P2", createdById: "slr-a1" },
+      { id: "slr-p3", tenantId: "slr-t2", groupId: "slr-g3", title: "P3", createdById: "slr-a2" },
+    ]);
+    await db.insert(s.submissions).values([
+      { id: "slr-sub1", tenantId: "slr-t1", groupId: "slr-g1", title: "Sub1", correspondingAuthorId: "slr-r1" },
+      { id: "slr-sub2", tenantId: "slr-t1", groupId: "slr-g2", title: "Sub2", correspondingAuthorId: "slr-r2" },
+      { id: "slr-sub3", tenantId: "slr-t2", groupId: "slr-g3", title: "Sub3", correspondingAuthorId: "slr-a2" },
+    ]);
+    await db.insert(s.literatureReviews).values([
+      { id: "slr-rev1", tenantId: "slr-t1", groupId: "slr-g1", title: "UAV VIO Review", topic: "UAV state estimation", phase: "exploratory", createdById: "slr-r1" },
+      { id: "slr-rev2", tenantId: "slr-t2", groupId: "slr-g3", title: "Bio Review", topic: "Protein folding", phase: "protocol_draft", createdById: "slr-a2" },
+    ]);
+  });
+
+  it("reserves slug 'reviews', isolates tenants/groups/super-admin, validates links, and fingerprints live scope", async () => {
+    assert.equal(tc.RESERVED_TENANT_SLUGS.has("reviews"), true);
+    assert.equal(tc.isValidTenantSlug("reviews"), false);
+
+    const adminT1 = { tenantId: "slr-t1", tenantSlug: "slr-lab-one", userId: "slr-a1", role: "admin" as const };
+    const supG1 = { tenantId: "slr-t1", tenantSlug: "slr-lab-one", userId: "slr-s1", role: "supervisor" as const };
+    const resG1 = { tenantId: "slr-t1", tenantSlug: "slr-lab-one", userId: "slr-r1", role: "researcher" as const };
+    const resG2 = { tenantId: "slr-t1", tenantSlug: "slr-lab-one", userId: "slr-r2", role: "researcher" as const };
+    const adminT2 = { tenantId: "slr-t2", tenantSlug: "slr-lab-two", userId: "slr-a2", role: "admin" as const };
+    const superOut = { tenantId: "slr-t1", tenantSlug: "slr-lab-one", userId: "slr-super", role: "researcher" as const };
+
+    // Cross-tenant review access returns undefined
+    assert.equal(await reviews.getTenantReviewAccess(adminT1, "slr-rev2"), undefined);
+    assert.equal(await reviews.getTenantReviewAccess(adminT2, "slr-rev1"), undefined);
+
+    // Same-tenant group isolation
+    const r1Access = await reviews.getTenantReviewAccess(resG1, "slr-rev1");
+    assert.equal(r1Access?.canView, true);
+    assert.equal(r1Access?.canContribute, true);
+    assert.equal(r1Access?.canManage, false);
+
+    const s1Access = await reviews.getTenantReviewAccess(supG1, "slr-rev1");
+    assert.equal(s1Access?.canManage, true);
+
+    const r2Access = await reviews.getTenantReviewAccess(resG2, "slr-rev1");
+    assert.equal(r2Access?.canView, false);
+
+    const superAccess = await reviews.getTenantReviewAccess(superOut, "slr-rev1");
+    assert.equal(superAccess?.canView, false);
+
+    // List filters respect tenant and group membership
+    assert.deepEqual((await reviews.listViewableTenantReviews(resG1)).map((r) => r.id), ["slr-rev1"]);
+    assert.deepEqual((await reviews.listViewableTenantReviews(resG2)).map((r) => r.id), []);
+    assert.deepEqual((await reviews.listViewableTenantReviews(adminT2)).map((r) => r.id), ["slr-rev2"]);
+
+    // Cross-tenant & cross-group project/submission link guards
+    assert.equal(await reviews.validateReviewProjectLink("slr-t1", "slr-g1", "slr-p1"), true);
+    assert.equal(await reviews.validateReviewProjectLink("slr-t1", "slr-g1", "slr-p2"), false);
+    assert.equal(await reviews.validateReviewProjectLink("slr-t1", "slr-g1", "slr-p3"), false);
+    assert.equal(await reviews.validateReviewSubmissionLink("slr-t1", "slr-g1", "slr-sub1"), true);
+    assert.equal(await reviews.validateReviewSubmissionLink("slr-t1", "slr-g1", "slr-sub2"), false);
+    assert.equal(await reviews.validateReviewSubmissionLink("slr-t1", "slr-g1", "slr-sub3"), false);
+
+    // Initial checklist row template integrity (12 preliminary + 15 topic_selection = 27)
+    const { initialChecklistRows } = await import("../../src/lib/review-templates");
+    const checklist = initialChecklistRows("slr-rev1");
+    assert.equal(checklist.length, 27);
+    assert.equal(checklist.filter((c) => c.kind === "preliminary").length, 12);
+    assert.equal(checklist.filter((c) => c.kind === "topic_selection").length, 15);
+
+    // Live fingerprints authorize only viewers inside the tenant
+    assert.deepEqual(live.parseScopes("review:slr-rev1,review:slr-rev2"), ["review:slr-rev1", "review:slr-rev2"]);
+    const fpG1 = await live.tenantFingerprints(resG1, ["review:slr-rev1", "review:slr-rev2"]);
+    assert.ok(fpG1["review:slr-rev1"]);
+    assert.equal(fpG1["review:slr-rev2"], undefined);
+    const fpG2 = await live.tenantFingerprints(resG2, ["review:slr-rev1"]);
+    assert.equal(fpG2["review:slr-rev1"], undefined);
+
+    // Foreign key integrity
     const checkClient = createClient({ url: TEST_DB_URL, timeout: 5000 });
     try {
       const fk = await checkClient.execute("PRAGMA foreign_key_check;");

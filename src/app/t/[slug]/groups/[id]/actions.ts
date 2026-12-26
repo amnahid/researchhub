@@ -14,6 +14,7 @@ import { db } from "@/db";
 import {
   groupInvites,
   groupMembers,
+  literatureReviews,
   projects,
   researchGroups,
   submissions,
@@ -286,7 +287,7 @@ export async function deleteGroup(formData: FormData) {
   const group = await getTenantGroup(ctx.tenant.id, String(formData.get("groupId") ?? ""));
   if (!group) notFound();
 
-  const [[p], [s]] = await Promise.all([
+  const [[p], [s], [r]] = await Promise.all([
     db
       .select({ n: count() })
       .from(projects)
@@ -295,8 +296,12 @@ export async function deleteGroup(formData: FormData) {
       .select({ n: count() })
       .from(submissions)
       .where(and(eq(submissions.tenantId, ctx.tenant.id), eq(submissions.groupId, group.id))),
+    db
+      .select({ n: count() })
+      .from(literatureReviews)
+      .where(and(eq(literatureReviews.tenantId, ctx.tenant.id), eq(literatureReviews.groupId, group.id))),
   ]);
-  if (p.n > 0 || s.n > 0) return;
+  if (p.n > 0 || s.n > 0 || r.n > 0) return;
 
   await db.transaction(async (tx) => {
     await tx

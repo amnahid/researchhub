@@ -78,6 +78,13 @@
       "when": 1798241218409,
       "tag": "0010_keen_makkari",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1798248865424,
+      "tag": "0011_condemned_skaar",
+      "breakpoints": true
     }
   ]
 }

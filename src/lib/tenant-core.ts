@@ -53,6 +53,7 @@ export const RESERVED_TENANT_SLUGS = new Set([
   "dashboard",
   "groups",
   "projects",
+  "reviews",
   "tasks",
   "calendar",
   "submissions",

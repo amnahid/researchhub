@@ -6,6 +6,7 @@
 import Link from "next/link";
 import type { ComponentProps, ReactNode } from "react";
 import { daysUntil } from "@/lib/dates";
+import { REVIEW_PHASE_META, type ReviewPhase } from "@/lib/review-templates";
 
 // Joins CSS class names, skipping empty ones
 export function cn(...classes: (string | false | null | undefined)[]) {
@@ -230,6 +231,20 @@ export function ProjectStatusBadge({ status }: { status: keyof typeof PROJECT_ST
   return (
     <span className={cn("inline-flex rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset", s.className)}>
       {s.label}
+    </span>
+  );
+}
+
+export function ReviewPhaseBadge({ phase }: { phase: ReviewPhase }) {
+  const meta = REVIEW_PHASE_META[phase];
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap ring-1 ring-inset",
+        meta.badgeClass,
+      )}
+    >
+      {meta.label}
     </span>
   );
 }

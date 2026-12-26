@@ -5,9 +5,9 @@
 // =============================================================
 
 import type { NextRequest } from "next/server";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, or } from "drizzle-orm";
 import { db } from "@/db";
-import { projects, researchGroups, submissions, tasks, venues } from "@/db/schema";
+import { literatureReviews, projects, researchGroups, submissions, tasks, venues } from "@/db/schema";
 import { getTenantApiAccess } from "@/lib/tenant";
 import { viewableTenantGroupIds } from "@/lib/projects";
 import { rateLimit, tooManyRequests } from "@/lib/rate-limit";
@@ -30,7 +30,7 @@ export async function GET(req: NextRequest, routeCtx: RouteContext<"/api/t/[slug
   const groupIds = await viewableTenantGroupIds(ctx);
   const hasGroups = groupIds.length > 0;
 
-  const [p, t, s, g, v] = await Promise.all([
+  const [p, t, s, g, v, rev] = await Promise.all([
     hasGroups
       ? db
           .select({ id: projects.id, title: projects.title, sub: researchGroups.name })
@@ -90,11 +90,26 @@ export async function GET(req: NextRequest, routeCtx: RouteContext<"/api/t/[slug
       .where(and(eq(venues.tenantId, ctx.tenant.id), contains(venues.name, q)))
       .orderBy(asc(venues.name))
       .limit(PER_TYPE),
+    hasGroups
+      ? db
+          .select({ id: literatureReviews.id, title: literatureReviews.title, sub: literatureReviews.phase })
+          .from(literatureReviews)
+          .where(
+            and(
+              eq(literatureReviews.tenantId, ctx.tenant.id),
+              inArray(literatureReviews.groupId, groupIds),
+              or(contains(literatureReviews.title, q), contains(literatureReviews.topic, q)),
+            ),
+          )
+          .orderBy(asc(literatureReviews.title))
+          .limit(PER_TYPE)
+      : Promise.resolve([]),
   ]);
 
   const base = ctx.basePath;
   const results = [
     ...p.map((r) => ({ type: "Project", title: r.title, sub: r.sub, href: `${base}/projects/${r.id}` })),
+    ...rev.map((r) => ({ type: "Review", title: r.title, sub: r.sub.replace(/_/g, " "), href: `${base}/reviews/${r.id}` })),
     ...t.map((r) => ({ type: "Task", title: r.title, sub: r.sub, href: `${base}/tasks/${r.id}` })),
     ...s.map((r) => ({ type: "Paper", title: r.title, sub: r.sub.replace(/_/g, " "), href: `${base}/submissions/${r.id}` })),
     ...g.map((r) => ({ type: "Group", title: r.title, sub: "", href: `${base}/groups/${r.id}` })),

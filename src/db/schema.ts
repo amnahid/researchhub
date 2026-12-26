@@ -53,6 +53,56 @@ export const DECISIONS = ["minor_revision", "major_revision", "accept", "reject"
 export const NOTIFY_KINDS = ["mention", "assigned", "review", "status"] as const;
 export type NotifyPrefs = Partial<Record<(typeof NOTIFY_KINDS)[number], { email?: boolean; push?: boolean }>> & { other?: { push?: boolean } };
 export const DIGEST_FREQUENCIES = ["off", "daily", "weekly"] as const;
+// Systematic literature reviews (SLR)
+export const REVIEW_PHASES = [
+  "exploratory",
+  "protocol_draft",
+  "protocol_locked",
+  "searching",
+  "screening",
+  "extraction",
+  "synthesis",
+  "manuscript",
+  "completed",
+] as const;
+export const REVIEW_TITLE_STYLES = ["descriptive", "question", "comparative"] as const;
+export const REVIEW_FRAMEWORKS = ["picoc", "pcc", "custom"] as const;
+export const REVIEW_SCREENING_MODES = ["single", "dual_blind"] as const;
+export const REVIEW_CRITERION_KINDS = ["inclusion", "exclusion"] as const;
+export const REVIEW_CHECKLIST_KINDS = [
+  "preliminary",
+  "topic_selection",
+  "prisma_2020",
+  "submission_package",
+] as const;
+
+export type ReviewFrameworkData = {
+  population?: string;
+  intervention?: string;
+  comparison?: string;
+  outcome?: string;
+  context?: string;
+  concept?: string;
+  customNotes?: string;
+  studyDesign?: string;
+  timePeriod?: string;
+};
+
+export type ReviewTopicEvaluation = {
+  importance?: string;
+  researchability?: string;
+  feasibility?: string;
+  scope?: string;
+  contributionFit?: string;
+  interest?: string;
+  workloadNote?: string;
+  grandmaTechnical?: string;
+  grandmaPlain?: string;
+  newspaperNeed?: string;
+  newspaperStakeholders?: string;
+  citationSummary?: string;
+  debateSignals?: string[];
+};
 
 // =============================================================
 // 0. TENANTS & MEMBERSHIPS (multi-tenant workspaces)
@@ -834,6 +884,129 @@ export const submissionReferences = sqliteTable(
 );
 
 // =============================================================
+// 10. SYSTEMATIC LITERATURE REVIEWS (Phase 1: topic & protocol)
+// Scoped per tenant and research group.
+// =============================================================
+
+export const literatureReviews = sqliteTable(
+  "literature_reviews",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    groupId: text("group_id")
+      .notNull()
+      .references(() => researchGroups.id, { onDelete: "cascade" }),
+    projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+    submissionId: text("submission_id").references(() => submissions.id, { onDelete: "set null" }),
+    title: text("title").notNull(),
+    topic: text("topic").notNull(),
+    titleStyle: text("title_style", { enum: REVIEW_TITLE_STYLES }).notNull().default("descriptive"),
+    phase: text("phase", { enum: REVIEW_PHASES }).notNull().default("exploratory"),
+    screeningMode: text("screening_mode", { enum: REVIEW_SCREENING_MODES }).notNull().default("single"),
+    researchArea: text("research_area"),
+    frameworkType: text("framework_type", { enum: REVIEW_FRAMEWORKS }).notNull().default("picoc"),
+    frameworkData: text("framework_data", { mode: "json" }).$type<ReviewFrameworkData>().notNull().default({}),
+    topicEvaluation: text("topic_evaluation", { mode: "json" }).$type<ReviewTopicEvaluation>().notNull().default({}),
+    intendedContribution: text("intended_contribution"),
+    contributionTypes: text("contribution_types", { mode: "json" }).$type<string[]>().notNull().default([]),
+    objective: text("objective"),
+    registryName: text("registry_name"),
+    registryUrl: text("registry_url"),
+    searchStrategyNotes: text("search_strategy_notes"),
+    qualityPlan: text("quality_plan"),
+    synthesisPlan: text("synthesis_plan"),
+    topicApprovedById: text("topic_approved_by_id").references(() => users.id, { onDelete: "set null" }),
+    topicApprovedAt: integer("topic_approved_at", { mode: "timestamp" }),
+    protocolLockedAt: integer("protocol_locked_at", { mode: "timestamp" }),
+    protocolLockedById: text("protocol_locked_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdById: text("created_by_id")
+      .notNull()
+      .references(() => users.id),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    index("literature_reviews_tenant_group_idx").on(t.tenantId, t.groupId),
+    index("literature_reviews_tenant_phase_idx").on(t.tenantId, t.phase),
+  ],
+);
+
+export const reviewQuestions = sqliteTable(
+  "review_questions",
+  {
+    id: id(),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    code: text("code").notNull(),
+    question: text("question").notNull(),
+    position: integer("position").notNull().default(0),
+    createdAt: createdAt(),
+  },
+  (t) => [index("review_questions_review_idx").on(t.reviewId, t.position)],
+);
+
+export const reviewCriteria = sqliteTable(
+  "review_criteria",
+  {
+    id: id(),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: REVIEW_CRITERION_KINDS }).notNull(),
+    code: text("code").notNull(),
+    description: text("description").notNull(),
+    position: integer("position").notNull().default(0),
+    createdAt: createdAt(),
+  },
+  (t) => [index("review_criteria_review_kind_idx").on(t.reviewId, t.kind, t.position)],
+);
+
+export const reviewProtocolChanges = sqliteTable(
+  "review_protocol_changes",
+  {
+    id: id(),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    section: text("section").notNull(),
+    whatChanged: text("what_changed").notNull(),
+    rationale: text("rationale").notNull(),
+    changedById: text("changed_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [index("review_protocol_changes_review_idx").on(t.reviewId, t.createdAt)],
+);
+
+export const reviewChecklists = sqliteTable(
+  "review_checklists",
+  {
+    id: id(),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: REVIEW_CHECKLIST_KINDS }).notNull(),
+    itemKey: text("item_key").notNull(),
+    label: text("label").notNull(),
+    done: integer("done", { mode: "boolean" }).notNull().default(false),
+    note: text("note"),
+    position: integer("position").notNull().default(0),
+    updatedById: text("updated_by_id").references(() => users.id, { onDelete: "set null" }),
+    updatedAt: integer("updated_at", { mode: "timestamp" }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("review_checklists_review_kind_idx").on(t.reviewId, t.kind, t.position),
+    uniqueIndex("review_checklists_review_kind_key_idx").on(t.reviewId, t.kind, t.itemKey),
+  ],
+);
+
+// =============================================================
 // RELATIONS
 // These don't change the database. They tell Drizzle how tables
 // connect so we can write queries like
@@ -851,6 +1024,7 @@ export const tenantsRelations = relations(tenants, ({ one, many }) => ({
   projects: many(projects),
   venues: many(venues),
   submissions: many(submissions),
+  reviews: many(literatureReviews),
 }));
 
 export const tenantMembershipsRelations = relations(tenantMemberships, ({ one }) => ({
@@ -897,6 +1071,7 @@ export const researchGroupsRelations = relations(researchGroups, ({ one, many })
   invites: many(groupInvites),
   projects: many(projects),
   submissions: many(submissions),
+  reviews: many(literatureReviews),
 }));
 
 export const groupMembersRelations = relations(groupMembers, ({ one }) => ({
@@ -939,6 +1114,7 @@ export const projectsRelations = relations(projects, ({ one, many }) => ({
   milestones: many(milestones),
   tasks: many(tasks),
   submissions: many(submissions),
+  reviews: many(literatureReviews),
 }));
 
 export const projectMembersRelations = relations(projectMembers, ({ one }) => ({
@@ -1007,6 +1183,7 @@ export const submissionsRelations = relations(submissions, ({ one, many }) => ({
   versions: many(manuscriptVersions),
   decisions: many(reviewDecisions),
   comments: many(comments),
+  reviews: many(literatureReviews),
 }));
 
 export const submissionAuthorsRelations = relations(submissionAuthors, ({ one }) => ({
@@ -1057,6 +1234,36 @@ export const activityLogsRelations = relations(activityLogs, ({ one }) => ({
   actor: one(users, { fields: [activityLogs.actorId], references: [users.id] }),
 }));
 
+export const literatureReviewsRelations = relations(literatureReviews, ({ one, many }) => ({
+  tenant: one(tenants, { fields: [literatureReviews.tenantId], references: [tenants.id] }),
+  group: one(researchGroups, { fields: [literatureReviews.groupId], references: [researchGroups.id] }),
+  project: one(projects, { fields: [literatureReviews.projectId], references: [projects.id] }),
+  submission: one(submissions, { fields: [literatureReviews.submissionId], references: [submissions.id] }),
+  createdBy: one(users, { fields: [literatureReviews.createdById], references: [users.id] }),
+  questions: many(reviewQuestions),
+  criteria: many(reviewCriteria),
+  protocolChanges: many(reviewProtocolChanges),
+  checklists: many(reviewChecklists),
+}));
+
+export const reviewQuestionsRelations = relations(reviewQuestions, ({ one }) => ({
+  review: one(literatureReviews, { fields: [reviewQuestions.reviewId], references: [literatureReviews.id] }),
+}));
+
+export const reviewCriteriaRelations = relations(reviewCriteria, ({ one }) => ({
+  review: one(literatureReviews, { fields: [reviewCriteria.reviewId], references: [literatureReviews.id] }),
+}));
+
+export const reviewProtocolChangesRelations = relations(reviewProtocolChanges, ({ one }) => ({
+  review: one(literatureReviews, { fields: [reviewProtocolChanges.reviewId], references: [literatureReviews.id] }),
+  changedBy: one(users, { fields: [reviewProtocolChanges.changedById], references: [users.id] }),
+}));
+
+export const reviewChecklistsRelations = relations(reviewChecklists, ({ one }) => ({
+  review: one(literatureReviews, { fields: [reviewChecklists.reviewId], references: [literatureReviews.id] }),
+  updatedBy: one(users, { fields: [reviewChecklists.updatedById], references: [users.id] }),
+}));
+
 // Handy TypeScript types, e.g. `User` = one row of the users table
 export type Tenant = typeof tenants.$inferSelect;
 export type TenantMembership = typeof tenantMemberships.$inferSelect;
@@ -1068,3 +1275,8 @@ export type Project = typeof projects.$inferSelect;
 export type Task = typeof tasks.$inferSelect;
 export type Submission = typeof submissions.$inferSelect;
 export type Venue = typeof venues.$inferSelect;
+export type LiteratureReview = typeof literatureReviews.$inferSelect;
+export type ReviewQuestion = typeof reviewQuestions.$inferSelect;
+export type ReviewCriterion = typeof reviewCriteria.$inferSelect;
+export type ReviewProtocolChange = typeof reviewProtocolChanges.$inferSelect;
+export type ReviewChecklistItem = typeof reviewChecklists.$inferSelect;

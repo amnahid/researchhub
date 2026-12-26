@@ -13,6 +13,7 @@ import { db } from "@/db";
 import {
   groupInvites,
   groupMembers,
+  literatureReviews,
   milestones,
   projects,
   submissions,
@@ -22,7 +23,7 @@ import {
 import { Timeline, type TimelineRow } from "@/components/timeline";
 import { requireTenantAccess } from "@/lib/tenant";
 import { canManageTenantGroup, canViewTenantGroup, getTenantGroup } from "@/lib/groups";
-import { Button, Card, PageHeader, ProjectStatusBadge, formatDate } from "@/components/ui";
+import { Button, Card, PageHeader, ProjectStatusBadge, ReviewPhaseBadge, formatDate } from "@/components/ui";
 import { ActivityFeed } from "@/components/activity-feed";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
@@ -75,6 +76,16 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
     .from(projects)
     .where(and(eq(projects.tenantId, ctx.tenant.id), eq(projects.groupId, group.id)))
     .orderBy(asc(projects.title));
+
+  const groupReviews = await db
+    .select({
+      id: literatureReviews.id,
+      title: literatureReviews.title,
+      phase: literatureReviews.phase,
+    })
+    .from(literatureReviews)
+    .where(and(eq(literatureReviews.tenantId, ctx.tenant.id), eq(literatureReviews.groupId, group.id)))
+    .orderBy(asc(literatureReviews.title));
 
   // Group timeline: each project as a bar from its start to its end,
   // with its milestones as diamonds
@@ -154,7 +165,9 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
       ? `This group has ${groupProjects.length} project${groupProjects.length === 1 ? "" : "s"}. Delete or move them first.`
       : submissionCount.n > 0
         ? `This group has ${submissionCount.n} paper submission${submissionCount.n === 1 ? "" : "s"}. They would be lost.`
-        : null;
+        : groupReviews.length > 0
+          ? `This group has ${groupReviews.length} systematic review${groupReviews.length === 1 ? "" : "s"}. Delete them first.`
+          : null;
 
   return (
     <>
@@ -253,6 +266,32 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
                       {p.title}
                     </Link>
                     <ProjectStatusBadge status={p.status} />
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
+
+          <Card>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-semibold text-slate-900">Systematic reviews ({groupReviews.length})</h2>
+              <Link
+                href={`${ctx.basePath}/reviews/new?group=${group.id}`}
+                className="text-sm font-medium text-indigo-600 hover:text-indigo-700"
+              >
+                New review
+              </Link>
+            </div>
+            {groupReviews.length === 0 ? (
+              <p className="mt-3 text-sm text-slate-500">No systematic reviews yet.</p>
+            ) : (
+              <ul className="mt-1 divide-y divide-slate-100">
+                {groupReviews.map((r) => (
+                  <li key={r.id} className="flex items-center justify-between gap-4 py-3">
+                    <Link href={`${ctx.basePath}/reviews/${r.id}`} className="text-sm font-medium text-slate-900 hover:text-indigo-700">
+                      {r.title}
+                    </Link>
+                    <ReviewPhaseBadge phase={r.phase} />
                   </li>
                 ))}
               </ul>

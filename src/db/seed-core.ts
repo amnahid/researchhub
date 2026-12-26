@@ -13,6 +13,7 @@ import { drizzle } from "drizzle-orm/libsql";
 import * as s from "./schema";
 import { removeFolder, saveFile } from "../lib/storage";
 import { DEMO_ADMIN_TOTP_SECRET } from "../lib/demo";
+import { initialChecklistRows } from "../lib/review-templates";
 import { encryptTotpSecret } from "../lib/totp";
 
 export type SeedOptions = {
@@ -141,6 +142,11 @@ export async function seedDatabase(options: SeedOptions = {}) {
     await tx.delete(s.submissionReferences);
     await tx.delete(s.projectReferences);
     await tx.delete(s.libraryReferences);
+    await tx.delete(s.reviewChecklists);
+    await tx.delete(s.reviewProtocolChanges);
+    await tx.delete(s.reviewCriteria);
+    await tx.delete(s.reviewQuestions);
+    await tx.delete(s.literatureReviews);
     await tx.delete(s.taskAttachments);
     await tx.delete(s.taskChecklistItems);
     await tx.delete(s.pushOutbox);
@@ -552,6 +558,94 @@ export async function seedDatabase(options: SeedOptions = {}) {
       { tenantId, actorId: arif.id, action: "moved task \"Preprocess CIC-IoT-2023 dataset\" to In review", entityType: "task", entityId: reviewTask.id, groupId: netsec.id, projectId: ids.id, createdAt: daysFromNow(-1) },
       { tenantId, actorId: arif.id, action: "sent submission for internal review", entityType: "submission", entityId: sub1.id, groupId: netsec.id, projectId: ids.id, createdAt: daysFromNow(-1) },
       { tenantId: bioTenantId, actorId: bioSup.id, action: "created project Protein Folding Benchmark", entityType: "project", entityId: folding.id, groupId: genomics.id, projectId: folding.id, createdAt: daysFromNow(-20) },
+    ]);
+
+    // ---------- SYSTEMATIC LITERATURE REVIEWS ----------
+    log("🔎 Creating sample systematic literature reviews...");
+    const [uavReview, bioReview] = await tx
+      .insert(s.literatureReviews)
+      .values([
+        {
+          id: "review-uav-vio",
+          tenantId,
+          groupId: netsec.id,
+          title: "Visual-Inertial Odometry for Resource-Constrained UAV Navigation: A Systematic Review",
+          topic: "Evaluating computationally efficient visual-inertial state-estimation methods for small aerial robots operating in GPS-denied environments.",
+          titleStyle: "descriptive",
+          phase: "protocol_draft",
+          screeningMode: "dual_blind",
+          researchArea: "Security",
+          frameworkType: "picoc",
+          frameworkData: {
+            population: "Embedded multi-rotor UAVs and small aerial robots",
+            intervention: "Visual-Inertial Odometry (VIO) approaches",
+            comparison: "Alternative VIO methods or estimator baselines",
+            outcome: "Localization error, drift, latency, memory, power",
+            context: "Resource-constrained hardware, GPS-denied indoor/outdoor settings",
+            studyDesign: "Simulation, hardware benchmark, real-world flight",
+            timePeriod: "2018–2026",
+          },
+          topicEvaluation: {
+            importance: "Safe autonomous flight without GPS requires reliable low-power state estimation.",
+            feasibility: "Literature review focused on published evaluations fits our semester schedule.",
+            grandmaTechnical: "Evaluating computationally efficient visual-inertial state-estimation methods for resource-constrained aerial platforms.",
+            grandmaPlain: "How can a small drone work out where it is without GPS while using limited computing power?",
+            newspaperNeed: "GPS-denied navigation supports indoor inspection and disaster response.",
+            newspaperStakeholders: "Robotics engineers, rescue teams, infrastructure operators",
+            citationSummary: "Studies report conflicting accuracy–latency trade-offs across datasets and embedded boards.",
+            debateSignals: ["competing_methods", "inconsistent_evaluation", "missing_deployment"],
+          },
+          objective: "To systematically characterize and compare localization performance, computational requirements, and deployment evidence of VIO approaches for UAV navigation.",
+          intendedContribution: "Synthesizing accuracy, latency, energy, and real-UAV validation reporting consistency across VIO categories.",
+          contributionTypes: ["taxonomy", "comparison", "deployment", "evaluation_audit"],
+          topicApprovedById: kamal.id,
+          topicApprovedAt: daysFromNow(-5),
+          createdById: arif.id,
+        },
+        {
+          id: "review-bio-fold",
+          tenantId: bioTenantId,
+          groupId: genomics.id,
+          title: "Deep Learning Benchmarks for Protein Structure Prediction: A Systematic Review",
+          topic: "Cataloging evaluation protocols and out-of-distribution generalization benchmarks for neural protein folding models.",
+          titleStyle: "descriptive",
+          phase: "exploratory",
+          screeningMode: "single",
+          frameworkType: "pcc",
+          frameworkData: {
+            population: "Protein structure prediction models",
+            concept: "Benchmark datasets and accuracy metrics (pLDDT, TM-score, GDT_TS)",
+            context: "Peer-reviewed computational biology literature (2020–2026)",
+          },
+          createdById: bioRes.id,
+        },
+      ])
+      .returning();
+
+    await tx.insert(s.reviewQuestions).values([
+      { reviewId: uavReview.id, code: "RQ1", question: "What VIO approaches are used for UAV autonomous navigation?", position: 0 },
+      { reviewId: uavReview.id, code: "RQ2", question: "How are localization accuracy, robustness, and efficiency evaluated?", position: 1 },
+      { reviewId: uavReview.id, code: "RQ3", question: "How are these approaches validated on real UAV platforms?", position: 2 },
+      { reviewId: bioReview.id, code: "RQ1", question: "Which benchmark datasets are most frequently used to evaluate folding models?", position: 0 },
+      { reviewId: bioReview.id, code: "RQ2", question: "How consistently is inference compute cost reported across studies?", position: 1 },
+    ]);
+
+    await tx.insert(s.reviewCriteria).values([
+      { reviewId: uavReview.id, kind: "inclusion", code: "IC1", description: "Addresses UAVs or small aerial robots using visual-inertial estimation.", position: 0 },
+      { reviewId: uavReview.id, kind: "inclusion", code: "IC2", description: "Reports quantitative localization, robustness, or computational outcomes.", position: 1 },
+      { reviewId: uavReview.id, kind: "inclusion", code: "IC3", description: "Peer-reviewed study published between 2018 and 2026.", position: 2 },
+      { reviewId: uavReview.id, kind: "exclusion", code: "EC1", description: "Exclusively addresses non-aerial robots with no aerial applicability.", position: 0 },
+      { reviewId: uavReview.id, kind: "exclusion", code: "EC2", description: "Editorials, blog posts, or non-peer-reviewed summaries.", position: 1 },
+    ]);
+
+    const uavChecklist = initialChecklistRows(uavReview.id).map((row) =>
+      row.kind === "preliminary" && row.position < 5
+        ? { ...row, done: true, updatedById: arif.id, updatedAt: daysFromNow(-3) }
+        : row,
+    );
+    await tx.insert(s.reviewChecklists).values([
+      ...uavChecklist,
+      ...initialChecklistRows(bioReview.id),
     ]);
   });
 
