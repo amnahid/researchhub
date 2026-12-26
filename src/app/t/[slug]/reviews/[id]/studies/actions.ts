@@ -49,6 +49,8 @@ function refreshTracker(basePath: string, reviewId: string) {
   revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
   revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
   revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/synthesis`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/manuscript`);
 }
 
 // ---------------- APPLY EXTRACTION TEMPLATE ----------------

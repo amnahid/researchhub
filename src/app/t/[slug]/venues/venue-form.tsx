@@ -6,6 +6,7 @@ import { useCloseOnSuccess } from "@/components/dialog";
 import { useResultToast } from "@/components/toast";
 import { Button, Field, FormMessage, SelectField } from "@/components/ui";
 import { toDateInput } from "@/lib/dates";
+import { VENUE_REVIEW_POLICY_LABELS, type VenueReviewPolicy } from "@/lib/review-synthesis";
 import { createVenue, updateVenue } from "./actions";
 
 type Props = {
@@ -19,6 +20,10 @@ type Props = {
     quartile: string | null;
     url: string | null;
     deadline: Date | null;
+    acceptsSystematicReviews?: VenueReviewPolicy | null;
+    indexingNote?: string | null;
+    openAccessFeeNote?: string | null;
+    methodExpectations?: string | null;
   };
 };
 
@@ -65,6 +70,46 @@ export function VenueForm({ tenantSlug, venue, types }: Props) {
         />
       </div>
       <Field label="Website" name="url" type="url" placeholder="https://" defaultValue={v?.url ?? venue?.url ?? ""} errors={state?.errors?.url} />
+      <details className="rounded-md border border-slate-200 bg-slate-50/50 p-3">
+        <summary className="cursor-pointer text-xs font-semibold text-slate-700">
+          Systematic review policy (optional, §28)
+        </summary>
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <SelectField
+            id="venue-accepts-reviews"
+            label="Accepts systematic reviews"
+            name="acceptsSystematicReviews"
+            placeholder="Not specified"
+            options={Object.entries(VENUE_REVIEW_POLICY_LABELS).map(([val, lbl]) => ({ value: val, label: lbl }))}
+            defaultValue={v?.acceptsSystematicReviews ?? venue?.acceptsSystematicReviews ?? ""}
+            errors={state?.errors?.acceptsSystematicReviews}
+          />
+          <Field
+            id="venue-indexing"
+            label="Indexing status"
+            name="indexingNote"
+            placeholder="e.g. SCIE, Scopus"
+            defaultValue={v?.indexingNote ?? venue?.indexingNote ?? ""}
+            errors={state?.errors?.indexingNote}
+          />
+          <Field
+            id="venue-oa-fee"
+            label="Open access / fees"
+            name="openAccessFeeNote"
+            placeholder="e.g. Hybrid; APC optional"
+            defaultValue={v?.openAccessFeeNote ?? venue?.openAccessFeeNote ?? ""}
+            errors={state?.errors?.openAccessFeeNote}
+          />
+          <Field
+            id="venue-method-exp"
+            label="Methodological expectations"
+            name="methodExpectations"
+            placeholder="e.g. PRISMA 2020 + quality appraisal"
+            defaultValue={v?.methodExpectations ?? venue?.methodExpectations ?? ""}
+            errors={state?.errors?.methodExpectations}
+          />
+        </div>
+      </details>
       <Button type="submit" disabled={pending}>
         {pending ? "Saving..." : venue ? "Save venue" : "Create venue"}
       </Button>

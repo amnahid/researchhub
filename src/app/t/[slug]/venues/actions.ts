@@ -5,7 +5,7 @@ import { redirect } from "next/navigation";
 import { and, count, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { QUARTILES, submissions, venues } from "@/db/schema";
+import { QUARTILES, VENUE_REVIEW_POLICIES, submissions, venues } from "@/db/schema";
 import { parseDateInput } from "@/lib/dates";
 import type { FormState } from "@/lib/form-state";
 import { requireTenantRole } from "@/lib/tenant";
@@ -17,6 +17,10 @@ const VenueSchema = z.object({
   quartile: z.union([z.enum(QUARTILES), z.literal("")], "Choose a quartile"),
   url: z.union([z.url({ protocol: /^https?$/, error: "Enter a full web address, starting with https://" }).max(500), z.literal("")]),
   deadline: z.string().max(100),
+  acceptsSystematicReviews: z.union([z.enum(VENUE_REVIEW_POLICIES), z.literal("")]),
+  indexingNote: z.string().trim().max(200),
+  openAccessFeeNote: z.string().trim().max(200),
+  methodExpectations: z.string().trim().max(300),
 });
 
 function readVenue(formData: FormData) {
@@ -27,6 +31,10 @@ function readVenue(formData: FormData) {
     quartile: String(formData.get("quartile") ?? ""),
     url: String(formData.get("url") ?? "").trim(),
     deadline: String(formData.get("deadline") ?? ""),
+    acceptsSystematicReviews: String(formData.get("acceptsSystematicReviews") ?? ""),
+    indexingNote: String(formData.get("indexingNote") ?? ""),
+    openAccessFeeNote: String(formData.get("openAccessFeeNote") ?? ""),
+    methodExpectations: String(formData.get("methodExpectations") ?? ""),
   };
 }
 
@@ -38,6 +46,10 @@ function toRow(d: z.infer<typeof VenueSchema>) {
     quartile: d.type === "journal" && d.quartile ? d.quartile : null,
     url: d.url || null,
     deadline: parseDateInput(d.deadline),
+    acceptsSystematicReviews: d.acceptsSystematicReviews || null,
+    indexingNote: d.indexingNote || null,
+    openAccessFeeNote: d.openAccessFeeNote || null,
+    methodExpectations: d.methodExpectations || null,
   };
 }
 

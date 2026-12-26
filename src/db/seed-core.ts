@@ -16,6 +16,7 @@ import { removeFolder, saveFile } from "../lib/storage";
 import { DEMO_ADMIN_TOTP_SECRET } from "../lib/demo";
 import { templateFieldRows } from "../lib/extraction-templates";
 import { prismaChecklistRows } from "../lib/prisma";
+import { defaultQualityCriteriaRows, submissionPackageChecklistRows } from "../lib/review-synthesis";
 import { initialChecklistRows } from "../lib/review-templates";
 import { encryptTotpSecret } from "../lib/totp";
 
@@ -144,6 +145,11 @@ export async function seedDatabase(options: SeedOptions = {}) {
     await tx.delete(s.notifications);
     await tx.delete(s.submissionReferences);
     await tx.delete(s.projectReferences);
+    await tx.delete(s.reviewTargetVenues);
+    await tx.delete(s.reviewStudyTaxonomy);
+    await tx.delete(s.reviewTaxonomyNodes);
+    await tx.delete(s.reviewQualityAssessments);
+    await tx.delete(s.reviewQualityCriteria);
     await tx.delete(s.reviewGapLinks);
     await tx.delete(s.reviewGaps);
     await tx.delete(s.reviewExistingReviews);
@@ -408,7 +414,18 @@ export async function seedDatabase(options: SeedOptions = {}) {
     const [ieeeAccess, compSec, eswa, iccit, , natureMethods] = await tx
       .insert(s.venues)
       .values([
-        { tenantId, name: "IEEE Access", type: "journal", publisher: "IEEE", quartile: "Q1", url: "https://ieeeaccess.ieee.org" },
+        {
+          tenantId,
+          name: "IEEE Access",
+          type: "journal",
+          publisher: "IEEE",
+          quartile: "Q1",
+          url: "https://ieeeaccess.ieee.org",
+          acceptsSystematicReviews: "yes",
+          indexingNote: "SCIE, Scopus",
+          openAccessFeeNote: "Gold Open Access (APC applies)",
+          methodExpectations: "PRISMA 2020 + quality appraisal expected",
+        },
         { tenantId, name: "Computers & Security", type: "journal", publisher: "Elsevier", quartile: "Q1" },
         { tenantId, name: "Expert Systems with Applications", type: "journal", publisher: "Elsevier", quartile: "Q1" },
         { tenantId, name: "International Conference on Computer and Information Technology (ICCIT)", type: "conference", publisher: "IEEE", deadline: daysFromNow(25) },
@@ -633,6 +650,12 @@ export async function seedDatabase(options: SeedOptions = {}) {
             "Embedded hardware?": "Yes",
             "Accuracy comparison?": "Yes",
             "Energy analysis?": "Yes",
+          },
+          synthesisApproach: "narrative",
+          synthesisRationale: "Included studies report heterogeneous hardware, datasets, and metrics; structured narrative synthesis is appropriate.",
+          manuscriptDraft: {
+            abstract: "This systematic literature review evaluates computational efficiency, localization accuracy, and real-UAV deployment evidence of visual-inertial odometry methods for GPS-denied aerial robots.",
+            introduction: "Small autonomous UAVs operating in GPS-denied environments rely on lightweight visual-inertial state estimation.",
           },
           topicApprovedById: kamal.id,
           topicApprovedAt: daysFromNow(-5),
@@ -1110,6 +1133,71 @@ export async function seedDatabase(options: SeedOptions = {}) {
       { tenantId, reviewId: uavReview.id, gapId: gap1.id, studyId: uavP4.id, stance: "supports", note: "Benchmarks latency across embedded boards without energy meters." },
       { tenantId, reviewId: uavReview.id, gapId: gap1.id, studyId: uavP2.id, stance: "challenges", note: "Check if follow-up evaluations add onboard power benchmarks." },
       { tenantId, reviewId: uavReview.id, gapId: gap2.id, studyId: uavP1.id, stance: "supports", note: "Notes sensitivity to low-texture and aggressive motion." },
+    ]);
+
+    // Phase 4 seeded submission package checklist, quality rubric/assessments, taxonomy & target venues
+    await tx.insert(s.reviewChecklists).values(submissionPackageChecklistRows(uavReview.id));
+
+    const uavQaCriteria = await tx
+      .insert(s.reviewQualityCriteria)
+      .values(defaultQualityCriteriaRows(tenantId, uavReview.id))
+      .returning();
+    await tx.insert(s.reviewQualityAssessments).values(
+      uavQaCriteria.map((c, idx) => ({
+        tenantId,
+        reviewId: uavReview.id,
+        studyId: uavP1.id,
+        criterionId: c.id,
+        judgment: idx < 5 ? ("yes" as const) : idx < 7 ? ("partial" as const) : ("yes" as const),
+        note: idx === 5 ? "Open-source code available; hardware power telemetry omitted." : null,
+        assessedById: arif.id,
+      })),
+    );
+
+    const [taxFeature] = await tx
+      .insert(s.reviewTaxonomyNodes)
+      .values([
+        { tenantId, reviewId: uavReview.id, name: "Feature-based VIO", description: "Tracks sparse visual features across keyframes", position: 0 },
+        { tenantId, reviewId: uavReview.id, name: "Direct VIO", description: "Minimizes photometric error directly", position: 1 },
+        { tenantId, reviewId: uavReview.id, name: "Hybrid / Learning VIO", description: "Combines geometric estimation with neural modules", position: 2 },
+      ])
+      .returning();
+    await tx.insert(s.reviewStudyTaxonomy).values({
+      tenantId,
+      reviewId: uavReview.id,
+      studyId: uavP1.id,
+      nodeId: taxFeature.id,
+    });
+
+    await tx.insert(s.reviewTargetVenues).values([
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        venueId: ieeeAccess.id,
+        name: ieeeAccess.name,
+        venueType: ieeeAccess.type,
+        website: ieeeAccess.url,
+        acceptsReviews: "yes",
+        indexingStatus: ieeeAccess.indexingNote,
+        feeNote: ieeeAccess.openAccessFeeNote,
+        methodExpectations: ieeeAccess.methodExpectations,
+        status: "primary",
+        scopeFit: "Broad engineering audience; accepts systematic reviews on UAV navigation.",
+        createdById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        name: "Robotics and Autonomous Systems",
+        venueType: "journal",
+        website: "https://www.sciencedirect.com/journal/robotics-and-autonomous-systems",
+        acceptsReviews: "conditional",
+        indexingStatus: "SCIE, Scopus",
+        feeNote: "Hybrid (subscription free; OA APC optional)",
+        scopeFit: "Strong fit for aerial robotics perception and VIO comparisons.",
+        status: "shortlisted",
+        createdById: kamal.id,
+      },
     ]);
   });
 

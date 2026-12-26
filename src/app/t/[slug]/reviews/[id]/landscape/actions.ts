@@ -42,6 +42,8 @@ function refreshLandscape(basePath: string, reviewId: string) {
   revalidatePath(`${basePath}/reviews/${reviewId}`);
   revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
   revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/synthesis`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/manuscript`);
 }
 
 function optionalYear(raw: string): number | null | "invalid" {

@@ -16,7 +16,9 @@ import {
   literatureReviews,
   projects,
   researchGroups,
+  reviewQualityCriteria,
   reviewStudies,
+  reviewTaxonomyNodes,
   submissions,
 } from "@/db/schema";
 import { viewableTenantGroupIds } from "./projects";
@@ -199,6 +201,46 @@ export async function validateReviewStudyLink(
         eq(reviewStudies.id, studyId),
         eq(reviewStudies.tenantId, tenantId),
         eq(reviewStudies.reviewId, reviewId),
+      ),
+    );
+  return !!row;
+}
+
+// Verify a linked quality criterion belongs to the exact same tenant AND review
+export async function validateReviewQualityCriterionLink(
+  tenantId: string,
+  reviewId: string,
+  criterionId: string,
+  database: DbOrTx = db,
+): Promise<boolean> {
+  const [row] = await database
+    .select({ id: reviewQualityCriteria.id })
+    .from(reviewQualityCriteria)
+    .where(
+      and(
+        eq(reviewQualityCriteria.id, criterionId),
+        eq(reviewQualityCriteria.tenantId, tenantId),
+        eq(reviewQualityCriteria.reviewId, reviewId),
+      ),
+    );
+  return !!row;
+}
+
+// Verify a linked taxonomy node belongs to the exact same tenant AND review
+export async function validateReviewTaxonomyNodeLink(
+  tenantId: string,
+  reviewId: string,
+  nodeId: string,
+  database: DbOrTx = db,
+): Promise<boolean> {
+  const [row] = await database
+    .select({ id: reviewTaxonomyNodes.id })
+    .from(reviewTaxonomyNodes)
+    .where(
+      and(
+        eq(reviewTaxonomyNodes.id, nodeId),
+        eq(reviewTaxonomyNodes.tenantId, tenantId),
+        eq(reviewTaxonomyNodes.reviewId, reviewId),
       ),
     );
   return !!row;

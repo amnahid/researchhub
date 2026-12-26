@@ -14,8 +14,11 @@ import {
   reviewExistingReviews,
   reviewExtractionValues,
   reviewGaps,
+  reviewQualityAssessments,
   reviewScreeningVotes,
   reviewStudies,
+  reviewTargetVenues,
+  reviewTaxonomyNodes,
   tasks,
 } from "@/db/schema";
 import { canViewTenantGroup } from "./groups";
@@ -92,7 +95,7 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
   if (kind === "review") {
     const access = await getTenantReviewAccess(scope, id);
     if (!access?.canView) return null;
-    const [[row], [st], [vt], [ext], [gp], [er]] = await Promise.all([
+    const [[row], [st], [vt], [ext], [gp], [er], [qa], [tx], [tv]] = await Promise.all([
       db
         .select({ n: count(), at: max(activityLogs.createdAt) })
         .from(activityLogs)
@@ -123,6 +126,18 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
         .select({ n: count(), at: max(reviewExistingReviews.updatedAt) })
         .from(reviewExistingReviews)
         .where(and(eq(reviewExistingReviews.tenantId, scope.tenantId), eq(reviewExistingReviews.reviewId, id))),
+      db
+        .select({ n: count(), at: max(reviewQualityAssessments.updatedAt) })
+        .from(reviewQualityAssessments)
+        .where(and(eq(reviewQualityAssessments.tenantId, scope.tenantId), eq(reviewQualityAssessments.reviewId, id))),
+      db
+        .select({ n: count(), at: max(reviewTaxonomyNodes.createdAt) })
+        .from(reviewTaxonomyNodes)
+        .where(and(eq(reviewTaxonomyNodes.tenantId, scope.tenantId), eq(reviewTaxonomyNodes.reviewId, id))),
+      db
+        .select({ n: count(), at: max(reviewTargetVenues.updatedAt) })
+        .from(reviewTargetVenues)
+        .where(and(eq(reviewTargetVenues.tenantId, scope.tenantId), eq(reviewTargetVenues.reviewId, id))),
     ]);
     const { review } = access;
     return hash([
@@ -142,6 +157,12 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
       gp.at,
       er.n,
       er.at,
+      qa.n,
+      qa.at,
+      tx.n,
+      tx.at,
+      tv.n,
+      tv.at,
     ]);
   }
 

@@ -3,6 +3,7 @@ import { and, asc, count, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { submissions, venues } from "@/db/schema";
 import { contains } from "@/lib/search";
+import { VENUE_REVIEW_POLICY_LABELS } from "@/lib/review-synthesis";
 import { labelFor } from "@/lib/settings";
 import { requireTenantAccess } from "@/lib/tenant";
 import { textParam, withParams } from "@/lib/url";
@@ -93,13 +94,29 @@ export default async function VenuesPage(props: PageProps<"/t/[slug]/venues">) {
                 return (
                   <tr key={v.id} className={cn(past && "text-slate-400")}>
                     <td className="px-4 py-3 font-medium text-slate-900">
-                      {v.url ? (
-                        <a href={v.url} target="_blank" rel="noreferrer" className="hover:text-indigo-700">
-                          {v.name}
-                        </a>
-                      ) : (
-                        v.name
-                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {v.url ? (
+                          <a href={v.url} target="_blank" rel="noreferrer" className="hover:text-indigo-700">
+                            {v.name}
+                          </a>
+                        ) : (
+                          v.name
+                        )}
+                        {v.acceptsSystematicReviews && (
+                          <span
+                            title={v.methodExpectations ?? v.indexingNote ?? undefined}
+                            className={cn(
+                              "rounded-full px-2 py-0.5 text-[10px] font-medium",
+                              v.acceptsSystematicReviews === "yes" && "bg-emerald-50 text-emerald-800",
+                              v.acceptsSystematicReviews === "conditional" && "bg-amber-50 text-amber-800",
+                              v.acceptsSystematicReviews === "no" && "bg-rose-50 text-rose-700",
+                              v.acceptsSystematicReviews === "unknown" && "bg-slate-100 text-slate-600",
+                            )}
+                          >
+                            {VENUE_REVIEW_POLICY_LABELS[v.acceptsSystematicReviews]}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-3">{labelFor(v.type)}</td>
                     <td className="px-4 py-3">{v.publisher ?? "—"}</td>

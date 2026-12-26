@@ -1,0 +1,665 @@
+// =============================================================
+// QUALITY APPRAISAL, TAXONOMY & SYNTHESIS
+// (/t/[slug]/reviews/[id]/synthesis)
+// Implements Guide Part V (§25–§26), Principles #10–#12, and
+// VOSviewer CSV export. Pure CSP-safe JSX charts inline.
+// =============================================================
+
+import Link from "next/link";
+import { notFound, redirect } from "next/navigation";
+import { and, asc, eq } from "drizzle-orm";
+import { db } from "@/db";
+import {
+  libraryReferences,
+  projects,
+  reviewExtractionFields,
+  reviewExtractionValues,
+  reviewQualityAssessments,
+  reviewQualityCriteria,
+  reviewStudies,
+  reviewStudyTaxonomy,
+  reviewTaxonomyNodes,
+  submissions,
+  users,
+} from "@/db/schema";
+import { formatExtractionCell } from "@/lib/extraction-templates";
+import {
+  checkComparisonComparability,
+  computeSynthesisCharts,
+  summarizeQualityAssessments,
+  type QualityJudgment,
+} from "@/lib/review-synthesis";
+import { getTenantReviewAccess } from "@/lib/reviews";
+import { requireTenantAccess } from "@/lib/tenant";
+import { textParam } from "@/lib/url";
+import { ActionForm } from "@/components/action-form";
+import { Button, Card, EmptyState, FilterLinks, cn } from "@/components/ui";
+import { ReviewHeader } from "../review-header";
+import {
+  deleteQualityCriterion,
+  deleteTaxonomyNode,
+  loadDefaultQualityCriteria,
+} from "./actions";
+import {
+  AddQualityCriterionForm,
+  AddTaxonomyNodeForm,
+  StudyQualityForm,
+  StudyTaxonomyForm,
+  SynthesisApproachForm,
+} from "./synthesis-workbench";
+
+export const metadata = { title: "Quality & Synthesis" };
+
+export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/reviews/[id]/synthesis">) {
+  const { slug, id } = await props.params;
+  const ctx = await requireTenantAccess(slug);
+  const access = await getTenantReviewAccess(ctx, id);
+  if (!access) notFound();
+  if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
+
+  const { review, group } = access;
+  const sp = await props.searchParams;
+  const viewParam = textParam(sp.view);
+  const activeView = ["quality", "taxonomy", "compare", "charts"].includes(viewParam) ? viewParam : "quality";
+  const scopeParam = textParam(sp.scope) === "all" ? "all" : "included";
+
+  const [
+    allStudies,
+    criteria,
+    assessments,
+    taxNodes,
+    taxLinks,
+    extFields,
+    extValues,
+    [linkedProject],
+    [linkedSubmission],
+    [approver],
+    [locker],
+  ] = await Promise.all([
+    db
+      .select({
+        id: reviewStudies.id,
+        paperCode: reviewStudies.paperCode,
+        pool: reviewStudies.pool,
+        finalDecision: reviewStudies.finalDecision,
+        title: libraryReferences.title,
+        authors: libraryReferences.authors,
+        year: libraryReferences.year,
+        venue: libraryReferences.venue,
+      })
+      .from(reviewStudies)
+      .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+      .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)))
+      .orderBy(asc(reviewStudies.paperCode)),
+    db
+      .select()
+      .from(reviewQualityCriteria)
+      .where(and(eq(reviewQualityCriteria.tenantId, ctx.tenant.id), eq(reviewQualityCriteria.reviewId, review.id)))
+      .orderBy(asc(reviewQualityCriteria.position)),
+    db
+      .select()
+      .from(reviewQualityAssessments)
+      .where(
+        and(
+          eq(reviewQualityAssessments.tenantId, ctx.tenant.id),
+          eq(reviewQualityAssessments.reviewId, review.id),
+        ),
+      ),
+    db
+      .select()
+      .from(reviewTaxonomyNodes)
+      .where(and(eq(reviewTaxonomyNodes.tenantId, ctx.tenant.id), eq(reviewTaxonomyNodes.reviewId, review.id)))
+      .orderBy(asc(reviewTaxonomyNodes.position)),
+    db
+      .select()
+      .from(reviewStudyTaxonomy)
+      .where(and(eq(reviewStudyTaxonomy.tenantId, ctx.tenant.id), eq(reviewStudyTaxonomy.reviewId, review.id))),
+    db
+      .select()
+      .from(reviewExtractionFields)
+      .where(and(eq(reviewExtractionFields.tenantId, ctx.tenant.id), eq(reviewExtractionFields.reviewId, review.id)))
+      .orderBy(asc(reviewExtractionFields.position)),
+    db
+      .select()
+      .from(reviewExtractionValues)
+      .where(and(eq(reviewExtractionValues.tenantId, ctx.tenant.id), eq(reviewExtractionValues.reviewId, review.id))),
+    review.projectId
+      ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
+      : Promise.resolve([]),
+    review.submissionId
+      ? db.select({ id: submissions.id, title: submissions.title }).from(submissions).where(eq(submissions.id, review.submissionId))
+      : Promise.resolve([]),
+    review.topicApprovedById
+      ? db.select({ name: users.name }).from(users).where(eq(users.id, review.topicApprovedById))
+      : Promise.resolve([]),
+    review.protocolLockedById
+      ? db.select({ name: users.name }).from(users).where(eq(users.id, review.protocolLockedById))
+      : Promise.resolve([]),
+  ]);
+
+  const includedStudies = allStudies.filter((s) => s.pool === "formal" && s.finalDecision === "included");
+  const studies = scopeParam === "all" ? allStudies : includedStudies;
+  const studyIds = studies.map((s) => s.id);
+
+  const qualitySummary = summarizeQualityAssessments(criteria, studyIds, assessments);
+  const valueMap = new Map(extValues.map((v) => [`${v.studyId}:${v.fieldId}`, v]));
+  const contextFields = extFields.filter((f) => f.isComparisonContext);
+  const comparability = checkComparisonComparability(studyIds, contextFields, valueMap);
+  const chartsData = computeSynthesisCharts(studies, taxNodes, taxLinks, extFields, extValues);
+
+  const baseUrl = `${ctx.basePath}/reviews/${review.id}/synthesis`;
+  const viewHref = (view: string, sc = scopeParam) =>
+    `${baseUrl}?view=${view}${sc === "all" ? "&scope=all" : ""}`;
+
+  // Build lookup maps
+  const nodeById = new Map(taxNodes.map((n) => [n.id, n]));
+  const studyCodeById = new Map(allStudies.map((s) => [s.id, s.paperCode]));
+  const nodesByStudy = new Map<string, string[]>();
+  const studiesByNode = new Map<string, string[]>();
+  for (const link of taxLinks) {
+    const nArr = nodesByStudy.get(link.studyId) ?? [];
+    nArr.push(link.nodeId);
+    nodesByStudy.set(link.studyId, nArr);
+    const sArr = studiesByNode.get(link.nodeId) ?? [];
+    sArr.push(link.studyId);
+    studiesByNode.set(link.nodeId, sArr);
+  }
+
+  // Recursive helper to flatten taxonomy tree with indentation depth
+  const flatTree: { node: (typeof taxNodes)[number]; depth: number }[] = [];
+  const visited = new Set<string>();
+  function visit(parentId: string | null, depth: number) {
+    for (const n of taxNodes) {
+      if ((n.parentId ?? null) === parentId && !visited.has(n.id)) {
+        visited.add(n.id);
+        flatTree.push({ node: n, depth });
+        visit(n.id, depth + 1);
+      }
+    }
+  }
+  visit(null, 0);
+  for (const n of taxNodes) {
+    if (!visited.has(n.id)) flatTree.push({ node: n, depth: 0 });
+  }
+
+  return (
+    <>
+      <ReviewHeader
+        basePath={ctx.basePath}
+        review={review}
+        group={group}
+        linkedProject={linkedProject ?? null}
+        linkedSubmission={linkedSubmission ?? null}
+        approverName={approver?.name ?? null}
+        lockerName={locker?.name ?? null}
+        activeTab="synthesis"
+      />
+
+      <div className="space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+          <FilterLinks
+            label="Synthesis views"
+            items={[
+              { href: viewHref("quality"), label: `Quality Appraisal (${criteria.length})`, active: activeView === "quality" },
+              { href: viewHref("taxonomy"), label: `Taxonomy (${taxNodes.length})`, active: activeView === "taxonomy" },
+              { href: viewHref("compare"), label: "Comparison Matrix", active: activeView === "compare" },
+              { href: viewHref("charts"), label: "Charts & VOSviewer", active: activeView === "charts" },
+            ]}
+          />
+          <div className="flex items-center gap-1 rounded-md border border-slate-200 bg-surface p-0.5 text-xs">
+            <Link
+              href={viewHref(activeView, "included")}
+              className={cn(
+                "rounded px-2.5 py-1 font-medium",
+                scopeParam === "included" ? "bg-indigo-50 text-indigo-700" : "text-slate-600 hover:text-slate-900",
+              )}
+            >
+              Included ({includedStudies.length})
+            </Link>
+            <Link
+              href={viewHref(activeView, "all")}
+              className={cn(
+                "rounded px-2.5 py-1 font-medium",
+                scopeParam === "all" ? "bg-indigo-50 text-indigo-700" : "text-slate-600 hover:text-slate-900",
+              )}
+            >
+              Preview all ({allStudies.length})
+            </Link>
+          </div>
+        </div>
+
+        {studies.length === 0 && activeView !== "taxonomy" && (
+          <EmptyState>
+            No included studies yet. Finalize formal screening on{" "}
+            <Link href={`${ctx.basePath}/reviews/${review.id}/screening`} className="text-indigo-600 underline">
+              Screening &amp; PRISMA
+            </Link>{" "}
+            or toggle <strong>Preview all</strong> above to inspect your pool.
+          </EmptyState>
+        )}
+
+        {/* ---------- View 1: Quality Appraisal (§25) ---------- */}
+        {activeView === "quality" && (
+          <div className="space-y-5">
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              <strong>Quality appraisal rule (§25):</strong> Choose criteria before assessing studies — do not invent a
+              scoring system after seeing results. Quality appraisal informs interpretation, not a simplistic ranking.
+            </div>
+
+            <Card className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-semibold text-slate-900">Quality appraisal rubric ({criteria.length} criteria)</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <ActionForm action={loadDefaultQualityCriteria} success="Loaded default criteria">
+                    <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                    <input type="hidden" name="reviewId" value={review.id} />
+                    <Button type="submit" variant="secondary" className="px-3 py-1.5 text-xs">
+                      Load §25 default criteria (QA1–QA8)
+                    </Button>
+                  </ActionForm>
+                  <a
+                    href={`/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=quality-svg${scopeParam === "all" ? "&scope=all" : ""}`}
+                    download
+                    className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    Download Quality SVG
+                  </a>
+                </div>
+              </div>
+
+              {criteria.length > 0 && (
+                <ul className="divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50/40">
+                  {criteria.map((c) => (
+                    <li key={c.id} className="flex items-start justify-between gap-2 px-3 py-2 text-xs">
+                      <div>
+                        <span className="font-semibold text-slate-900">{c.code}:</span>{" "}
+                        <span className="text-slate-700">{c.question}</span>
+                        {c.guidance && <div className="mt-0.5 text-[11px] text-slate-500">{c.guidance}</div>}
+                      </div>
+                      <ActionForm action={deleteQualityCriterion} success="Criterion removed">
+                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                        <input type="hidden" name="reviewId" value={review.id} />
+                        <input type="hidden" name="criterionId" value={c.id} />
+                        <Button
+                          type="submit"
+                          variant="ghost"
+                          aria-label={`Delete criterion ${c.code}`}
+                          className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
+                        >
+                          Remove
+                        </Button>
+                      </ActionForm>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <AddQualityCriterionForm tenantSlug={ctx.tenant.slug} reviewId={review.id} />
+            </Card>
+
+            {qualitySummary.length > 0 && studies.length > 0 && (
+              <Card>
+                <h2 className="mb-3 font-semibold text-slate-900">
+                  Quality distribution (n={studies.length} stud{studies.length === 1 ? "y" : "ies"})
+                </h2>
+                <div className="space-y-2.5" role="img" aria-label={`Quality appraisal chart across ${studies.length} studies`}>
+                  {qualitySummary.map((row) => {
+                    const total = Math.max(1, row.total);
+                    return (
+                      <div key={row.criterionId} className="grid items-center gap-3 text-xs sm:grid-cols-12">
+                        <div className="font-semibold text-slate-800 sm:col-span-2">{row.code}</div>
+                        <div className="flex h-5 overflow-hidden rounded bg-slate-100 sm:col-span-8">
+                          {row.yes > 0 && <div style={{ width: `${(row.yes / total) * 100}%` }} className="bg-emerald-500" title={`Yes: ${row.yes}`} />}
+                          {row.partial > 0 && <div style={{ width: `${(row.partial / total) * 100}%` }} className="bg-amber-400" title={`Partial: ${row.partial}`} />}
+                          {row.no > 0 && <div style={{ width: `${(row.no / total) * 100}%` }} className="bg-rose-500" title={`No: ${row.no}`} />}
+                          {row.unclear > 0 && <div style={{ width: `${(row.unclear / total) * 100}%` }} className="bg-slate-300" title={`Unclear: ${row.unclear}`} />}
+                          {row.na > 0 && <div style={{ width: `${(row.na / total) * 100}%` }} className="bg-slate-500" title={`N/A: ${row.na}`} />}
+                        </div>
+                        <div className="text-right text-slate-600 sm:col-span-2">
+                          {row.total > 0 ? Math.round((row.yes / row.total) * 100) : 0}% Yes
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div className="flex flex-wrap gap-4 pt-2 text-[11px] text-slate-600">
+                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-emerald-500" /> Yes</span>
+                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-amber-400" /> Partial</span>
+                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-rose-500" /> No</span>
+                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-slate-300" /> Unclear</span>
+                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-slate-500" /> N/A</span>
+                  </div>
+                </div>
+              </Card>
+            )}
+
+            {criteria.length > 0 && studies.length > 0 && (
+              <div className="space-y-4">
+                {studies.map((st) => {
+                  const existingMap: Record<string, { judgment: QualityJudgment; note: string | null }> = {};
+                  for (const a of assessments) {
+                    if (a.studyId === st.id) {
+                      existingMap[a.criterionId] = { judgment: a.judgment, note: a.note };
+                    }
+                  }
+                  return (
+                    <Card key={st.id}>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
+                          {st.paperCode}
+                        </code>
+                        <h3 className="font-semibold text-slate-900">{st.title}</h3>
+                      </div>
+                      <StudyQualityForm
+                        tenantSlug={ctx.tenant.slug}
+                        reviewId={review.id}
+                        studyId={st.id}
+                        paperCode={st.paperCode}
+                        criteria={criteria}
+                        existingMap={existingMap}
+                      />
+                    </Card>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ---------- View 2: Interactive Taxonomy (§26) ---------- */}
+        {activeView === "taxonomy" && (
+          <div className="space-y-5">
+            <Card className="space-y-4">
+              <div>
+                <h2 className="font-semibold text-slate-900">Taxonomy builder (§26)</h2>
+                <p className="text-xs text-slate-600">
+                  Let the taxonomy emerge from the literature you actually find. Studies can belong to multiple categories.
+                </p>
+              </div>
+              <AddTaxonomyNodeForm
+                tenantSlug={ctx.tenant.slug}
+                reviewId={review.id}
+                nodes={taxNodes.map((n) => ({ id: n.id, name: n.name }))}
+              />
+
+              {flatTree.length === 0 ? (
+                <EmptyState>No taxonomy categories yet. Add top-level or nested categories above.</EmptyState>
+              ) : (
+                <ul className="divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50/40" aria-label="Taxonomy tree">
+                  {flatTree.map(({ node, depth }) => {
+                    const assignedIds = (studiesByNode.get(node.id) ?? []).filter((sid) => studyIds.includes(sid));
+                    return (
+                      <li
+                        key={node.id}
+                        style={{ paddingLeft: `${12 + depth * 22}px` }}
+                        className="flex flex-wrap items-center justify-between gap-2 py-2.5 pr-3 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {depth > 0 && <span className="text-slate-400">└─</span>}
+                            <span className="font-semibold text-slate-900">{node.name}</span>
+                            <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[10px] font-medium text-teal-800">
+                              {assignedIds.length} stud{assignedIds.length === 1 ? "y" : "ies"}
+                            </span>
+                            {assignedIds.map((sid) => (
+                              <code key={sid} className="rounded bg-slate-200/70 px-1 py-0.5 text-[10px] font-semibold text-slate-700">
+                                {studyCodeById.get(sid) ?? "?"}
+                              </code>
+                            ))}
+                          </div>
+                          {node.description && <p className="mt-0.5 text-[11px] text-slate-500">{node.description}</p>}
+                        </div>
+                        <ActionForm action={deleteTaxonomyNode} success="Category removed">
+                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                          <input type="hidden" name="reviewId" value={review.id} />
+                          <input type="hidden" name="nodeId" value={node.id} />
+                          <Button
+                            type="submit"
+                            variant="ghost"
+                            aria-label={`Delete category ${node.name}`}
+                            className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
+                          >
+                            Delete
+                          </Button>
+                        </ActionForm>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </Card>
+
+            {taxNodes.length > 0 && studies.length > 0 && (
+              <Card>
+                <h2 className="mb-3 font-semibold text-slate-900">Assign studies to categories</h2>
+                <ul className="divide-y divide-slate-100">
+                  {studies.map((st) => (
+                    <li key={st.id} className="py-3">
+                      <div className="flex flex-wrap items-center gap-2 text-sm">
+                        <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
+                          {st.paperCode}
+                        </code>
+                        <span className="font-medium text-slate-900">{st.title}</span>
+                      </div>
+                      <StudyTaxonomyForm
+                        tenantSlug={ctx.tenant.slug}
+                        reviewId={review.id}
+                        studyId={st.id}
+                        paperCode={st.paperCode}
+                        nodes={taxNodes.map((n) => ({ id: n.id, name: n.name }))}
+                        assignedNodeIds={nodesByStudy.get(st.id) ?? []}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              </Card>
+            )}
+          </div>
+        )}
+
+        {/* ---------- View 3: Comparison Matrix & Guardrails ---------- */}
+        {activeView === "compare" && (
+          <div className="space-y-5">
+            <Card>
+              <SynthesisApproachForm
+                tenantSlug={ctx.tenant.slug}
+                reviewId={review.id}
+                approach={review.synthesisApproach}
+                rationale={review.synthesisRationale}
+              />
+            </Card>
+
+            {studies.length >= 2 && (
+              <div
+                className={cn(
+                  "rounded-md border px-3 py-2.5 text-xs",
+                  comparability.comparable
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                    : "border-amber-200 bg-amber-50 text-amber-900",
+                )}
+              >
+                {comparability.comparable ? (
+                  <span>
+                    <strong>Comparability check (Principle #10):</strong> Tagged context columns match across the
+                    compared studies. Verify metric definitions before pooling quantitative outcomes.
+                  </span>
+                ) : (
+                  <div>
+                    <strong>Comparability warning (Principle #10):</strong> Compared studies differ or have missing
+                    context — do not compare headline metrics as directly equivalent without noting these conditions:
+                    <ul className="mt-1 list-disc pl-5">
+                      {comparability.warnings.map((w) => (
+                        <li key={w.fieldId}>
+                          <strong>{w.fieldLabel}:</strong>{" "}
+                          {w.distinctValues.length > 0 ? w.distinctValues.join(" vs. ") : "none reported"}
+                          {w.missingCount > 0 ? ` (${w.missingCount} missing/NR)` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {studies.length > 0 && (
+              <Card className="overflow-x-auto p-0">
+                <table className="w-full min-w-[760px] divide-y divide-slate-200 text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600">
+                    <tr>
+                      <th className="px-3 py-2.5 font-semibold">Paper ID</th>
+                      <th className="min-w-44 px-3 py-2.5 font-semibold">Title &amp; Year</th>
+                      <th className="min-w-32 px-3 py-2.5 font-semibold">Taxonomy</th>
+                      {extFields.map((f) => (
+                        <th key={f.id} className={cn("min-w-32 px-3 py-2.5 font-semibold", f.isComparisonContext && "bg-amber-50/70 text-amber-900")}>
+                          {f.label}
+                          {f.isComparisonContext && <span className="ml-1 text-[10px] font-normal">(context)</span>}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 bg-surface">
+                    {studies.map((st) => {
+                      const tags = (nodesByStudy.get(st.id) ?? []).map((nid) => nodeById.get(nid)?.name).filter(Boolean);
+                      return (
+                        <tr key={st.id}>
+                          <td className="px-3 py-2.5 align-top whitespace-nowrap">
+                            <code className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700">
+                              {st.paperCode}
+                            </code>
+                          </td>
+                          <td className="px-3 py-2.5 align-top">
+                            <div className="font-medium text-slate-900">{st.title}</div>
+                            <div className="text-slate-500">{st.year ?? "—"}</div>
+                          </td>
+                          <td className="px-3 py-2.5 align-top">
+                            {tags.length > 0 ? (
+                              <div className="flex flex-wrap gap-1">
+                                {tags.map((t) => (
+                                  <span key={t} className="rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-800">
+                                    {t}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="text-slate-300">—</span>
+                            )}
+                          </td>
+                          {extFields.map((f) => {
+                            const cell = valueMap.get(`${st.id}:${f.id}`);
+                            const text = formatExtractionCell(cell);
+                            return (
+                              <td key={f.id} className={cn("px-3 py-2.5 align-top text-slate-700", f.isComparisonContext && "bg-amber-50/30")}>
+                                {text || <span className="text-slate-300">—</span>}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </Card>
+            )}
+          </div>
+        )}
+
+        {/* ---------- View 4: Synthesis Charts & VOSviewer Export ---------- */}
+        {activeView === "charts" && (
+          <div className="space-y-5">
+            <div className="flex flex-wrap justify-end gap-2 print:hidden">
+              <a
+                href={`/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=synthesis-svg${scopeParam === "all" ? "&scope=all" : ""}`}
+                download
+                className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Download Synthesis SVG
+              </a>
+              <a
+                href={`/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=vosviewer-csv${scopeParam === "all" ? "&scope=all" : ""}`}
+                download
+                className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Export VOSviewer CSV
+              </a>
+            </div>
+
+            <div className="grid gap-5 md:grid-cols-2">
+              <Card>
+                <h2 className="mb-3 font-semibold text-slate-900">Studies by publication year</h2>
+                {chartsData.byYear.length === 0 ? (
+                  <EmptyState>No dated studies yet.</EmptyState>
+                ) : (
+                  <div className="space-y-2">
+                    {chartsData.byYear.map((row) => {
+                      const maxC = Math.max(1, ...chartsData.byYear.map((y) => y.count));
+                      return (
+                        <div key={row.year} className="flex items-center gap-3 text-xs">
+                          <span className="w-12 font-medium text-slate-700">{row.year}</span>
+                          <div className="h-4 flex-1 overflow-hidden rounded bg-slate-100">
+                            <div style={{ width: `${(row.count / maxC) * 100}%` }} className="h-full bg-indigo-600" />
+                          </div>
+                          <span className="w-6 text-right font-semibold text-slate-700">{row.count}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </Card>
+
+              <Card>
+                <h2 className="mb-3 font-semibold text-slate-900">Studies by taxonomy category</h2>
+                {chartsData.byTaxonomy.length === 0 ? (
+                  <EmptyState>No taxonomy categories defined yet.</EmptyState>
+                ) : (
+                  <div className="space-y-2">
+                    {chartsData.byTaxonomy.map((row) => {
+                      const maxC = Math.max(1, ...chartsData.byTaxonomy.map((t) => t.count));
+                      return (
+                        <div key={row.id} className="flex items-center gap-3 text-xs">
+                          <span className="w-36 truncate font-medium text-slate-700" title={row.name}>
+                            {row.name}
+                          </span>
+                          <div className="h-4 flex-1 overflow-hidden rounded bg-slate-100">
+                            <div style={{ width: `${(row.count / maxC) * 100}%` }} className="h-full bg-teal-600" />
+                          </div>
+                          <span className="w-6 text-right font-semibold text-slate-700">{row.count}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </Card>
+            </div>
+
+            {chartsData.completeness.length > 0 && studies.length > 0 && (
+              <Card>
+                <h2 className="mb-3 font-semibold text-slate-900">
+                  Reporting completeness &amp; NR matrix (n={studies.length})
+                </h2>
+                <div className="space-y-2">
+                  {chartsData.completeness.map((c) => {
+                    const total = Math.max(1, studies.length);
+                    return (
+                      <div key={c.fieldId} className="grid items-center gap-3 text-xs sm:grid-cols-12">
+                        <span className="truncate font-medium text-slate-700 sm:col-span-4" title={c.label}>
+                          {c.label}
+                        </span>
+                        <div className="flex h-4 overflow-hidden rounded bg-slate-100 sm:col-span-6">
+                          {c.extracted > 0 && <div style={{ width: `${(c.extracted / total) * 100}%` }} className="bg-emerald-500" title={`Extracted: ${c.extracted}`} />}
+                          {c.nr > 0 && <div style={{ width: `${(c.nr / total) * 100}%` }} className="bg-amber-400" title={`NR: ${c.nr}`} />}
+                          {c.na > 0 && <div style={{ width: `${(c.na / total) * 100}%` }} className="bg-slate-500" title={`N/A: ${c.na}`} />}
+                        </div>
+                        <span className="text-right text-[11px] text-slate-500 sm:col-span-2">
+                          {c.extracted} ext · {c.nr} NR
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </Card>
+            )}
+          </div>
+        )}
+      </div>
+    </>
+  );
+}

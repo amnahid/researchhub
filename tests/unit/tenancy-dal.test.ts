@@ -69,6 +69,11 @@ async function clearAllTables() {
   await db.delete(s.notifications);
   await db.delete(s.submissionReferences);
   await db.delete(s.projectReferences);
+  await db.delete(s.reviewTargetVenues);
+  await db.delete(s.reviewStudyTaxonomy);
+  await db.delete(s.reviewTaxonomyNodes);
+  await db.delete(s.reviewQualityAssessments);
+  await db.delete(s.reviewQualityCriteria);
   await db.delete(s.reviewGapLinks);
   await db.delete(s.reviewGaps);
   await db.delete(s.reviewExistingReviews);
@@ -1535,5 +1540,174 @@ describe("9. Platform tenancy mode toggles (single-tenant & self-serve)", () => 
       role: "supervisor",
       tenantInviteId: "ti-pol-inv",
     });
+  });
+});
+
+describe("10. SLR Phase 4 quality appraisal, comparability guardrails, taxonomy, exports & tenant isolation", () => {
+  it("validates quality summary, SVG XML escaping, comparability warnings, LaTeX escaping & VOSviewer CSV safety", async () => {
+    const syn = await import("../../src/lib/review-synthesis");
+
+    assert.equal(syn.DEFAULT_QUALITY_CRITERIA.length, 8);
+    assert.equal(syn.SUBMISSION_PACKAGE_ITEMS.length, 7);
+
+    // Quality summary & XML-escaped SVG
+    const summary = syn.summarizeQualityAssessments(
+      [{ id: "c1", code: "QA<1>", question: "Clear objective?" }],
+      ["s1", "s2"],
+      [
+        { studyId: "s1", criterionId: "c1", judgment: "yes" },
+        { studyId: "s2", criterionId: "c1", judgment: "partial" },
+      ],
+    );
+    assert.equal(summary[0].yes, 1);
+    assert.equal(summary[0].partial, 1);
+    const qSvg = syn.renderQualitySvg(summary);
+    assert.ok(qSvg.includes("QA&lt;1&gt;"));
+    assert.ok(!qSvg.includes("QA<1>"));
+
+    // Comparability guardrails (Principle #10)
+    const valMapSame = new Map([
+      ["s1:ctx", { status: "extracted" as const, value: "EuRoC MAV" }],
+      ["s2:ctx", { status: "extracted" as const, value: "EuRoC MAV" }],
+    ]);
+    assert.equal(syn.checkComparisonComparability(["s1", "s2"], [{ id: "ctx", label: "Dataset" }], valMapSame).comparable, true);
+
+    const valMapDiff = new Map([
+      ["s1:ctx", { status: "extracted" as const, value: "EuRoC MAV" }],
+      ["s2:ctx", { status: "extracted" as const, value: "TUM VI" }],
+    ]);
+    const diffRes = syn.checkComparisonComparability(["s1", "s2"], [{ id: "ctx", label: "Dataset" }], valMapDiff);
+    assert.equal(diffRes.comparable, false);
+    assert.deepEqual(diffRes.warnings[0].distinctValues, ["EuRoC MAV", "TUM VI"]);
+
+    // Synthesis charts & XML-escaped SVG
+    const chartData = syn.computeSynthesisCharts(
+      [{ id: "s1", year: 2024 }, { id: "s2", year: 2024 }],
+      [{ id: "n1", name: "Feature <VIO>" }],
+      [{ studyId: "s1", nodeId: "n1" }],
+      [{ id: "f1", label: "Power" }],
+      [{ studyId: "s1", fieldId: "f1", status: "nr" }],
+    );
+    assert.equal(chartData.byYear[0].count, 2);
+    assert.equal(chartData.completeness[0].nr, 1);
+    const sSvg = syn.renderSynthesisSvg(chartData);
+    assert.ok(sSvg.includes("Feature &lt;VIO&gt;"));
+    assert.ok(!sSvg.includes("Feature <VIO>"));
+
+    // Markdown, LaTeX escaping & VOSviewer formula-safe CSV
+    const bundle = {
+      title: "Review & Test_1 100% #1 $5",
+      topic: "Test topic",
+      objective: null,
+      phase: "synthesis",
+      frameworkType: "picoc",
+      frameworkData: {},
+      synthesisApproach: "narrative" as const,
+      synthesisRationale: "Heterogeneous studies.",
+      draft: {},
+      rqs: [{ code: "RQ1", question: "What works?" }],
+      criteria: [{ kind: "inclusion", code: "IC1", description: "Aerial" }],
+      searches: [],
+      prisma: { dbRecordsIdentified: 10, dbDuplicatesRemoved: 2, dbRecordsScreened: 8, dbExcludedTA: 4, dbExcludedFT: 3, totalIncluded: 1 },
+      qualitySummary: summary,
+      taxonomy: [{ name: "Feature", count: 1 }],
+      gaps: [{ title: "Energy", status: "verified", cautiousFormulation: "Needs reporting", supportsCount: 2, challengesCount: 0 }],
+      studies: [{ paperCode: "P001", citationKey: "qin2018", title: "VINS_Mono", authors: "Qin", year: 2018, venue: "TRO" }],
+    };
+    assert.ok(syn.renderReviewMarkdown(bundle).includes("# Review & Test_1 100% #1 $5"));
+    const tex = syn.renderReviewLatex(bundle);
+    assert.ok(tex.includes("Review \\& Test\\_1 100\\% \\#1 \\$5"));
+    assert.ok(tex.includes("\\cite{qin2018}"));
+
+    const vos = syn.buildVosviewerCsv(
+      [{ id: "s1", authors: "=SUM(1,2)", title: "Study", year: 2024, venue: "IEEE", doi: null, abstract: null, entryType: "article" }],
+      new Map([["s1", ["Tag A", "Tag B"]]]),
+    );
+    assert.ok(vos.startsWith("\uFEFF"));
+    assert.ok(vos.includes('"\'=SUM(1,2)"'));
+    assert.ok(vos.includes('"Tag A; Tag B"'));
+  });
+
+  it("enforces cross-tenant/cross-review quality & taxonomy links and updates live fingerprints", async () => {
+    await clearAllTables();
+    await db.insert(s.tenants).values([
+      { id: "p4-t1", slug: "p4-one", name: "P4 One", status: "active" },
+      { id: "p4-t2", slug: "p4-two", name: "P4 Two", status: "active" },
+    ]);
+    await db.insert(s.users).values([
+      { id: "p4-u1", name: "U1", email: "u1@p4.test", passwordHash: "h" },
+      { id: "p4-u2", name: "U2", email: "u2@p4.test", passwordHash: "h" },
+    ]);
+    await db.insert(s.tenantMemberships).values([
+      { tenantId: "p4-t1", userId: "p4-u1", role: "admin" },
+      { tenantId: "p4-t2", userId: "p4-u2", role: "admin" },
+    ]);
+    await db.insert(s.researchGroups).values([
+      { id: "p4-g1", tenantId: "p4-t1", name: "G1", supervisorId: "p4-u1" },
+      { id: "p4-g2", tenantId: "p4-t2", name: "G2", supervisorId: "p4-u2" },
+    ]);
+    await db.insert(s.libraryReferences).values([
+      { id: "p4-r1", tenantId: "p4-t1", groupId: "p4-g1", citationKey: "k1", title: "Ref 1" },
+    ]);
+    await db.insert(s.literatureReviews).values([
+      { id: "p4-rev1", tenantId: "p4-t1", groupId: "p4-g1", title: "R1", topic: "T1", createdById: "p4-u1" },
+      { id: "p4-rev2", tenantId: "p4-t1", groupId: "p4-g1", title: "R2", topic: "T2", createdById: "p4-u1" },
+      { id: "p4-rev3", tenantId: "p4-t2", groupId: "p4-g2", title: "R3", topic: "T3", createdById: "p4-u2" },
+    ]);
+    await db.insert(s.reviewStudies).values([
+      { id: "p4-s1", tenantId: "p4-t1", reviewId: "p4-rev1", referenceId: "p4-r1", paperCode: "P001" },
+    ]);
+    await db.insert(s.reviewQualityCriteria).values([
+      { id: "p4-qc1", tenantId: "p4-t1", reviewId: "p4-rev1", code: "QA1", question: "Q1" },
+      { id: "p4-qc2", tenantId: "p4-t1", reviewId: "p4-rev2", code: "QA1", question: "Q2" },
+      { id: "p4-qc3", tenantId: "p4-t2", reviewId: "p4-rev3", code: "QA1", question: "Q3" },
+    ]);
+    await db.insert(s.reviewTaxonomyNodes).values([
+      { id: "p4-tn1", tenantId: "p4-t1", reviewId: "p4-rev1", name: "Cat 1" },
+      { id: "p4-tn2", tenantId: "p4-t1", reviewId: "p4-rev2", name: "Cat 2" },
+      { id: "p4-tn3", tenantId: "p4-t2", reviewId: "p4-rev3", name: "Cat 3" },
+    ]);
+
+    assert.equal(await reviews.validateReviewQualityCriterionLink("p4-t1", "p4-rev1", "p4-qc1"), true);
+    assert.equal(await reviews.validateReviewQualityCriterionLink("p4-t1", "p4-rev1", "p4-qc2"), false);
+    assert.equal(await reviews.validateReviewQualityCriterionLink("p4-t1", "p4-rev1", "p4-qc3"), false);
+
+    assert.equal(await reviews.validateReviewTaxonomyNodeLink("p4-t1", "p4-rev1", "p4-tn1"), true);
+    assert.equal(await reviews.validateReviewTaxonomyNodeLink("p4-t1", "p4-rev1", "p4-tn2"), false);
+    assert.equal(await reviews.validateReviewTaxonomyNodeLink("p4-t1", "p4-rev1", "p4-tn3"), false);
+
+    const scope1 = { tenantId: "p4-t1", tenantSlug: "p4-one", userId: "p4-u1", role: "admin" as const };
+    const scope2 = { tenantId: "p4-t2", tenantSlug: "p4-two", userId: "p4-u2", role: "admin" as const };
+    const fp0 = await live.tenantFingerprints(scope1, ["review:p4-rev1"]);
+    assert.ok(fp0["review:p4-rev1"]);
+    assert.equal((await live.tenantFingerprints(scope2, ["review:p4-rev1"]))["review:p4-rev1"], undefined);
+
+    await db.insert(s.reviewQualityAssessments).values({
+      id: "p4-qa1",
+      tenantId: "p4-t1",
+      reviewId: "p4-rev1",
+      studyId: "p4-s1",
+      criterionId: "p4-qc1",
+      judgment: "yes",
+    });
+    const fp1 = await live.tenantFingerprints(scope1, ["review:p4-rev1"]);
+    assert.notEqual(fp1["review:p4-rev1"], fp0["review:p4-rev1"]);
+
+    await db.insert(s.reviewTargetVenues).values({
+      id: "p4-tv1",
+      tenantId: "p4-t1",
+      reviewId: "p4-rev1",
+      name: "Drones",
+    });
+    const fp2 = await live.tenantFingerprints(scope1, ["review:p4-rev1"]);
+    assert.notEqual(fp2["review:p4-rev1"], fp1["review:p4-rev1"]);
+
+    const checkClient = createClient({ url: TEST_DB_URL, timeout: 5000 });
+    try {
+      const fk = await checkClient.execute("PRAGMA foreign_key_check;");
+      assert.equal(fk.rows.length, 0, `FK violations found: ${JSON.stringify(fk.rows)}`);
+    } finally {
+      checkClient.close();
+    }
   });
 });

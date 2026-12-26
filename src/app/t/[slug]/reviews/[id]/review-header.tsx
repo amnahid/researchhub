@@ -9,9 +9,10 @@ type Props = {
   review: LiteratureReview;
   group: { id: string; name: string };
   linkedProject: { id: string; title: string } | null;
+  linkedSubmission?: { id: string; title: string } | null;
   approverName: string | null;
   lockerName: string | null;
-  activeTab: "topic" | "protocol" | "searches" | "screening" | "studies" | "landscape";
+  activeTab: "topic" | "protocol" | "searches" | "screening" | "studies" | "landscape" | "synthesis" | "manuscript";
 };
 
 export function ReviewHeader({
@@ -19,6 +20,7 @@ export function ReviewHeader({
   review,
   group,
   linkedProject,
+  linkedSubmission,
   approverName,
   lockerName,
   activeTab,
@@ -64,6 +66,17 @@ export function ReviewHeader({
                   className="font-medium text-indigo-600 hover:text-indigo-700"
                 >
                   {linkedProject.title}
+                </Link>
+              </span>
+            )}
+            {linkedSubmission && (
+              <span>
+                Linked submission:{" "}
+                <Link
+                  href={`${basePath}/submissions/${linkedSubmission.id}`}
+                  className="font-medium text-emerald-700 hover:text-emerald-800"
+                >
+                  {linkedSubmission.title}
                 </Link>
               </span>
             )}
@@ -168,6 +181,20 @@ export function ReviewHeader({
           className={tabClass(activeTab === "landscape")}
         >
           Landscape &amp; Gaps
+        </Link>
+        <Link
+          href={`${basePath}/reviews/${review.id}/synthesis`}
+          aria-current={activeTab === "synthesis" ? "page" : undefined}
+          className={tabClass(activeTab === "synthesis")}
+        >
+          Quality &amp; Synthesis
+        </Link>
+        <Link
+          href={`${basePath}/reviews/${review.id}/manuscript`}
+          aria-current={activeTab === "manuscript" ? "page" : undefined}
+          className={tabClass(activeTab === "manuscript")}
+        >
+          Manuscript &amp; Venues
         </Link>
       </nav>
     </div>
