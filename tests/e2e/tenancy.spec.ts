@@ -236,14 +236,14 @@ test.describe("platform super-admin and tenant-admin boundaries", () => {
     const invitee = `${unique("colleague")}@bio.test`;
     await page.getByLabel("Invite by email").fill(invitee);
     await page.getByRole("button", { name: "Send invite" }).click();
-    await expect(toast(page, "success")).toBeVisible();
+    await expect(toast(page, "success").filter({ hasText: invitee })).toBeVisible();
     await expect(page.getByText(invitee, { exact: true })).toBeVisible();
 
     // Change role
     const resRow = page.getByRole("row", { name: /Nadia Chowdhury/ });
     await resRow.getByLabel("Role for Nadia Chowdhury").selectOption("supervisor");
     await resRow.getByRole("button", { name: "Save" }).click();
-    await expect(toast(page, "success")).toBeVisible();
+    await expect(toast(page, "success").filter({ hasText: "Nadia Chowdhury is now supervisor" })).toBeVisible();
     await expect
       .poll(async () => {
         const [m] = await dbQuery(
