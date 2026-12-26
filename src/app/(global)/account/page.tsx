@@ -15,7 +15,7 @@ import { ConfirmButton } from "@/components/confirm-button";
 import { SubmitButton } from "@/components/submit-button";
 import { Card, EmptyState, PageHeader, RoleBadge, formatDate } from "@/components/ui";
 import { ChangeEmailForm, LogoutEverywhereForm, PasswordForm, ProfileForm } from "./account-forms";
-import { logoutDevice, logoutOtherDevices, removePushDevice } from "./actions";
+import { leaveWorkspaceAction, logoutDevice, logoutOtherDevices, removePushDevice } from "./actions";
 import { NotificationPrefsForm, PushControls } from "./preferences";
 
 export const metadata = { title: "My account" };
@@ -32,7 +32,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
       .orderBy(desc(sessions.lastSeenAt))
       .limit(20),
     db
-      .select({ notifyPrefs: users.notifyPrefs, digest: users.digestFrequency })
+      .select({ notifyPrefs: users.notifyPrefs, digest: users.digestFrequency, department: users.department })
       .from(users)
       .where(eq(users.id, user.id)),
     db
@@ -75,7 +75,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
       <div className="grid gap-6 lg:grid-cols-2">
         <Card>
           <h2 className="mb-4 font-semibold text-slate-900">Profile</h2>
-          <ProfileForm name={user.name} designation={user.designation ?? ""} />
+          <ProfileForm name={user.name} designation={user.designation ?? ""} department={prefs?.department ?? ""} />
         </Card>
         <Card>
           <h2 className="mb-4 font-semibold text-slate-900">Change password</h2>
@@ -158,25 +158,41 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
                     <RoleBadge role={m.role} />
                     <span className="text-xs text-slate-500">/t/{m.tenant.slug}</span>
                   </div>
-                  <Link href={`/t/${m.tenant.slug}/calendar#feed`} className="text-sm font-medium text-indigo-600 hover:text-indigo-700">
-                    Manage calendar feed →
-                  </Link>
+                  <div className="flex items-center gap-3">
+                    <Link href={`/t/${m.tenant.slug}/calendar#feed`} className="text-sm font-medium text-indigo-600 hover:text-indigo-700">
+                      Manage calendar feed →
+                    </Link>
+                    {settings.multiTenantEnabled && !user.mustChangePassword && (
+                      <ActionForm action={leaveWorkspaceAction}>
+                        <input type="hidden" name="tenantId" value={m.tenant.id} />
+                        <ConfirmButton
+                          variant="ghost"
+                          className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                          message={`Leave ${m.tenant.name}? You'll lose access to its groups and projects until re-invited.`}
+                        >
+                          Leave
+                        </ConfirmButton>
+                      </ActionForm>
+                    )}
+                  </div>
                 </li>
               ))}
             </ul>
           )}
         </Card>
-        <Card className="lg:col-span-2">
-          <h2 className="font-semibold text-slate-900">Notifications</h2>
-          <p className="mt-1 mb-4 text-sm text-slate-600">Everything always appears under the bell. Choose what also reaches you outside the app.</p>
-          <NotificationPrefsForm
-            kinds={NOTIFY_KINDS.map((k) => ({ key: k, label: KIND_LABELS[k], email: wantsEmail(prefs?.notifyPrefs, k), push: wantsPush(prefs?.notifyPrefs, k) }))}
-            otherPush={wantsPush(prefs?.notifyPrefs, undefined)}
-            digest={prefs?.digest ?? "weekly"}
-            pushAvailable={pushAvailable}
-          />
-        </Card>
-        {pushAvailable && (
+        {!user.mustChangePassword && (
+          <Card className="lg:col-span-2">
+            <h2 className="font-semibold text-slate-900">Notifications</h2>
+            <p className="mt-1 mb-4 text-sm text-slate-600">Everything always appears under the bell. Choose what also reaches you outside the app.</p>
+            <NotificationPrefsForm
+              kinds={NOTIFY_KINDS.map((k) => ({ key: k, label: KIND_LABELS[k], email: wantsEmail(prefs?.notifyPrefs, k), push: wantsPush(prefs?.notifyPrefs, k) }))}
+              otherPush={wantsPush(prefs?.notifyPrefs, undefined)}
+              digest={prefs?.digest ?? "weekly"}
+              pushAvailable={pushAvailable}
+            />
+          </Card>
+        )}
+        {!user.mustChangePassword && pushAvailable && (
           <Card className="lg:col-span-2">
             <h2 className="font-semibold text-slate-900">Notifications on this device</h2>
             <p className="mt-1 mb-4 text-sm text-slate-600">Get a pop-up on this phone or computer, even when the app is closed.</p>

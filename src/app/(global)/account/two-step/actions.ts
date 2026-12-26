@@ -114,3 +114,40 @@ export async function disableTwoStep(_prev: FormState, formData: FormData): Prom
   ]);
   return { success: "Two-step login is off." };
 }
+
+export async function regenerateRecoveryCodes(_prev: ConfirmState, formData: FormData): Promise<ConfirmState> {
+  const user = await requireUser(OPTIONS);
+  const parsed = DisableSchema.safeParse({ password: formData.get("password"), code: formData.get("code") });
+  if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors };
+  const limit = await rateLimit("twoStepSetup", user.id, user.id);
+  if (!limit.ok) return { message: limit.message };
+
+  const [row] = await db.select().from(users).where(eq(users.id, user.id));
+  if (!row?.totpSecret || !row.totpEnabledAt) return { message: "Turn on two-step login first." };
+  if (!(await checkPassword(parsed.data.password, row.passwordHash))) {
+    return { errors: { password: ["That isn't your password"] } };
+  }
+  const step = checkTotp(decryptTotpSecret(row.totpSecret), parsed.data.code);
+  const ok =
+    step !== null &&
+    (
+      await db
+        .update(users)
+        .set({ totpLastStep: step })
+        .where(and(eq(users.id, user.id), sql`coalesce(${users.totpLastStep}, -1) < ${step}`))
+        .returning({ id: users.id })
+    ).length === 1;
+  if (!ok) {
+    await logSecurityEvent({ type: "totp_failed", userId: user.id, email: user.email, detail: "Wrong code when regenerating recovery codes" });
+    return { errors: { code: ["That code isn't right (or was already used)."] } };
+  }
+
+  const codes = generateRecoveryCodes();
+  await db.transaction(async (tx) => {
+    await tx.delete(recoveryCodes).where(eq(recoveryCodes.userId, user.id));
+    await tx.insert(recoveryCodes).values(codes.map((c) => ({ userId: user.id, codeHash: hashRecoveryCode(c) })));
+  });
+
+  await logSecurityEvent({ type: "totp_enabled", userId: user.id, email: user.email, detail: "Regenerated recovery codes" });
+  return { success: "New recovery codes generated. Old codes no longer work.", codes };
+}

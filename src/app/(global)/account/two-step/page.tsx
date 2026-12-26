@@ -1,7 +1,7 @@
 import QRCode from "qrcode";
-import { eq } from "drizzle-orm";
+import { and, count, eq, isNull } from "drizzle-orm";
 import { db } from "@/db";
-import { users } from "@/db/schema";
+import { recoveryCodes, users } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
 import { admin2faRequired, totpAvailable } from "@/lib/config";
 import { hasAnyActiveTenantAdminRole } from "@/lib/tenant-core";
@@ -10,7 +10,7 @@ import { ActionForm } from "@/components/action-form";
 import { SubmitButton } from "@/components/submit-button";
 import { Card, PageHeader } from "@/components/ui";
 import { startTwoStepSetup } from "./actions";
-import { ConfirmTwoStepForm, DisableTwoStepForm } from "./two-step-forms";
+import { ConfirmTwoStepForm, DisableTwoStepForm, RegenerateCodesForm } from "./two-step-forms";
 
 export const metadata = { title: "Two-step login" };
 
@@ -29,7 +29,13 @@ export default async function TwoStepPage() {
     );
   }
 
-  const [row] = await db.select({ secret: users.totpSecret }).from(users).where(eq(users.id, user.id));
+  const [[row], [unusedCodes]] = await Promise.all([
+    db.select({ secret: users.totpSecret }).from(users).where(eq(users.id, user.id)),
+    db
+      .select({ n: count() })
+      .from(recoveryCodes)
+      .where(and(eq(recoveryCodes.userId, user.id), isNull(recoveryCodes.usedAt))),
+  ]);
 
   return (
     <>
@@ -41,18 +47,32 @@ export default async function TwoStepPage() {
       )}
       <Card className="max-w-xl">
         {user.totpEnabled ? (
-          <div className="space-y-4">
-            <p className="text-sm text-slate-700">
-              <span className="font-medium text-emerald-700">Two-step login is on.</span> Lost your phone? Log in with a recovery code.
-            </p>
-            {required ? (
-              <p className="text-sm text-slate-600">Admins must keep two-step login on.</p>
-            ) : (
-              <>
-                <h2 className="font-semibold text-slate-900">Turn it off</h2>
-                <DisableTwoStepForm />
-              </>
-            )}
+          <div className="space-y-6">
+            <div className="space-y-2">
+              <p className="text-sm text-slate-700">
+                <span className="font-medium text-emerald-700">Two-step login is on.</span> Lost your phone? Log in with a recovery code.
+              </p>
+              <p className="text-xs text-slate-500">
+                Unused recovery codes remaining: <strong className="text-slate-800">{unusedCodes.n}</strong>
+              </p>
+            </div>
+            <div className="border-t border-slate-100 pt-4">
+              <h2 className="mb-1 font-semibold text-slate-900">Regenerate recovery codes</h2>
+              <p className="mb-3 text-sm text-slate-600">
+                Creates 10 fresh recovery codes and invalidates any previous ones.
+              </p>
+              <RegenerateCodesForm />
+            </div>
+            <div className="border-t border-slate-100 pt-4">
+              {required ? (
+                <p className="text-sm text-slate-600">Admins must keep two-step login on.</p>
+              ) : (
+                <>
+                  <h2 className="mb-3 font-semibold text-slate-900">Turn it off</h2>
+                  <DisableTwoStepForm />
+                </>
+              )}
+            </div>
           </div>
         ) : row?.secret ? (
           await SetupSteps(row.secret, user.email)

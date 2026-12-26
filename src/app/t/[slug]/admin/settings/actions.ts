@@ -11,6 +11,7 @@ import { rateLimit } from "@/lib/rate-limit";
 import { logSecurityEvent } from "@/lib/security-log";
 import { deleteFile, saveFile } from "@/lib/storage";
 import { requireTenantRole } from "@/lib/tenant";
+import { isValidTimezone } from "@/lib/timezones";
 import { tenantLogoPrefix } from "@/lib/uploads";
 
 const MAX_LOGO_BYTES = 1024 * 1024; // 1 MB
@@ -52,6 +53,7 @@ const SettingsSchema = z
       .min(1, "At least 1 day")
       .max(365, "At most 365 days"),
     weekStartsOn: z.coerce.number().int().refine((n) => [0, 1, 6].includes(n), "Choose Saturday, Sunday or Monday"),
+    timezone: z.string().trim().refine(isValidTimezone, "Choose a valid timezone"),
   })
   .refine((d) => d.registrationMode !== "domains" || d.allowedDomains.length > 0, {
     message: "Add at least one email domain for restricted registration",
@@ -82,14 +84,20 @@ export async function saveSettings(_prev: FormState, formData: FormData): Promis
     researchAreas: String(formData.get("researchAreas") ?? ""),
     deadlineWarningDays: String(formData.get("deadlineWarningDays") ?? ""),
     weekStartsOn: String(formData.get("weekStartsOn") ?? "6"),
+    timezone: String(formData.get("timezone") ?? "Asia/Dhaka"),
   };
 
   const limit = await rateLimit("settings", `${ctx.tenant.id}:${ctx.user.id}`, ctx.user.id, { tenantId: ctx.tenant.id });
   if (!limit.ok) return { message: limit.message, values };
 
+  const old = ctx.tenant;
+  const isDomainsMode = values.registrationMode === "domains";
   const parsed = SettingsSchema.safeParse({
     ...values,
-    allowedDomains: lines(values.allowedDomains).map((d) => d.replace(/^@/, "")),
+    // Ignore hidden allowedDomains input when another registration mode is selected
+    allowedDomains: isDomainsMode
+      ? lines(values.allowedDomains).map((d) => d.replace(/^@/, ""))
+      : old.allowedDomains,
     venueTypes: lines(values.venueTypes).map((t) => t.toLowerCase().replace(/[\s-]+/g, "_")),
     researchAreas: lines(values.researchAreas),
   });
@@ -102,7 +110,6 @@ export async function saveSettings(_prev: FormState, formData: FormData): Promis
     return { errors, values };
   }
   const d = parsed.data;
-  const old = ctx.tenant;
 
   const removedTypes = old.venueTypes.filter((t) => !d.venueTypes.includes(t));
   if (removedTypes.length) {
@@ -149,6 +156,7 @@ export async function saveSettings(_prev: FormState, formData: FormData): Promis
     researchAreas: d.researchAreas,
     deadlineWarningDays: d.deadlineWarningDays,
     weekStartsOn: d.weekStartsOn,
+    timezone: d.timezone,
     ...logo,
     updatedAt: new Date(),
   };

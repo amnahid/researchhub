@@ -1,6 +1,6 @@
 import { asc, count, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { projects, researchGroups, submissions, tenants, users } from "@/db/schema";
+import { literatureReviews, projects, researchGroups, submissions, tenants, users } from "@/db/schema";
 import { requireSuperAdmin } from "@/lib/auth";
 import { emailMode } from "@/lib/config";
 import { getPlatformSettingsCached } from "@/lib/tenant";
@@ -25,6 +25,7 @@ export default async function PlatformOverviewPage() {
     [totalGroups],
     [totalProjects],
     [totalSubmissions],
+    [totalReviews],
     settings,
     activeTenantList,
   ] = await Promise.all([
@@ -36,6 +37,7 @@ export default async function PlatformOverviewPage() {
     db.select({ n: count() }).from(researchGroups),
     db.select({ n: count() }).from(projects),
     db.select({ n: count() }).from(submissions),
+    db.select({ n: count() }).from(literatureReviews),
     getPlatformSettingsCached(),
     db
       .select({ id: tenants.id, slug: tenants.slug, name: tenants.name })
@@ -50,6 +52,7 @@ export default async function PlatformOverviewPage() {
     ["Research groups", totalGroups.n],
     ["Projects", totalProjects.n],
     ["Submissions", totalSubmissions.n],
+    ["Reviews (SLR)", totalReviews.n],
   ];
 
   return (
@@ -59,7 +62,7 @@ export default async function PlatformOverviewPage() {
         description="Aggregate health and infrastructure status. Private workspace manuscripts and tasks are never exposed here."
       />
 
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-6">
         {stats.map(([label, value, sub]) => (
           <Card key={label}>
             <div className="text-3xl font-semibold text-slate-900 tabular-nums">{value}</div>
@@ -88,7 +91,7 @@ export default async function PlatformOverviewPage() {
                 : "Email is not configured, so nothing can be sent."}
           </p>
           <ActionForm action={sendPlatformTestEmail}>
-            <SubmitButton variant="secondary" pendingText="Sending...">
+            <SubmitButton variant="secondary" pendingText="Sending..." disabled={emailMode() === "off"}>
               Send test email
             </SubmitButton>
           </ActionForm>

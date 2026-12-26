@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useActionState, useState } from "react";
 import { Button, Field, FormMessage } from "@/components/ui";
-import { confirmTwoStep, disableTwoStep } from "./actions";
+import { confirmTwoStep, disableTwoStep, regenerateRecoveryCodes } from "./actions";
 
 // Step 2: type a code from the app. On success, step 3 shows the recovery codes once.
 export function ConfirmTwoStepForm() {
@@ -20,7 +20,7 @@ export function ConfirmTwoStepForm() {
   );
 }
 
-function RecoveryCodes({ codes }: { codes: string[] }) {
+function RecoveryCodes({ codes, heading = "Two-step login is on." }: { codes: string[]; heading?: string }) {
   const [copied, setCopied] = useState(false);
   const text = codes.join("\n");
   // A download link made in the browser (a "blob:" address; the CSP allows it for downloads)
@@ -35,7 +35,7 @@ function RecoveryCodes({ codes }: { codes: string[] }) {
   return (
     <div className="space-y-4">
       <div role="status" className="rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
-        Two-step login is on.
+        {heading}
       </div>
       <div>
         <h3 className="font-medium text-slate-900">Save your recovery codes</h3>
@@ -88,6 +88,21 @@ export function DisableTwoStepForm() {
       <Field label="Code from your app" name="code" inputMode="numeric" autoComplete="one-time-code" maxLength={10} required errors={state?.errors?.code} />
       <Button type="submit" variant="danger" disabled={pending}>
         {pending ? "Turning off..." : "Turn off two-step login"}
+      </Button>
+    </form>
+  );
+}
+
+export function RegenerateCodesForm() {
+  const [state, formAction, pending] = useActionState(regenerateRecoveryCodes, undefined);
+  if (state?.codes) return <RecoveryCodes codes={state.codes} heading={state.success ?? "New recovery codes generated."} />;
+  return (
+    <form action={formAction} className="space-y-4">
+      <FormMessage error={state?.message} />
+      <Field id="regen-password" label="Password" name="password" type="password" autoComplete="current-password" required errors={state?.errors?.password} />
+      <Field id="regen-code" label="Code from your app" name="code" inputMode="numeric" autoComplete="one-time-code" maxLength={10} required errors={state?.errors?.code} />
+      <Button type="submit" variant="secondary" disabled={pending}>
+        {pending ? "Generating..." : "Regenerate recovery codes"}
       </Button>
     </form>
   );

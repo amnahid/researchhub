@@ -7,7 +7,7 @@ import { useResultToast } from "@/components/toast";
 import { Button, Field, FormMessage } from "@/components/ui";
 import { changePassword, logoutEverywhere, requestEmailChange, updateProfile } from "./actions";
 
-export function ProfileForm({ name, designation }: { name: string; designation: string }) {
+export function ProfileForm({ name, designation, department }: { name: string; designation: string; department: string }) {
   const [state, formAction, pending] = useActionState(updateProfile, undefined);
   useResultToast(state, { inlineErrors: true }); // success as a toast; errors stay inline
   return (
@@ -20,6 +20,14 @@ export function ProfileForm({ name, designation }: { name: string; designation: 
         placeholder="e.g. MSc Student, Assistant Professor"
         defaultValue={state?.values?.designation ?? designation}
         errors={state?.errors?.designation}
+      />
+      <Field
+        label="Department (optional)"
+        name="department"
+        maxLength={80}
+        placeholder="e.g. Computer Science"
+        defaultValue={state?.values?.department ?? department}
+        errors={state?.errors?.department}
       />
       <FormMessage error={state?.message} />
       <Button type="submit" disabled={pending}>

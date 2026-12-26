@@ -474,12 +474,19 @@ export async function joinTenant(
       return { ok: false, reason: eligibility.reason };
     }
 
+    const [profile] = await tx
+      .select({ designation: users.designation, department: users.department })
+      .from(users)
+      .where(eq(users.id, user.id));
+
     await tx
       .insert(tenantMemberships)
       .values({
         tenantId: tenant.id,
         userId: user.id,
         role: eligibility.role,
+        designation: profile?.designation ?? null,
+        department: profile?.department ?? null,
       })
       .onConflictDoNothing({ target: [tenantMemberships.tenantId, tenantMemberships.userId] });
 
@@ -562,12 +569,18 @@ export async function acceptGroupInviteWithTenant(
 
     let addedToTenant = false;
     if (!existingMembership) {
+      const [profile] = await tx
+        .select({ designation: users.designation, department: users.department })
+        .from(users)
+        .where(eq(users.id, user.id));
       await tx
         .insert(tenantMemberships)
         .values({
           tenantId: tenant.id,
           userId: user.id,
           role: "researcher",
+          designation: profile?.designation ?? null,
+          department: profile?.department ?? null,
         })
         .onConflictDoNothing({ target: [tenantMemberships.tenantId, tenantMemberships.userId] });
       addedToTenant = true;

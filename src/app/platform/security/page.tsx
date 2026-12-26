@@ -33,12 +33,20 @@ const TYPE_LABEL: Record<(typeof SECURITY_EVENT_TYPES)[number], string> = {
   bot_check_failed: "Bot check failed",
   pwned_check_unavailable: "Leak check down",
   tenant_created: "Workspace created",
+  tenant_updated: "Workspace updated",
   tenant_suspended: "Workspace suspended",
   tenant_reactivated: "Workspace reactivated",
+  tenant_deleted: "Workspace deleted",
+  user_created: "User created",
+  user_updated: "User updated",
+  user_deleted: "User deleted",
   member_invited: "Member invited",
+  member_updated: "Member updated",
   member_removed: "Member removed",
+  member_left: "Member left",
   member_disabled: "Member disabled",
   member_enabled: "Member enabled",
+  invite_cancelled: "Invite cancelled",
   super_admin_changed: "Super-admin changed",
   platform_settings_changed: "Platform settings",
 };
@@ -49,6 +57,8 @@ const TYPE_STYLE: Partial<Record<(typeof SECURITY_EVENT_TYPES)[number], string>>
   permission_denied: "bg-rose-50 text-rose-700 ring-rose-200",
   rate_limited: "bg-orange-50 text-orange-800 ring-orange-200",
   tenant_suspended: "bg-rose-50 text-rose-700 ring-rose-200",
+  tenant_deleted: "bg-rose-50 text-rose-700 ring-rose-200",
+  user_deleted: "bg-rose-50 text-rose-700 ring-rose-200",
 };
 
 export default async function PlatformSecurityLogPage({ searchParams }: PageProps<"/platform/security">) {

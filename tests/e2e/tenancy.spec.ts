@@ -568,3 +568,148 @@ test.describe("platform tenancy toggles", () => {
     await restoredCtx.close();
   });
 });
+
+test.describe("Batch 1 CRUD and bug fixes", () => {
+  test("platform admin edits/deletes workspaces, assigns admin, and blocks suspending last active workspace", async ({
+    page,
+  }) => {
+    await login(page, "admin@lab.test");
+    await page.goto("/platform/tenants");
+
+    // Create temporary workspace via form (with slug)
+    const slug = unique("tempws").replace(/[^a-z0-9-]/g, "").slice(0, 40);
+    await page.getByLabel("Workspace name").fill("Temp Workspace");
+    await page.getByLabel("Workspace URL slug").fill(slug);
+    await page.getByRole("button", { name: "Create workspace" }).click();
+    await expect(page.locator('[data-toast="success"]').filter({ hasText: 'Workspace "Temp Workspace" created' })).toBeVisible();
+
+    // Edit workspace name, description & timezone
+    const row = page.getByRole("row", { name: /Temp Workspace/ });
+    await row.locator("details summary", { hasText: "Edit" }).click();
+    await row.getByLabel("Name", { exact: true }).fill("Temp Workspace Renamed");
+    await row.getByLabel("Description").fill("Updated description");
+    await row.getByLabel("Timezone").selectOption("UTC");
+    await row.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.locator('[data-toast="success"]').filter({ hasText: 'Updated "Temp Workspace Renamed"' })).toBeVisible();
+
+    const renamedRow = page.getByRole("row", { name: /Temp Workspace Renamed/ });
+    await expect(renamedRow.getByText("· UTC")).toBeVisible();
+
+    // Assign another admin
+    await renamedRow.getByLabel("User email").fill("kamal@lab.test");
+    await renamedRow.getByRole("button", { name: "Assign as admin" }).click();
+    await expect(page.locator('[data-toast="success"]').filter({ hasText: /is now an admin in Temp Workspace Renamed/ })).toBeVisible();
+
+    // Delete workspace with slug confirmation
+    await renamedRow.getByLabel(`Type "${slug}" to delete`).fill(slug);
+    await renamedRow.getByRole("button", { name: "Delete workspace" }).click();
+    await expect(page.locator('[data-toast="success"]').filter({ hasText: 'Deleted workspace "Temp Workspace Renamed"' })).toBeVisible();
+    await expect(page.getByRole("row", { name: /Temp Workspace Renamed/ })).toHaveCount(0);
+
+    // Suspending bio-lab leaves ResearchHub as Last active (no Suspend button on ResearchHub)
+    const bioRow = page.getByRole("row", { name: /BioAI Lab/ });
+    page.once("dialog", (d) => d.accept());
+    await bioRow.getByRole("button", { name: "Suspend" }).click();
+    await expect(bioRow.getByText("suspended")).toBeVisible();
+    const defaultRow = page.getByRole("row", { name: /ResearchHub/ });
+    await expect(defaultRow.getByText("Last active")).toBeVisible();
+    await expect(defaultRow.getByRole("button", { name: "Suspend" })).toHaveCount(0);
+  });
+
+  test("platform admin creates, edits, deletes global user and cannot disable sole admin of a workspace", async ({
+    page,
+  }) => {
+    await login(page, "admin@lab.test");
+    await page.goto("/platform/users");
+
+    // Sole admin of bio-lab cannot be disabled globally
+    const bioAdminRow = page.getByRole("row", { name: /Bio Admin/ });
+    page.once("dialog", (d) => d.accept());
+    await bioAdminRow.getByRole("button", { name: "Disable" }).click();
+    await expect(toast(page, "error")).toContainText(/sole active admin/i);
+
+    // Create a global user
+    const email = `${unique("newuser")}@example.org`;
+    const createForm = page.locator("form").filter({ has: page.getByRole("button", { name: "Create user" }) });
+    await createForm.getByLabel("Full name").fill("Dr. Batch One");
+    await createForm.getByLabel("Email", { exact: true }).fill(email);
+    await createForm.getByLabel("Designation (optional)").fill("Research Fellow");
+    await createForm.getByLabel("Department (optional)").fill("Physics");
+    await createForm.getByRole("button", { name: "Create user" }).click();
+    await expect(page.getByTestId("created-temp-password")).toBeVisible();
+
+    // Edit user profile
+    const userRow = page.getByRole("row", { name: /Dr\. Batch One/ });
+    await userRow.locator("details summary", { hasText: "Edit" }).click();
+    await userRow.getByLabel("Name", { exact: true }).fill("Dr. Batch Updated");
+    await userRow.getByLabel("Department").fill("Applied Physics");
+    await userRow.getByRole("button", { name: "Save user" }).click();
+    await expect(page.locator('[data-toast="success"]').filter({ hasText: "Updated Dr. Batch Updated" })).toBeVisible();
+
+    const updatedRow = page.getByRole("row", { name: /Dr\. Batch Updated/ });
+    await expect(updatedRow.getByText(/Applied Physics/)).toBeVisible();
+
+    // Delete newly created unused user
+    page.once("dialog", (d) => d.accept());
+    await updatedRow.getByRole("button", { name: "Delete user" }).click();
+    await expect(page.locator('[data-toast="success"]').filter({ hasText: `Deleted ${email}` })).toBeVisible();
+    await expect(page.getByRole("row", { name: /Dr\. Batch Updated/ })).toHaveCount(0);
+  });
+
+  test("tenant admin edits member designation/department, sees join link, and cannot demote active supervisor", async ({
+    page,
+  }) => {
+    await login(page, "admin@lab.test");
+    await page.goto("/t/default/admin/users");
+
+    await expect(page.getByTestId("workspace-join-url")).toContainText("/join/default");
+
+    // Edit own designation and department
+    const adminRow = page.getByRole("row", { name: /Admin/ }).first();
+    await adminRow.locator("details summary", { hasText: "Edit" }).click();
+    await adminRow.getByLabel("Designation").fill("Lab Director");
+    await adminRow.getByLabel("Department").fill("CSE");
+    await adminRow.getByRole("button", { name: "Save details" }).click();
+    await expect(toast(page, "success")).toBeVisible();
+    await expect(adminRow.getByText("Lab Director")).toBeVisible();
+    await expect(adminRow.getByText("CSE")).toBeVisible();
+
+    // Cannot demote kamal while supervising Network Security Lab
+    const kamalRow = page.getByRole("row", { name: /Kamal/ });
+    await kamalRow.getByLabel(/Role for /).selectOption("researcher");
+    await kamalRow.getByRole("button", { name: "Save" }).click();
+    await expect(toast(page, "error")).toContainText(/supervises/i);
+  });
+
+  test("venue detail page works, calendar revoke+recreate shows new URL, and settings timezone + hidden domains save", async ({
+    page,
+  }) => {
+    await login(page, "admin@lab.test");
+
+    // Venue detail page (fixes Calendar venue 404)
+    const [venue] = await dbQuery("select id, name from venues where tenant_id = 'tenant-default' limit 1");
+    const res = await page.goto(`/t/default/venues/${String(venue.id)}`);
+    expect(res?.status()).toBe(200);
+    await expect(page.getByRole("heading", { level: 1, name: String(venue.name) })).toBeVisible();
+
+    // Calendar revoke -> recreate immediately shows new secret URL
+    await page.goto("/t/default/calendar");
+    await page.getByRole("button", { name: "Make my calendar link" }).click();
+    const firstUrl = await page.getByLabel(/Your calendar link/).inputValue();
+    await page.getByRole("button", { name: "Turn off the link" }).click();
+    await expect(page.getByLabel(/Your calendar link/)).toHaveCount(0);
+    await page.getByRole("button", { name: "Make my calendar link" }).click();
+    const secondUrl = await page.getByLabel(/Your calendar link/).inputValue();
+    expect(secondUrl).toContain("/api/calendar/");
+    expect(secondUrl).not.toBe(firstUrl);
+
+    // Settings timezone save & switching away from domains with invalid domain
+    await page.goto("/t/default/admin/settings");
+    await page.getByRole("radio", { name: /Restricted to email domains/ }).check();
+    await page.getByLabel("Allowed email domains").fill("not-a-valid-domain");
+    await page.getByRole("radio", { name: /^Open\b/ }).check();
+    await page.getByLabel("Timezone").selectOption("UTC");
+    await page.getByRole("button", { name: /Save settings/i }).click();
+    await expect(toast(page, "success")).toBeVisible();
+  });
+});

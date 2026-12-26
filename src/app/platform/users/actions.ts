@@ -1,15 +1,32 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { and, count, eq, isNull, sql } from "drizzle-orm";
+import { and, count, eq, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { recoveryCodes, users } from "@/db/schema";
+import {
+  groupInvites,
+  literatureReviews,
+  manuscriptVersions,
+  projects,
+  recoveryCodes,
+  researchGroups,
+  sessions,
+  submissions,
+  tasks,
+  tenantInvites,
+  tenantMemberships,
+  tenants,
+  users,
+  USER_ROLES,
+} from "@/db/schema";
 import { sendNoticeLater } from "@/lib/account-emails";
 import { requireSuperAdmin } from "@/lib/auth";
+import type { FormState } from "@/lib/form-state";
 import { notify } from "@/lib/notify";
 import { generateTempPassword, hashPassword } from "@/lib/passwords";
 import { logSecurityEvent } from "@/lib/security-log";
+import { countActiveTenantAdmins } from "@/lib/tenant-core";
 
 const UserIdSchema = z.string().min(1).max(100);
 
@@ -18,31 +35,71 @@ async function loadTarget(formData: FormData) {
   const userId = UserIdSchema.safeParse(formData.get("userId"));
   if (!userId.success || userId.data === admin.id) return null;
   const [target] = await db
-    .select({ id: users.id, email: users.email, disabled: users.disabled, isSuperAdmin: users.isSuperAdmin })
+    .select({ id: users.id, name: users.name, email: users.email, disabled: users.disabled, isSuperAdmin: users.isSuperAdmin })
     .from(users)
     .where(eq(users.id, userId.data));
   return target ? { admin, target } : null;
 }
 
-export async function setGlobalUserDisabled(formData: FormData) {
+async function soleAdminWorkspacesFor(userId: string): Promise<string[]> {
+  const adminRows = await db
+    .select({ tenantId: tenants.id, name: tenants.name })
+    .from(tenantMemberships)
+    .innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
+    .where(
+      and(
+        eq(tenantMemberships.userId, userId),
+        eq(tenantMemberships.role, "admin"),
+        eq(tenantMemberships.disabled, false),
+        eq(tenants.status, "active"),
+      ),
+    );
+  const sole: string[] = [];
+  for (const row of adminRows) {
+    if ((await countActiveTenantAdmins(row.tenantId)) <= 1) {
+      sole.push(row.name);
+    }
+  }
+  return sole;
+}
+
+export async function setGlobalUserDisabled(formData: FormData): Promise<FormState> {
   const loaded = await loadTarget(formData);
   if (!loaded) return { message: "That account can't be changed." };
   const { admin, target } = loaded;
   const disable = formData.get("disabled") === "true";
   if (target.disabled === disable) return { success: disable ? "Already disabled" : "Already enabled" };
 
-  if (disable && target.isSuperAdmin) {
-    const [active] = await db
-      .select({ n: count() })
-      .from(users)
-      .where(and(eq(users.isSuperAdmin, true), eq(users.disabled, false)));
-    if (active.n <= 1) return { message: "Cannot disable the last active super-admin." };
+  if (disable) {
+    if (target.isSuperAdmin) {
+      const [active] = await db
+        .select({ n: count() })
+        .from(users)
+        .where(and(eq(users.isSuperAdmin, true), eq(users.disabled, false)));
+      if (active.n <= 1) return { message: "Cannot disable the last active super-admin." };
+    }
+    const sole = await soleAdminWorkspacesFor(target.id);
+    if (sole.length > 0) {
+      return {
+        message: `Cannot disable ${target.name}: they are the sole active admin of ${sole.join(", ")}. Assign another admin on Workspaces first.`,
+      };
+    }
   }
 
-  await db
-    .update(users)
-    .set({ disabled: disable, ...(disable && { sessionVersion: sql`${users.sessionVersion} + 1` }) })
-    .where(eq(users.id, target.id));
+  await db.batch([
+    db
+      .update(users)
+      .set({ disabled: disable, ...(disable && { sessionVersion: sql`${users.sessionVersion} + 1` }) })
+      .where(eq(users.id, target.id)),
+    ...(disable
+      ? [
+          db
+            .update(sessions)
+            .set({ revokedAt: new Date() })
+            .where(and(eq(sessions.userId, target.id), isNull(sessions.revokedAt))),
+        ]
+      : []),
+  ]);
   await logSecurityEvent({
     type: disable ? "user_disabled" : "user_enabled",
     userId: admin.id,
@@ -50,6 +107,8 @@ export async function setGlobalUserDisabled(formData: FormData) {
     detail: disable ? "Global account disabled by super-admin" : "Global account enabled by super-admin",
   });
   revalidatePath("/platform/users");
+  revalidatePath("/platform/tenants");
+  return { success: disable ? `${target.name} disabled globally` : `${target.name} re-enabled` };
 }
 
 export type ResetState = { tempPassword?: string; email?: string; error?: string } | undefined;
@@ -60,14 +119,20 @@ export async function resetGlobalUserPassword(_prev: ResetState, formData: FormD
   const { admin, target } = loaded;
 
   const tempPassword = generateTempPassword();
-  await db
-    .update(users)
-    .set({
-      passwordHash: await hashPassword(tempPassword),
-      mustChangePassword: true,
-      sessionVersion: sql`${users.sessionVersion} + 1`,
-    })
-    .where(eq(users.id, target.id));
+  await db.batch([
+    db
+      .update(users)
+      .set({
+        passwordHash: await hashPassword(tempPassword),
+        mustChangePassword: true,
+        sessionVersion: sql`${users.sessionVersion} + 1`,
+      })
+      .where(eq(users.id, target.id)),
+    db
+      .update(sessions)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(sessions.userId, target.id), isNull(sessions.revokedAt))),
+  ]);
   await logSecurityEvent({
     type: "password_reset",
     userId: admin.id,
@@ -154,4 +219,286 @@ export async function setSuperAdmin(formData: FormData) {
   });
   revalidatePath("/platform/users");
   return { success: promote ? `${target.email} is now a super-admin` : `Removed super-admin from ${target.email}` };
+}
+
+// ---------------- CREATE / UPDATE / ASSIGN / DELETE ----------------
+
+const CreateUserSchema = z.object({
+  name: z.string().trim().min(2, "Name must be at least 2 characters").max(80),
+  email: z.email("Enter a valid email address").max(254).trim().toLowerCase(),
+  designation: z.string().trim().max(80),
+  department: z.string().trim().max(80),
+  tenantId: z.string().trim().max(100),
+  role: z.enum(USER_ROLES),
+  isSuperAdmin: z.boolean(),
+});
+
+export type CreateUserState =
+  | (FormState & { tempPassword?: string; createdEmail?: string; createdName?: string })
+  | undefined;
+
+export async function createPlatformUser(_prev: CreateUserState, formData: FormData): Promise<CreateUserState> {
+  const admin = await requireSuperAdmin();
+  const values = {
+    name: String(formData.get("name") ?? ""),
+    email: String(formData.get("email") ?? ""),
+    designation: String(formData.get("designation") ?? ""),
+    department: String(formData.get("department") ?? ""),
+    tenantId: String(formData.get("tenantId") ?? ""),
+    role: String(formData.get("role") ?? "researcher"),
+  };
+  const parsed = CreateUserSchema.safeParse({
+    ...values,
+    isSuperAdmin: formData.get("isSuperAdmin") === "on",
+  });
+  if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, values };
+  const d = parsed.data;
+
+  const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, d.email));
+  if (existing) return { errors: { email: ["An account with this email already exists"] }, values };
+
+  let validTenant: { id: string; slug: string } | undefined;
+  if (d.tenantId) {
+    const [t] = await db
+      .select({ id: tenants.id, slug: tenants.slug, status: tenants.status })
+      .from(tenants)
+      .where(eq(tenants.id, d.tenantId));
+    if (!t || t.status !== "active") {
+      return { errors: { tenantId: ["Choose an active workspace"] }, values };
+    }
+    validTenant = t;
+  }
+
+  const tempPassword = generateTempPassword();
+  const passwordHash = await hashPassword(tempPassword);
+
+  const created = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .insert(users)
+      .values({
+        name: d.name,
+        email: d.email,
+        designation: d.designation || null,
+        department: d.department || null,
+        isSuperAdmin: d.isSuperAdmin,
+        mustChangePassword: true,
+        emailVerifiedAt: new Date(),
+        passwordHash,
+      })
+      .onConflictDoNothing({ target: users.email })
+      .returning({ id: users.id });
+    if (!row) return null;
+
+    if (validTenant) {
+      await tx.insert(tenantMemberships).values({
+        tenantId: validTenant.id,
+        userId: row.id,
+        role: d.role,
+        designation: d.designation || null,
+        department: d.department || null,
+      });
+    }
+    return row;
+  });
+
+  if (!created) return { errors: { email: ["An account with this email already exists"] }, values };
+
+  await logSecurityEvent({
+    tenantId: validTenant?.id ?? null,
+    type: "user_created",
+    userId: admin.id,
+    email: d.email,
+    detail: `Created user ${d.email}${validTenant ? ` in ${validTenant.slug} as ${d.role}` : ""}${d.isSuperAdmin ? " (super-admin)" : ""}`,
+  });
+
+  revalidatePath("/platform");
+  revalidatePath("/platform/users");
+  revalidatePath("/platform/tenants");
+  return {
+    success: `Created account for ${d.name}`,
+    tempPassword,
+    createdEmail: d.email,
+    createdName: d.name,
+  };
+}
+
+const UpdateUserSchema = z.object({
+  userId: z.string().min(1).max(100),
+  name: z.string().trim().min(2, "Name must be at least 2 characters").max(80),
+  email: z.email("Enter a valid email address").max(254).trim().toLowerCase(),
+  designation: z.string().trim().max(80),
+  department: z.string().trim().max(80),
+});
+
+export async function updateGlobalUser(_prev: FormState, formData: FormData): Promise<FormState> {
+  const admin = await requireSuperAdmin();
+  const values = {
+    userId: String(formData.get("userId") ?? ""),
+    name: String(formData.get("name") ?? ""),
+    email: String(formData.get("email") ?? ""),
+    designation: String(formData.get("designation") ?? ""),
+    department: String(formData.get("department") ?? ""),
+  };
+  const parsed = UpdateUserSchema.safeParse(values);
+  if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, values };
+  const d = parsed.data;
+
+  const [target] = await db
+    .select({ id: users.id, email: users.email })
+    .from(users)
+    .where(eq(users.id, d.userId));
+  if (!target) return { message: "User not found." };
+
+  if (d.email !== target.email) {
+    const [conflict] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.email, d.email), ne(users.id, target.id)));
+    if (conflict) return { errors: { email: ["Another account already uses that email"] }, values };
+  }
+
+  await db
+    .update(users)
+    .set({
+      name: d.name,
+      email: d.email,
+      designation: d.designation || null,
+      department: d.department || null,
+    })
+    .where(eq(users.id, target.id));
+
+  await logSecurityEvent({
+    tenantId: null,
+    type: "user_updated",
+    userId: admin.id,
+    email: d.email,
+    detail: `Updated profile for ${target.email}${d.email !== target.email ? ` → ${d.email}` : ""}`,
+  });
+
+  revalidatePath("/platform/users");
+  revalidatePath("/", "layout");
+  return { success: `Updated ${d.name}` };
+}
+
+export async function addUserToWorkspace(_prev: FormState, formData: FormData): Promise<FormState> {
+  const admin = await requireSuperAdmin();
+  const userId = UserIdSchema.safeParse(formData.get("userId"));
+  const tenantId = z.string().min(1).max(100).safeParse(formData.get("tenantId"));
+  const role = z.enum(USER_ROLES).safeParse(formData.get("role"));
+  if (!userId.success || !tenantId.success || !role.success) {
+    return { message: "Choose a valid workspace and role." };
+  }
+
+  const [[target], [tenant]] = await Promise.all([
+    db
+      .select({ id: users.id, name: users.name, email: users.email, designation: users.designation, department: users.department })
+      .from(users)
+      .where(eq(users.id, userId.data)),
+    db.select({ id: tenants.id, slug: tenants.slug, name: tenants.name, status: tenants.status }).from(tenants).where(eq(tenants.id, tenantId.data)),
+  ]);
+  if (!target) return { message: "User not found." };
+  if (!tenant || tenant.status !== "active") return { message: "Choose an active workspace." };
+
+  await db
+    .insert(tenantMemberships)
+    .values({
+      tenantId: tenant.id,
+      userId: target.id,
+      role: role.data,
+      disabled: false,
+      designation: target.designation,
+      department: target.department,
+    })
+    .onConflictDoUpdate({
+      target: [tenantMemberships.tenantId, tenantMemberships.userId],
+      set: { role: role.data, disabled: false },
+    });
+
+  await logSecurityEvent({
+    tenantId: tenant.id,
+    type: "role_changed",
+    userId: admin.id,
+    email: target.email,
+    detail: `Platform assigned ${target.email} as ${role.data} in ${tenant.slug}`,
+  });
+
+  revalidatePath("/platform/users");
+  revalidatePath("/platform/tenants");
+  revalidatePath(`/t/${tenant.slug}/admin/users`);
+  return { success: `${target.name} added to ${tenant.name} as ${role.data}` };
+}
+
+export async function deleteGlobalUser(formData: FormData): Promise<FormState> {
+  const loaded = await loadTarget(formData);
+  if (!loaded) return { message: "That account can't be deleted." };
+  const { admin, target } = loaded;
+
+  if (target.isSuperAdmin) {
+    const [active] = await db
+      .select({ n: count() })
+      .from(users)
+      .where(and(eq(users.isSuperAdmin, true), eq(users.disabled, false)));
+    if (active.n <= 1) return { message: "Cannot delete the last active super-admin." };
+  }
+
+  const sole = await soleAdminWorkspacesFor(target.id);
+  if (sole.length > 0) {
+    return {
+      message: `Cannot delete ${target.name}: they are the sole active admin of ${sole.join(", ")}. Assign another admin first.`,
+    };
+  }
+
+  const [
+    [supCount],
+    [projCount],
+    [taskCount],
+    [subCount],
+    [verCount],
+    [revCount],
+    [giCount],
+    [tiCount],
+  ] = await Promise.all([
+    db.select({ n: count() }).from(researchGroups).where(eq(researchGroups.supervisorId, target.id)),
+    db.select({ n: count() }).from(projects).where(eq(projects.createdById, target.id)),
+    db.select({ n: count() }).from(tasks).where(eq(tasks.createdById, target.id)),
+    db.select({ n: count() }).from(submissions).where(eq(submissions.correspondingAuthorId, target.id)),
+    db.select({ n: count() }).from(manuscriptVersions).where(eq(manuscriptVersions.uploadedById, target.id)),
+    db.select({ n: count() }).from(literatureReviews).where(eq(literatureReviews.createdById, target.id)),
+    db.select({ n: count() }).from(groupInvites).where(eq(groupInvites.invitedById, target.id)),
+    db.select({ n: count() }).from(tenantInvites).where(eq(tenantInvites.invitedById, target.id)),
+  ]);
+
+  const blockers: string[] = [];
+  if (supCount.n > 0) blockers.push(`${supCount.n} supervised group(s)`);
+  if (projCount.n > 0) blockers.push(`${projCount.n} project(s)`);
+  if (taskCount.n > 0) blockers.push(`${taskCount.n} task(s)`);
+  if (subCount.n > 0) blockers.push(`${subCount.n} submission(s)`);
+  if (verCount.n > 0) blockers.push(`${verCount.n} manuscript version(s)`);
+  if (revCount.n > 0) blockers.push(`${revCount.n} literature review(s)`);
+  if (giCount.n > 0 || tiCount.n > 0) blockers.push(`${giCount.n + tiCount.n} invite(s)`);
+
+  if (blockers.length > 0) {
+    return {
+      message: `Cannot delete ${target.name} because they own ${blockers.join(", ")}. Disable their account instead to preserve research history.`,
+    };
+  }
+
+  try {
+    await db.delete(users).where(eq(users.id, target.id));
+  } catch {
+    return { message: `Could not delete ${target.name} because other records still reference this account. Disable them instead.` };
+  }
+
+  await logSecurityEvent({
+    tenantId: null,
+    type: "user_deleted",
+    userId: admin.id,
+    email: target.email,
+    detail: `Deleted user account ${target.name} (${target.email})`,
+  });
+
+  revalidatePath("/platform");
+  revalidatePath("/platform/users");
+  revalidatePath("/platform/tenants");
+  return { success: `Deleted ${target.email}` };
 }

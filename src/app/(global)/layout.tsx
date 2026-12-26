@@ -3,6 +3,7 @@ import Link from "next/link";
 import { requireUser } from "@/lib/auth";
 import { logout } from "@/app/(auth)/actions";
 import { Logo } from "@/components/logo";
+import { SectionNav, type SectionNavItem } from "@/components/section-nav";
 import { ServiceWorker } from "@/components/service-worker";
 import { ThemeSwitcher } from "@/components/theme-switcher";
 import { ToastProvider } from "@/components/toast";
@@ -15,6 +16,14 @@ export default async function GlobalLayout({ children }: LayoutProps<"/">) {
   const [theme, settings] = await Promise.all([getTheme(), getPlatformSettingsCached()]);
   const primary = !settings.multiTenantEnabled ? await getPrimaryTenantCached() : null;
 
+  const navItems: SectionNavItem[] = [
+    settings.multiTenantEnabled
+      ? { href: "/workspaces", label: "Workspaces" }
+      : { href: primary ? `/t/${primary.slug}/dashboard` : "/", label: "Dashboard" },
+    { href: "/account", label: "My account" },
+    ...(user.isSuperAdmin ? [{ href: "/platform", label: "Platform admin", accent: true }] : []),
+  ];
+
   return (
     <ToastProvider>
       <ServiceWorker />
@@ -25,28 +34,7 @@ export default async function GlobalLayout({ children }: LayoutProps<"/">) {
               <Link href="/" className="shrink-0">
                 <Logo withText />
               </Link>
-              <nav aria-label="Global navigation" className="flex items-center gap-1 text-sm font-medium">
-                {settings.multiTenantEnabled ? (
-                  <Link href="/workspaces" className="rounded-md px-3 py-1.5 text-slate-700 hover:bg-slate-100 hover:text-slate-900">
-                    Workspaces
-                  </Link>
-                ) : (
-                  <Link
-                    href={primary ? `/t/${primary.slug}/dashboard` : "/"}
-                    className="rounded-md px-3 py-1.5 text-slate-700 hover:bg-slate-100 hover:text-slate-900"
-                  >
-                    Dashboard
-                  </Link>
-                )}
-                <Link href="/account" className="rounded-md px-3 py-1.5 text-slate-700 hover:bg-slate-100 hover:text-slate-900">
-                  My account
-                </Link>
-                {user.isSuperAdmin && (
-                  <Link href="/platform" className="rounded-md px-3 py-1.5 text-indigo-700 hover:bg-indigo-50">
-                    Platform admin
-                  </Link>
-                )}
-              </nav>
+              <SectionNav items={navItems} ariaLabel="Global navigation" orientation="horizontal" />
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <span className="hidden text-xs text-slate-500 sm:inline">{user.email}</span>

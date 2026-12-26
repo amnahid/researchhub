@@ -1,6 +1,7 @@
 "use client";
 
 import { useActionState, useState } from "react";
+import { CopyButton } from "@/components/copy-button";
 import { Button } from "@/components/ui";
 import { resetGlobalUserPassword, type ResetState } from "./actions";
 
@@ -29,7 +30,12 @@ export function ResetPasswordButton({ userId, name }: { userId: string; name: st
       {state?.tempPassword && !dismissed && (
         <div role="status" className="mt-2 rounded-md bg-amber-50 p-2 text-xs text-amber-900 ring-1 ring-amber-200 ring-inset">
           <div>Temporary password (shown once):</div>
-          <code data-testid="temp-password" className="mt-1 block font-mono font-semibold break-all select-all">{state.tempPassword}</code>
+          <div className="mt-1 flex items-center gap-2">
+            <code data-testid="temp-password" className="font-mono font-semibold break-all select-all">
+              {state.tempPassword}
+            </code>
+            <CopyButton text={state.tempPassword} label="Copy" />
+          </div>
           <button type="button" onClick={() => setDismissed(true)} className="mt-1 underline">
             Hide
           </button>

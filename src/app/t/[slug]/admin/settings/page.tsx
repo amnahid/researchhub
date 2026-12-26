@@ -1,5 +1,8 @@
+import { appUrl } from "@/lib/config";
 import { tenantLogoUrl } from "@/lib/settings";
-import { requireTenantRole } from "@/lib/tenant";
+import { getPlatformSettingsCached, requireTenantRole } from "@/lib/tenant";
+import { timezoneOptions } from "@/lib/timezones";
+import { CopyButton } from "@/components/copy-button";
 import { Card, PageHeader } from "@/components/ui";
 import { SettingsForm } from "./settings-form";
 
@@ -7,15 +10,36 @@ export const metadata = { title: "Settings" };
 
 export default async function SettingsPage({ params }: PageProps<"/t/[slug]/admin/settings">) {
   const { slug } = await params;
-  const ctx = await requireTenantRole(slug, "admin");
+  const [ctx, platform] = await Promise.all([requireTenantRole(slug, "admin"), getPlatformSettingsCached()]);
   const s = ctx.tenant;
+  const joinPath = `/join/${s.slug}`;
+  const fullJoinUrl = appUrl() ? `${appUrl()}${joinPath}` : joinPath;
 
   return (
     <>
       <PageHeader title="Settings" description={`Customize ${s.name}.`} />
+
+      <Card className="mb-6 max-w-2xl">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+          <div className="flex flex-wrap items-center gap-2 text-slate-600">
+            <span className="font-medium text-slate-800">Join link:</span>
+            <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-800 select-all">
+              {fullJoinUrl}
+            </code>
+          </div>
+          <CopyButton text={fullJoinUrl} label="Copy join link" />
+        </div>
+        {!platform.multiTenantEnabled && (
+          <p className="mt-2 text-xs text-amber-800">
+            Single-tenant mode is active: the registration policy below directly governs new sign-ups at <code>/register</code>.
+          </p>
+        )}
+      </Card>
+
       <Card className="max-w-2xl">
         <SettingsForm
           tenantSlug={s.slug}
+          timezones={timezoneOptions(s.timezone)}
           settings={{
             labName: s.name,
             labDescription: s.description ?? "",
@@ -26,6 +50,7 @@ export default async function SettingsPage({ params }: PageProps<"/t/[slug]/admi
             researchAreas: s.researchAreas.join("\n"),
             deadlineWarningDays: String(s.deadlineWarningDays),
             weekStartsOn: String(s.weekStartsOn),
+            timezone: s.timezone,
             logoUrl: tenantLogoUrl(s),
           }}
         />

@@ -1835,3 +1835,59 @@ describe("11. SLR Phase 5 study PDF prefix, OpenAlex mock/SSRF guards, review co
     }
   });
 });
+
+describe("12. Batch 1 profile propagation (designation & department on join)", () => {
+  it("copies users.designation and users.department into tenant_memberships on joinTenant and acceptGroupInviteWithTenant", async () => {
+    await clearAllTables();
+    await db.insert(s.tenants).values([
+      { id: "b1-t1", slug: "b1-open", name: "B1 Open", status: "active", registrationMode: "open" },
+      { id: "b1-t2", slug: "b1-inv", name: "B1 Invite", status: "active", registrationMode: "invite" },
+    ]);
+    await db.insert(s.users).values([
+      { id: "b1-sup", name: "Sup", email: "sup@b1.test", passwordHash: "h", emailVerifiedAt: new Date() },
+      {
+        id: "b1-u1",
+        name: "Dr. Alice",
+        email: "alice@b1.test",
+        passwordHash: "h",
+        designation: "Associate Professor",
+        department: "AI & Robotics",
+        emailVerifiedAt: new Date(),
+      },
+      {
+        id: "b1-u2",
+        name: "Bob",
+        email: "bob@b1.test",
+        passwordHash: "h",
+        designation: "PhD Fellow",
+        department: "Bioinformatics",
+        emailVerifiedAt: new Date(),
+      },
+    ]);
+    await db.insert(s.researchGroups).values([
+      { id: "b1-g2", tenantId: "b1-t2", name: "Bio Group", supervisorId: "b1-sup" },
+    ]);
+    const [inv] = await db
+      .insert(s.groupInvites)
+      .values({ id: "b1-gi1", tenantId: "b1-t2", groupId: "b1-g2", email: "bob@b1.test", invitedById: "b1-sup" })
+      .returning();
+
+    const t1 = (await tc.getTenantById("b1-t1", db))!;
+    const joined = await tc.joinTenant(t1, { id: "b1-u1", email: "alice@b1.test", emailVerified: true }, {}, db);
+    assert.equal(joined.ok, true);
+    const m1 = await tc.getTenantMembership("b1-t1", "b1-u1", db);
+    assert.equal(m1?.designation, "Associate Professor");
+    assert.equal(m1?.department, "AI & Robotics");
+
+    const accepted = await tc.acceptGroupInviteWithTenant(
+      { id: "b1-u2", email: "bob@b1.test", emailVerified: true, name: "Bob" },
+      inv.id,
+      {},
+      db,
+    );
+    assert.equal(accepted.ok, true);
+    const m2 = await tc.getTenantMembership("b1-t2", "b1-u2", db);
+    assert.equal(m2?.designation, "PhD Fellow");
+    assert.equal(m2?.department, "Bioinformatics");
+  });
+});

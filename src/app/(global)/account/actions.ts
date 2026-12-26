@@ -4,10 +4,22 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { and, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { DIGEST_FREQUENCIES, NOTIFY_KINDS, pushSubscriptions, sessions, users, type NotifyPrefs } from "@/db/schema";
+import {
+  DIGEST_FREQUENCIES,
+  NOTIFY_KINDS,
+  groupMembers,
+  projects,
+  pushSubscriptions,
+  researchGroups,
+  sessions,
+  tenantMemberships,
+  tenants,
+  users,
+  type NotifyPrefs,
+} from "@/db/schema";
 import { sendChangeEmailLinks } from "@/lib/account-emails";
 import { requireUser } from "@/lib/auth";
 import { emailEnabled } from "@/lib/config";
@@ -15,24 +27,35 @@ import { revokeSession } from "@/lib/devices";
 import type { FormState } from "@/lib/form-state";
 import { leakedPasswordError } from "@/lib/password-checks";
 import { NewPasswordSchema, checkPassword, hashPassword } from "@/lib/passwords";
+import { removeFromProjects } from "@/lib/projects";
 import { rateLimit } from "@/lib/rate-limit";
 import { logSecurityEvent } from "@/lib/security-log";
 import { createSession } from "@/lib/session";
+import { countActiveTenantAdmins } from "@/lib/tenant-core";
 
 const ProfileSchema = z.object({
   name: z.string().trim().min(2, "Name must be at least 2 characters").max(80, "Keep the name under 80 characters"),
   designation: z.string().trim().max(80, "Keep it under 80 characters"),
+  department: z.string().trim().max(80, "Keep it under 80 characters"),
 });
 
 export async function updateProfile(_prev: FormState, formData: FormData): Promise<FormState> {
   const user = await requireUser({ allowPasswordChange: true });
-  const values = { name: String(formData.get("name") ?? ""), designation: String(formData.get("designation") ?? "") };
+  const values = {
+    name: String(formData.get("name") ?? ""),
+    designation: String(formData.get("designation") ?? ""),
+    department: String(formData.get("department") ?? ""),
+  };
   const parsed = ProfileSchema.safeParse(values);
   if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, values };
 
   await db
     .update(users)
-    .set({ name: parsed.data.name, designation: parsed.data.designation || null })
+    .set({
+      name: parsed.data.name,
+      designation: parsed.data.designation || null,
+      department: parsed.data.department || null,
+    })
     .where(eq(users.id, user.id));
   revalidatePath("/", "layout");
   return { success: "Profile saved", values };
@@ -173,4 +196,70 @@ export async function removePushDevice(formData: FormData): Promise<FormState> {
   if (!removed.length) return { message: "That device wasn't found." };
   revalidatePath("/account");
   return { success: "Notifications turned off for that device" };
+}
+
+export async function leaveWorkspaceAction(formData: FormData): Promise<FormState> {
+  const user = await requireUser();
+  const tenantId = z.string().min(1).max(100).safeParse(formData.get("tenantId"));
+  if (!tenantId.success) return { message: "Invalid workspace." };
+
+  const [membership] = await db
+    .select({
+      role: tenantMemberships.role,
+      disabled: tenantMemberships.disabled,
+      tenantName: tenants.name,
+      tenantSlug: tenants.slug,
+    })
+    .from(tenantMemberships)
+    .innerJoin(tenants, eq(tenantMemberships.tenantId, tenants.id))
+    .where(and(eq(tenantMemberships.tenantId, tenantId.data), eq(tenantMemberships.userId, user.id)));
+  if (!membership) return { message: "You aren't a member of that workspace." };
+
+  if (membership.role === "admin" && !membership.disabled && (await countActiveTenantAdmins(tenantId.data)) <= 1) {
+    return { message: "You're the last active admin of this workspace. Promote another admin before leaving." };
+  }
+
+  const [supervised] = await db
+    .select({ n: count() })
+    .from(researchGroups)
+    .where(and(eq(researchGroups.tenantId, tenantId.data), eq(researchGroups.supervisorId, user.id)));
+  if (supervised.n > 0) {
+    return { message: "Reassign the research groups you supervise in this workspace before leaving." };
+  }
+
+  await db.transaction(async (tx) => {
+    const tenantGroups = await tx
+      .select({ id: researchGroups.id })
+      .from(researchGroups)
+      .where(eq(researchGroups.tenantId, tenantId.data));
+    const groupIds = tenantGroups.map((g) => g.id);
+    if (groupIds.length > 0) {
+      await tx.delete(groupMembers).where(and(eq(groupMembers.userId, user.id), inArray(groupMembers.groupId, groupIds)));
+      const tenantProjects = await tx
+        .select({ id: projects.id })
+        .from(projects)
+        .where(eq(projects.tenantId, tenantId.data));
+      await removeFromProjects(
+        tx,
+        user.id,
+        tenantProjects.map((p) => p.id),
+      );
+    }
+    await tx
+      .delete(tenantMemberships)
+      .where(and(eq(tenantMemberships.tenantId, tenantId.data), eq(tenantMemberships.userId, user.id)));
+  });
+
+  await logSecurityEvent({
+    tenantId: tenantId.data,
+    type: "member_left",
+    userId: user.id,
+    email: user.email,
+    detail: `${user.name} left workspace ${membership.tenantSlug}`,
+  });
+
+  revalidatePath("/", "layout");
+  revalidatePath("/account");
+  revalidatePath("/workspaces");
+  return { success: `You left ${membership.tenantName}` };
 }

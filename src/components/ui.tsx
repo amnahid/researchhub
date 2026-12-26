@@ -22,7 +22,7 @@ export function Button({ variant = "primary", className, ...props }: ButtonProps
     primary: "bg-indigo-600 text-white hover:bg-indigo-700 disabled:bg-indigo-400",
     secondary: "border border-slate-300 bg-surface text-slate-700 hover:bg-slate-50",
     ghost: "text-slate-600 hover:bg-slate-100 hover:text-slate-900",
-    danger: "bg-rose-600 text-white hover:bg-rose-700",
+    danger: "bg-[oklch(57.7%_0.245_27.325)] text-white hover:bg-[oklch(50.5%_0.213_27.518)] disabled:opacity-60",
   };
   return (
     <button

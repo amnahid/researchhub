@@ -33,15 +33,37 @@ const TYPE_LABEL: Record<(typeof SECURITY_EVENT_TYPES)[number], string> = {
   bot_check_failed: "Bot check failed",
   pwned_check_unavailable: "Leak check down",
   tenant_created: "Workspace created",
+  tenant_updated: "Workspace updated",
   tenant_suspended: "Workspace suspended",
   tenant_reactivated: "Workspace reactivated",
+  tenant_deleted: "Workspace deleted",
+  user_created: "User created",
+  user_updated: "User updated",
+  user_deleted: "User deleted",
   member_invited: "Member invited",
+  member_updated: "Member updated",
   member_removed: "Member removed",
+  member_left: "Member left",
   member_disabled: "Member disabled",
   member_enabled: "Member enabled",
+  invite_cancelled: "Invite cancelled",
   super_admin_changed: "Super-admin changed",
   platform_settings_changed: "Platform settings",
 };
+
+const TENANT_FILTER_TYPES: readonly (typeof SECURITY_EVENT_TYPES)[number][] = [
+  "permission_denied",
+  "rate_limited",
+  "role_changed",
+  "settings_changed",
+  "member_invited",
+  "member_updated",
+  "member_disabled",
+  "member_enabled",
+  "member_removed",
+  "member_left",
+  "invite_cancelled",
+];
 
 const TYPE_STYLE: Partial<Record<(typeof SECURITY_EVENT_TYPES)[number], string>> = {
   login_failed: "bg-amber-50 text-amber-800 ring-amber-200",
@@ -77,7 +99,7 @@ export default async function SecurityLogPage({ params, searchParams }: PageProp
       <PageHeader title="Security log" description={`The last 100 security events for ${ctx.tenant.name}, newest first.`} />
 
       <nav aria-label="Filter by type" className="mb-4 flex flex-wrap gap-2">
-        {[undefined, ...SECURITY_EVENT_TYPES].map((t) => (
+        {[undefined, ...TENANT_FILTER_TYPES].map((t) => (
           <Link
             key={t ?? "all"}
             href={t ? `${ctx.basePath}/admin/security?type=${t}` : `${ctx.basePath}/admin/security`}

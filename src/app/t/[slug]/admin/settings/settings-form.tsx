@@ -11,6 +11,7 @@ import { saveSettings } from "./actions";
 
 type Props = {
   tenantSlug: string;
+  timezones: string[];
   settings: {
     labName: string;
     labDescription: string;
@@ -21,6 +22,7 @@ type Props = {
     researchAreas: string;
     deadlineWarningDays: string;
     weekStartsOn: string;
+    timezone: string;
     logoUrl: string | null;
   };
 };
@@ -41,7 +43,7 @@ const MODE_TEXT: Record<(typeof REGISTRATION_MODES)[number], { label: string; hi
   invite: { label: "Invite only", hint: "Only emails with a pending workspace or group invite." },
 };
 
-export function SettingsForm({ tenantSlug, settings }: Props) {
+export function SettingsForm({ tenantSlug, timezones, settings }: Props) {
   const [state, formAction] = useActionState(saveSettings, undefined);
   useResultToast(state, { inlineErrors: true });
   const v = { ...settings, ...state?.values };
@@ -164,6 +166,15 @@ export function SettingsForm({ tenantSlug, settings }: Props) {
           ]}
           hint="The first column of the calendar."
           className="max-w-48"
+        />
+        <SelectField
+          label="Timezone"
+          name="timezone"
+          defaultValue={v.timezone}
+          errors={e?.timezone}
+          options={timezones.map((tz) => ({ value: tz, label: tz }))}
+          hint="Used for daily digest timing and workspace date formatting."
+          className="max-w-xs"
         />
       </section>
 
