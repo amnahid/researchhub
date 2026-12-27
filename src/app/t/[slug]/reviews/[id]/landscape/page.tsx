@@ -25,12 +25,14 @@ import {
   OVERLAP_DECISION_META,
   summarizeGapVerification,
 } from "@/lib/extraction-templates";
+import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
 import { promoteNote } from "./actions";
 import { ConfirmButton } from "@/components/confirm-button";
 import { ActionForm } from "@/components/action-form";
 import { Button, Card, EmptyState, cn } from "@/components/ui";
+import { DisabledModuleCard } from "../disabled-module-card";
 import { ReviewHeader } from "../review-header";
 import { deleteExistingReview, deleteResearchGap, removeGapStudyLink, updateResearchGapStatus } from "./actions";
 import { AddExistingReviewForm, AddResearchGapForm, LinkStudyToGapForm, MatrixConfigForm } from "./landscape-workbench";
@@ -44,7 +46,30 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group, canContribute } = access;
+  const { review, group, canContribute, canManage } = access;
+  const features = resolveReviewFeatures(review.enabledFeatures);
+  if (!features.landscapeGaps) {
+    return (
+      <>
+        <ReviewHeader
+          basePath={ctx.basePath}
+          review={review}
+          group={group}
+          linkedProject={null}
+          approverName={null}
+          lockerName={null}
+          activeTab="landscape"
+        />
+        <DisabledModuleCard
+          tenantSlug={ctx.tenant.slug}
+          basePath={ctx.basePath}
+          reviewId={review.id}
+          featureKey="landscapeGaps"
+          canManage={canManage}
+        />
+      </>
+    );
+  }
   const dimensions =
     review.existingReviewDimensions.length > 0 ? review.existingReviewDimensions : DEFAULT_EXISTING_REVIEW_DIMENSIONS;
 

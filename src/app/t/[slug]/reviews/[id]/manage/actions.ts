@@ -164,6 +164,7 @@ export async function manageReview(fd: FormData) {
         qualityPlan,
         synthesisPlan,
         screeningMode,
+        enabledFeatures,
       } = source;
       id = crypto.randomUUID();
       await tx
@@ -183,6 +184,7 @@ export async function manageReview(fd: FormData) {
           qualityPlan,
           synthesisPlan,
           screeningMode,
+          enabledFeatures,
           createdById: ctx.user.id,
         });
       await tx.insert(reviewChecklists).values([...initialChecklistRows(id), ...prismaChecklistRows(id)]);

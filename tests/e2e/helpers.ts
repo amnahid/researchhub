@@ -319,7 +319,11 @@ export function makePdf(text = "Test manuscript") {
   return Buffer.from(out);
 }
 
-// Fixtures for downstream workflows. Protocol approval itself is exercised in reviews.spec.ts.
+// Fixtures for downstream workflows. Protocol approval & module config are exercised in reviews.spec.ts.
 export async function lockTestProtocol(reviewId: string) {
   await dbQuery("UPDATE literature_reviews SET protocol_locked_at=unixepoch(), protocol_locked_by_id=created_by_id, phase='protocol_locked' WHERE id=? AND protocol_locked_at IS NULL", [reviewId]);
+}
+
+export async function enableTestReviewFeatures(reviewId: string, features: Record<string, boolean>) {
+  await dbQuery("UPDATE literature_reviews SET enabled_features=? WHERE id=?", [JSON.stringify(features), reviewId]);
 }

@@ -3,6 +3,7 @@ import Link from "next/link";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { reviewGaps, reviewStudies } from "@/db/schema";
+import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { getTenantGroupsWithPermission } from "@/lib/rbac";
 import { toTenantScope } from "@/lib/tenant-core";
@@ -11,6 +12,7 @@ import { ActionForm } from "@/components/action-form";
 import { SubmitButton } from "@/components/submit-button";
 import { ConfirmButton } from "@/components/confirm-button";
 import { Card, FilterLinks } from "@/components/ui";
+import { DisabledModuleCard } from "../disabled-module-card";
 import { ReviewHeader } from "../review-header";
 import { sections, readSection } from "./sections";
 import { EditForm } from "./edit-form";
@@ -26,6 +28,29 @@ export default async function ManagePage(props: {
   const access = await getTenantReviewAccess(ctx, id);
   if (!access?.canView) notFound();
   const { review, group, canManage, canContribute } = access;
+  const features = resolveReviewFeatures(review.enabledFeatures);
+  if (!features.recordManager) {
+    return (
+      <>
+        <ReviewHeader
+          basePath={ctx.basePath}
+          review={review}
+          group={group}
+          linkedProject={null}
+          approverName={null}
+          lockerName={null}
+          activeTab="manage"
+        />
+        <DisabledModuleCard
+          tenantSlug={ctx.tenant.slug}
+          basePath={ctx.basePath}
+          reviewId={review.id}
+          featureKey="recordManager"
+          canManage={canManage}
+        />
+      </>
+    );
+  }
   const url = ctx.basePath + "/reviews/" + review.id + "/manage";
   const query = await props.searchParams;
   const section = sections.find((s) => s.key === query.section) ?? sections[0];

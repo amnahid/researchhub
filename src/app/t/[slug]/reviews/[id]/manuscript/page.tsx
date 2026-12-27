@@ -32,11 +32,13 @@ import {
   VENUE_REVIEW_POLICY_LABELS,
   submissionPackageChecklistRows,
 } from "@/lib/review-synthesis";
+import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
 import { ActionForm } from "@/components/action-form";
 import { SubmitButton } from "@/components/submit-button";
 import { Button, Card, ProgressBar, cn } from "@/components/ui";
+import { DisabledModuleCard } from "../disabled-module-card";
 import { ReviewHeader } from "../review-header";
 import {
   deleteTargetVenue,
@@ -57,6 +59,29 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
   const { review, group, canContribute, canManage, canCreateSubmissions } = access;
+  const features = resolveReviewFeatures(review.enabledFeatures);
+  if (!features.manuscriptWorkspace) {
+    return (
+      <>
+        <ReviewHeader
+          basePath={ctx.basePath}
+          review={review}
+          group={group}
+          linkedProject={null}
+          approverName={null}
+          lockerName={null}
+          activeTab="manuscript"
+        />
+        <DisabledModuleCard
+          tenantSlug={ctx.tenant.slug}
+          basePath={ctx.basePath}
+          reviewId={review.id}
+          featureKey="manuscriptWorkspace"
+          canManage={canManage}
+        />
+      </>
+    );
+  }
 
   const [
     targetVenues,

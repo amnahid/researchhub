@@ -10,7 +10,7 @@ import { db } from "@/db";
 import { REVIEW_PHASES, projects, reviewChecklists, reviewStudies, reviewQuestions, users } from "@/db/schema";
 import { requireTenantAccess } from "@/lib/tenant";
 import { getTenantReviewAccess } from "@/lib/reviews";
-import { FORMAL_POST_LOCK_PHASES, REVIEW_PHASE_META } from "@/lib/review-templates";
+import { FORMAL_POST_LOCK_PHASES, REVIEW_PHASE_META, resolveReviewFeatures } from "@/lib/review-templates";
 import { ActionForm } from "@/components/action-form";
 import { CommentThread } from "@/components/comments/comment-thread";
 import { ConfirmButton } from "@/components/confirm-button";
@@ -26,6 +26,7 @@ import {
   saveChecklistNote,
   updateReviewPhase,
 } from "./actions";
+import { ReviewFeaturesConfig } from "./feature-config";
 import { ReviewHeader } from "./review-header";
 import { AddResearchQuestionForm, ScopeFrameworkForm, TopicAssessmentForm } from "./topic-workbench";
 
@@ -39,6 +40,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
   const { review, group, canManage, canContribute } = access;
+  const features = resolveReviewFeatures(review.enabledFeatures);
   const isLocked = !!review.protocolLockedAt;
   const canEditProtocol = isLocked ? canManage : canContribute;
 
@@ -180,19 +182,32 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
               )}
             </div>
           </div>
+
+          {canManage && (
+            <ReviewFeaturesConfig
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              initialFeatures={features}
+            />
+          )}
         </Card>
 
-        {/* ---------- Topic balance + Three exploratory tests ---------- */}
-        {canContribute && <TopicAssessmentForm tenantSlug={ctx.tenant.slug} review={review} />}
+        {/* ---------- Topic balance + Three exploratory tests (when Topic Coaching enabled) ---------- */}
+        {canContribute && features.topicCoaching && <TopicAssessmentForm tenantSlug={ctx.tenant.slug} review={review} />}
 
         {/* ---------- PICOC / PCC scope, contribution & working title ---------- */}
         <Card>
-          <h2 className="font-semibold text-slate-900">Scope, framework &amp; intended contribution (§3–6)</h2>
+          <h2 className="font-semibold text-slate-900">Scope, framework &amp; objective</h2>
           <p className="mt-1 mb-4 text-xs text-slate-500">
-            Structure your question with PICOC or PCC, define your intended contribution, and refine your working title.
+            Define your problem, PICOC/PCC scope, review objective, and intended contribution.
           </p>
           {canEditProtocol ? (
-            <ScopeFrameworkForm tenantSlug={ctx.tenant.slug} review={review} areas={ctx.tenant.researchAreas} />
+            <ScopeFrameworkForm
+              tenantSlug={ctx.tenant.slug}
+              review={review}
+              areas={ctx.tenant.researchAreas}
+              showTopicCoaching={features.topicCoaching}
+            />
           ) : (
             <div className="space-y-2 text-sm text-slate-700">
               <p>
@@ -270,27 +285,29 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
           )}
         </Card>
 
-        {/* ---------- Interactive Checklists (§31 & §32) ---------- */}
-        <div className="grid gap-6 lg:grid-cols-2">
-          <ChecklistCard
-            title="Preliminary investigation (§31)"
-            description="Exploratory learning targets before finalizing the review topic."
-            tenantSlug={ctx.tenant.slug}
-            reviewId={review.id}
-            items={prelimItems}
-            done={prelimDone}
-            canContribute={canContribute}
-          />
-          <ChecklistCard
-            title="Topic-selection checklist (§32)"
-            description="Verify readiness before committing to a formal systematic review."
-            tenantSlug={ctx.tenant.slug}
-            reviewId={review.id}
-            items={topicItems}
-            done={topicDone}
-            canContribute={canContribute}
-          />
-        </div>
+        {/* ---------- Interactive Checklists (§31 & §32 — when Topic Coaching enabled) ---------- */}
+        {features.topicCoaching && (
+          <div className="grid gap-6 lg:grid-cols-2">
+            <ChecklistCard
+              title="Preliminary investigation (§31)"
+              description="Exploratory learning targets before finalizing the review topic."
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              items={prelimItems}
+              done={prelimDone}
+              canContribute={canContribute}
+            />
+            <ChecklistCard
+              title="Topic-selection checklist (§32)"
+              description="Verify readiness before committing to a formal systematic review."
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              items={topicItems}
+              done={topicDone}
+              canContribute={canContribute}
+            />
+          </div>
+        )}
 
         {/* ---------- Review-level Discussion & @mentions (Phase 5) ---------- */}
         <CommentThread ctx={ctx} target={{ reviewId: review.id }} />

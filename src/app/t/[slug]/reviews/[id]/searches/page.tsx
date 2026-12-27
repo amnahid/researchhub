@@ -10,6 +10,7 @@ import { db } from "@/db";
 import { libraryReferences, projects, reviewSearches, reviewStudies, users } from "@/db/schema";
 import { fullDateTime } from "@/lib/dates";
 import { DISCOVERY_METHOD_LABELS } from "@/lib/prisma";
+import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
@@ -38,6 +39,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
   const { review, group, canContribute } = access;
+  const features = resolveReviewFeatures(review.enabledFeatures);
   const searchParams = await props.searchParams;
   const poolFilter = textParam(searchParams.pool);
 
@@ -200,6 +202,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
             reviewId={review.id}
             today={today}
             locked={!!review.protocolLockedAt}
+            showAdvancedMeta={features.prismaChecklist || features.advancedExtraction}
             initial={Object.entries(review.frameworkData)
               .filter(([, v]) => typeof v === "string" && v.trim())
               .map(([concept, v]) => ({ concept, synonyms: String(v) }))}

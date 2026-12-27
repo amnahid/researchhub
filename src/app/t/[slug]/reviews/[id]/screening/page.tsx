@@ -31,6 +31,7 @@ import {
   type StageIrrResult,
 } from "@/lib/prisma";
 import { normalizeDoi } from "@/lib/bibtex";
+import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { comparePaperCodes } from "@/lib/slr-ux";
 import { requireTenantAccess } from "@/lib/tenant";
@@ -61,6 +62,7 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
   const { review, group, canManage, canContribute } = access;
+  const features = resolveReviewFeatures(review.enabledFeatures);
   const reviewers = canManage
     ? await db
         .select({ id: users.id, name: users.name })
@@ -584,86 +586,100 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                   >
                     Excluded reports (16b)
                   </a>
-                  <a
-                    className="p-2 text-xs underline"
-                    href={`/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=csv-prisma`}
-                  >
-                    Checklist CSV
-                  </a>
+                  {features.prismaChecklist && (
+                    <a
+                      className="p-2 text-xs underline"
+                      href={`/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=csv-prisma`}
+                    >
+                      Checklist CSV
+                    </a>
+                  )}
                   <PrintButton />
                 </div>
               </div>
               <PrismaDiagram counts={prismaCounts} />
             </Card>
 
-            <Card>
-              <h2 className="font-semibold text-slate-900">PRISMA 2020 reporting checklist (42 items)</h2>
-              <p className="mt-0.5 text-xs text-slate-500">
-                Track where each item is reported in your manuscript. PRISMA is a reporting guideline, not a quality score.
-              </p>
-              <div className="mt-3">
-                <ProgressBar done={prismaDone} total={prismaChecklist.length} label="PRISMA 2020 checklist progress" />
-              </div>
-              <ul className="mt-3 divide-y divide-slate-100" aria-label="PRISMA 2020 checklist">
-                {prismaChecklist.map((item) => (
-                  <li key={item.id} className="space-y-2 py-2.5 text-sm">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <span className="mr-2 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
-                          {prismaSectionByKey.get(item.itemKey) ?? "Item"}
-                        </span>
-                        <span className={item.done ? "text-slate-500 line-through" : "text-slate-800"}>{item.label}</span>
+            {features.prismaChecklist ? (
+              <Card>
+                <h2 className="font-semibold text-slate-900">PRISMA 2020 reporting checklist (42 items)</h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Track where each item is reported in your manuscript. PRISMA is a reporting guideline, not a quality score.
+                </p>
+                <div className="mt-3">
+                  <ProgressBar done={prismaDone} total={prismaChecklist.length} label="PRISMA 2020 checklist progress" />
+                </div>
+                <ul className="mt-3 divide-y divide-slate-100" aria-label="PRISMA 2020 checklist">
+                  {prismaChecklist.map((item) => (
+                    <li key={item.id} className="space-y-2 py-2.5 text-sm">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <span className="mr-2 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
+                            {prismaSectionByKey.get(item.itemKey) ?? "Item"}
+                          </span>
+                          <span className={item.done ? "text-slate-500 line-through" : "text-slate-800"}>{item.label}</span>
+                        </div>
+                        {canContribute && (
+                          <ActionForm action={updatePrismaChecklistItem} success={item.done ? "Unchecked" : "Checked"}>
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="itemId" value={item.id} />
+                            <input type="hidden" name="mode" value="toggle" />
+                            <Button
+                              type="submit"
+                              variant="secondary"
+                              aria-pressed={item.done}
+                              aria-label={item.done ? `Uncheck PRISMA: ${item.label}` : `Check PRISMA: ${item.label}`}
+                              className={cn(
+                                "px-2 py-1 text-xs",
+                                item.done && "border-emerald-200 bg-emerald-50 text-emerald-800",
+                              )}
+                            >
+                              {item.done ? "✓ Done" : "Mark"}
+                            </Button>
+                          </ActionForm>
+                        )}
                       </div>
-                      {canContribute && (
-                        <ActionForm action={updatePrismaChecklistItem} success={item.done ? "Unchecked" : "Checked"}>
+                      {canContribute ? (
+                        <ActionForm
+                          action={updatePrismaChecklistItem}
+                          success="Location note saved"
+                          className="flex flex-wrap items-center gap-2 print:hidden"
+                        >
                           <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                           <input type="hidden" name="reviewId" value={review.id} />
                           <input type="hidden" name="itemId" value={item.id} />
-                          <input type="hidden" name="mode" value="toggle" />
-                          <Button
-                            type="submit"
-                            variant="secondary"
-                            aria-pressed={item.done}
-                            aria-label={item.done ? `Uncheck PRISMA: ${item.label}` : `Check PRISMA: ${item.label}`}
-                            className={cn(
-                              "px-2 py-1 text-xs",
-                              item.done && "border-emerald-200 bg-emerald-50 text-emerald-800",
-                            )}
-                          >
-                            {item.done ? "✓ Done" : "Mark"}
-                          </Button>
+                          <input type="hidden" name="mode" value="note" />
+                          <input
+                            type="text"
+                            name="note"
+                            defaultValue={item.note ?? ""}
+                            placeholder="Reported location (e.g. Section 2.2, p. 4)"
+                            aria-label={`Location note for ${item.label}`}
+                            className="min-w-0 flex-1 rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                          />
+                          <SubmitButton variant="ghost" className="px-2 py-1 text-xs text-indigo-600">
+                            Save note
+                          </SubmitButton>
                         </ActionForm>
+                      ) : (
+                        item.note && <p className="text-xs text-slate-500">Location: {item.note}</p>
                       )}
-                    </div>
-                    {canContribute ? (
-                      <ActionForm
-                        action={updatePrismaChecklistItem}
-                        success="Location note saved"
-                        className="flex flex-wrap items-center gap-2 print:hidden"
-                      >
-                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                        <input type="hidden" name="reviewId" value={review.id} />
-                        <input type="hidden" name="itemId" value={item.id} />
-                        <input type="hidden" name="mode" value="note" />
-                        <input
-                          type="text"
-                          name="note"
-                          defaultValue={item.note ?? ""}
-                          placeholder="Reported location (e.g. Section 2.2, p. 4)"
-                          aria-label={`Location note for ${item.label}`}
-                          className="min-w-0 flex-1 rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
-                        />
-                        <SubmitButton variant="ghost" className="px-2 py-1 text-xs text-indigo-600">
-                          Save note
-                        </SubmitButton>
-                      </ActionForm>
-                    ) : (
-                      item.note && <p className="text-xs text-slate-500">Location: {item.note}</p>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </Card>
+                    </li>
+                  ))}
+                </ul>
+              </Card>
+            ) : (
+              canManage && (
+                <p className="text-xs text-slate-500 print:hidden">
+                  Optional 42-item PRISMA 2020 checklist is turned off. Enable it under{" "}
+                  <Link href={`${ctx.basePath}/reviews/${review.id}`} className="text-indigo-600 underline">
+                    Overview → Configure optional SLR modules
+                  </Link>{" "}
+                  if needed.
+                </p>
+              )
+            )}
           </div>
         )}
       </div>

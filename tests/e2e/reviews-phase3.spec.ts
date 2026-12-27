@@ -7,7 +7,7 @@
 // and cross-tenant isolation.
 // =============================================================
 
-import { dbQuery, lockTestProtocol, expect, login, resetDb, tApi, tPath, test } from "./helpers";
+import { dbQuery, enableTestReviewFeatures, lockTestProtocol, expect, login, resetDb, tApi, tPath, test } from "./helpers";
 
 test.describe("Systematic literature reviews (Phase 3)", () => {
   test.beforeEach(async () => {
@@ -26,6 +26,7 @@ test.describe("Systematic literature reviews (Phase 3)", () => {
     await expect(page).toHaveURL(/\/t\/default\/reviews\/[a-f0-9-]+$/);
     const reviewId = page.url().split("/").pop()!;
     await lockTestProtocol(reviewId);
+    await enableTestReviewFeatures(reviewId, { advancedExtraction: true, landscapeGaps: true });
 
     // Import 2 studies
     await page.goto(tPath(`/reviews/${reviewId}/searches`));

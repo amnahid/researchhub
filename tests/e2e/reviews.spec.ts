@@ -33,6 +33,20 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
     const reviewUrl = page.url();
     await expect(page.getByRole("heading", { name: "Edge Anomaly Detection SLR" })).toBeVisible();
 
+    // New reviews start in Lean SLR mode; supervisor enables Topic coaching & beginner checklists
+    await page.context().clearCookies();
+    await login(page, "kamal@lab.test");
+    await page.goto(reviewUrl);
+    await page.getByText("Configure optional SLR modules for researchers").click();
+    await page.getByRole("checkbox", { name: /Topic coaching & beginner checklists/ }).check();
+    await page.getByRole("button", { name: "Save workflow modules" }).click();
+    await expect(page.getByText("Workflow modules updated")).toBeVisible();
+
+    // Researcher now sees the coaching tools & checklists
+    await page.context().clearCookies();
+    await login(page, "arif@lab.test");
+    await page.goto(reviewUrl);
+
     // Save Topic Assessment (Grandma + Newspaper + Citation tests)
     await page.getByLabel("Plain-language version").fill("How can tiny sensors spot hacks without draining their battery?");
     await page
@@ -175,6 +189,7 @@ test("manager reorders questions, preserves the locked version and archives a pr
   await page.getByRole("button", { name: "Lock protocol" }).click();
   await expect(page.getByText("Original protocol v1.0")).toBeVisible();
   await page.getByRole("link", { name: "Manage records" }).click();
+  await expect(page).toHaveURL(/\/manage$/);
   const first = page.locator("details").filter({ hasText: "RQ1" }).first();
   await first.locator("summary").click();
   await first.getByRole("textbox", { name: "Question", exact: true }).fill("Which methods report memory usage?");
@@ -231,4 +246,103 @@ test("pre-lock work stays exploratory and managers can limit criteria to a scree
   await expect(page.locator("select[name=criterionId] option").filter({ hasText: "No benchmark results" })).toHaveCount(0);
   await page.goto(root + "/searches");
   await expect(page.locator("#import-pool")).toHaveValue("formal");
+});
+
+test("new reviews default to lean SLR and only supervisors can configure optional modules", async ({ page }) => {
+  await resetDb();
+
+  // 1. Researcher creates a new review — starts in Lean SLR mode without supervisor module controls
+  await login(page, "arif@lab.test");
+  await page.goto(tPath("/reviews/new"));
+  await expect(page.getByText("Optional SLR modules (supervisor configuration)")).toHaveCount(0);
+  await page
+    .getByLabel("Core research problem / topic")
+    .fill("Comparing lightweight cryptographic protocols for battery-powered wearables.");
+  await page.getByLabel("Working title").fill("Lean Default SLR");
+  await page.getByRole("button", { name: "Create review" }).click();
+  await expect(page).toHaveURL(/\/t\/default\/reviews\/[a-f0-9-]+$/);
+  const reviewUrl = page.url();
+  const reviewId = reviewUrl.split("/").pop()!;
+
+  // Core 6 tabs visible; optional tabs and coaching forms hidden
+  const nav = page.getByRole("navigation", { name: "Review sections" });
+  await expect(nav.getByRole("link", { name: "Overview" })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Protocol" })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Searches" })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Screening" })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Extraction" })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Synthesis & Export" })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Landscape & Gaps" })).toHaveCount(0);
+  await expect(nav.getByRole("link", { name: "Manuscript & Venues" })).toHaveCount(0);
+  await expect(nav.getByRole("link", { name: "Manage records" })).toHaveCount(0);
+  await expect(page.getByLabel("Plain-language version")).toHaveCount(0);
+  await expect(page.getByText("Configure optional SLR modules for researchers")).toHaveCount(0);
+
+  // Disabled module routes show a clean notice without Enable button for researchers
+  await page.goto(`${reviewUrl}/landscape`);
+  await expect(page.getByRole("heading", { name: /Landscape & gap matrices is turned off/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Enable Landscape & gap matrices/ })).toHaveCount(0);
+
+  // Screening hides 42-item PRISMA checklist while keeping live PRISMA flow diagram
+  await page.goto(`${reviewUrl}/screening?view=prisma`);
+  await expect(page.getByRole("img", { name: /PRISMA 2020 flow diagram/i })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Check PRISMA:/i })).toHaveCount(0);
+
+  // Synthesis defaults to Taxonomy / Charts & Export with direct export handoff
+  await page.goto(`${reviewUrl}/synthesis`);
+  await expect(page.getByRole("link", { name: /Quality Appraisal/ })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: /Statistics/ })).toHaveCount(0);
+  await page.getByRole("link", { name: /Charts & Export/ }).click();
+  await expect(page.getByRole("heading", { name: "Export & publication handoff" })).toBeVisible();
+
+  // 2. Supervisor enables selected optional modules and verifies 1-click enable on disabled route
+  await page.context().clearCookies();
+  await login(page, "kamal@lab.test");
+  await page.goto(reviewUrl);
+  await page.getByText("Configure optional SLR modules for researchers").click();
+  await page.getByRole("checkbox", { name: /Topic coaching & beginner checklists/ }).check();
+  await page.getByRole("checkbox", { name: /Landscape & gap matrices/ }).check();
+  await page.getByRole("button", { name: "Save workflow modules" }).click();
+  await expect(page.getByText("Workflow modules updated")).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Topic & Checklists" })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Landscape & Gaps" })).toBeVisible();
+
+  await page.goto(`${reviewUrl}/manuscript`);
+  await page.getByRole("button", { name: "Enable Manuscript editor & target venues" }).click();
+  await expect(nav.getByRole("link", { name: "Manuscript & Venues" })).toBeVisible();
+
+  // 3. Researcher now sees enabled modules and saves topic evaluation
+  await page.context().clearCookies();
+  await login(page, "arif@lab.test");
+  await page.goto(reviewUrl);
+  await expect(nav.getByRole("link", { name: "Landscape & Gaps" })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Manuscript & Venues" })).toBeVisible();
+  await page.getByLabel("Plain-language version").fill("How do smartwatches keep health data private?");
+  await page.getByRole("button", { name: "Save topic assessment" }).click();
+  await expect(page.getByText("Topic assessment saved")).toBeVisible();
+
+  // 4. Supervisor collapses back to Lean SLR without deleting saved topic evaluation
+  await page.context().clearCookies();
+  await login(page, "kamal@lab.test");
+  await page.goto(reviewUrl);
+  await page.getByText("Configure optional SLR modules for researchers").click();
+  await page.getByRole("button", { name: /Lean SLR/ }).click();
+  await page.getByRole("button", { name: "Save workflow modules" }).click();
+  await expect(page.getByText("Workflow modules updated")).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Landscape & Gaps" })).toHaveCount(0);
+  await expect(nav.getByRole("link", { name: "Manuscript & Venues" })).toHaveCount(0);
+
+  const [savedRow] = await dbQuery("select topic_evaluation from literature_reviews where id = ?", [reviewId]);
+  expect(String(savedRow.topic_evaluation)).toContain("smartwatches keep health data private");
+
+  // 5. Server-side authorization guard blocks researcher from submitting supervisor module form
+  await page.goto(reviewUrl);
+  await page.getByText("Configure optional SLR modules for researchers").click();
+  await page.getByRole("button", { name: /Full Formal/ }).click();
+  await switchUser(page, "arif@lab.test");
+  await page.getByRole("button", { name: "Save workflow modules" }).click();
+  await expect(page).toHaveURL(/\/forbidden$/);
+
+  const [afterTamper] = await dbQuery("select enabled_features from literature_reviews where id = ?", [reviewId]);
+  expect(String(afterTamper.enabled_features)).not.toContain('"landscapeGaps":true');
 });

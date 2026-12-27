@@ -1,4 +1,4 @@
-import {lockTestProtocol} from "./helpers";
+import { enableTestReviewFeatures, lockTestProtocol } from "./helpers";
 // =============================================================
 // SYSTEMATIC LITERATURE REVIEWS (Phase 2) — E2E tests
 // Covers search log, RIS batch import & deduplication, exploratory
@@ -88,6 +88,7 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
     await expect(page.getByText("No quantitative metrics reported.")).toBeVisible();
 
     await lockTestProtocol(reviewId);
+    await enableTestReviewFeatures(reviewId, { prismaChecklist: true });
     // Import 2 studies
     await page.goto(tPath(`/reviews/${reviewId}/searches`));
     const ris = [

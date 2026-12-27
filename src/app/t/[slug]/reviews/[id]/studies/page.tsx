@@ -21,6 +21,7 @@ import {
   users,
 } from "@/db/schema";
 import { DISCOVERY_METHOD_LABELS, READING_STATUS_LABELS, RELEVANCE_LABELS } from "@/lib/extraction-templates";
+import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { comparePaperCodes } from "@/lib/slr-ux";
 import { requireTenantAccess } from "@/lib/tenant";
@@ -53,13 +54,15 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
   const { review, group, canManage, canContribute } = access;
+  const features = resolveReviewFeatures(review.enabledFeatures);
   const sp = await props.searchParams;
   const sheetParam = textParam(sp.sheet);
-  const activeSheet = ["inventory", "extraction", "gaps"].includes(sheetParam) ? sheetParam : "inventory";
+  const allowedSheets = features.landscapeGaps ? ["inventory", "extraction", "gaps"] : ["inventory", "extraction"];
+  const activeSheet = allowedSheets.includes(sheetParam) ? sheetParam : "inventory";
   const poolParam = textParam(sp.pool);
   const activePool = ["all", "included", "formal", "exploratory"].includes(poolParam) ? poolParam : "all";
   const modeParam = textParam(sp.mode);
-  const isStarterMode = modeParam === "starter";
+  const isStarterMode = features.advancedExtraction && modeParam === "starter";
   const selectedStudyId = textParam(sp.study);
   const queryParam = textParam(sp.q).trim();
   const readingParam = textParam(sp.reading);
@@ -244,19 +247,23 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
             items={[
               {
                 href: buildHref({ sheet: "inventory" }),
-                label: `Sheet 1: Paper Inventory (${filteredStudies.length})`,
+                label: `${features.landscapeGaps ? "Sheet 1: " : ""}Paper Inventory (${filteredStudies.length})`,
                 active: activeSheet === "inventory",
               },
               {
                 href: buildHref({ sheet: "extraction" }),
-                label: `Sheet 2: Technical Extraction`,
+                label: `${features.landscapeGaps ? "Sheet 2: " : ""}Technical Extraction`,
                 active: activeSheet === "extraction",
               },
-              {
-                href: buildHref({ sheet: "gaps" }),
-                label: `Sheet 3: Research Gap Analysis`,
-                active: activeSheet === "gaps",
-              },
+              ...(features.landscapeGaps
+                ? [
+                    {
+                      href: buildHref({ sheet: "gaps" }),
+                      label: `Sheet 3: Research Gap Analysis`,
+                      active: activeSheet === "gaps",
+                    },
+                  ]
+                : []),
             ]}
           />
           <div className="flex flex-wrap items-center gap-2">
@@ -292,7 +299,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
               },
             ]}
           />
-          {activeSheet === "extraction" && (
+          {activeSheet === "extraction" && features.advancedExtraction && (
             <div className="flex items-center gap-1 rounded-md border border-slate-200 bg-surface p-0.5 text-xs">
               <Link
                 href={buildHref({ mode: "full" })}
@@ -425,6 +432,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                   : null
               }
               initialStarterOnly={isStarterMode}
+              advancedExtraction={features.advancedExtraction}
               extractionTemplate={review.extractionTemplate}
               study={selectedStudy}
               otherStudies={studies
@@ -445,13 +453,15 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                   isPilot: v.isPilot,
                 }))}
             />
-            <Measurements
-              tenantSlug={slug}
-              reviewId={review.id}
-              userId={ctx.user.id}
-              studyId={selectedStudy.id}
-              canContribute={canContribute}
-            />
+            {features.advancedExtraction && (
+              <Measurements
+                tenantSlug={slug}
+                reviewId={review.id}
+                userId={ctx.user.id}
+                studyId={selectedStudy.id}
+                canContribute={canContribute}
+              />
+            )}
 
             <div className="flex flex-wrap items-center gap-4 text-sm">
               <Link
@@ -549,7 +559,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                     <th className="px-3 py-2.5 font-semibold">Types</th>
                     <th className="px-3 py-2.5 font-semibold">Pool &amp; Provenance</th>
                     <th className="px-3 py-2.5 font-semibold">Reading</th>
-                    <th className="px-3 py-2.5 font-semibold">Pass</th>
+                    {features.advancedExtraction && <th className="px-3 py-2.5 font-semibold">Pass</th>}
                     <th className="px-3 py-2.5 font-semibold">Decision</th>
                     <th className="px-3 py-2.5 font-semibold text-right">Action</th>
                   </tr>
@@ -638,29 +648,31 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                           (READING_STATUS_LABELS[s.readingStatus] ?? s.readingStatus)
                         )}
                       </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap">
-                        {canContribute ? (
-                          <div className="flex items-center gap-1.5">
+                      {features.advancedExtraction && (
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          {canContribute ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
+                                {s.passCompleted}/4
+                              </span>
+                              <InlineStudySelect
+                                tenantSlug={ctx.tenant.slug}
+                                reviewId={review.id}
+                                studyId={s.id}
+                                field="passCompleted"
+                                value={String(s.passCompleted)}
+                                options={passOptions}
+                                ariaLabel={`Pass completed for ${s.paperCode}`}
+                                className="text-[11px]"
+                              />
+                            </div>
+                          ) : (
                             <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
                               {s.passCompleted}/4
                             </span>
-                            <InlineStudySelect
-                              tenantSlug={ctx.tenant.slug}
-                              reviewId={review.id}
-                              studyId={s.id}
-                              field="passCompleted"
-                              value={String(s.passCompleted)}
-                              options={passOptions}
-                              ariaLabel={`Pass completed for ${s.paperCode}`}
-                              className="text-[11px]"
-                            />
-                          </div>
-                        ) : (
-                          <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
-                            {s.passCompleted}/4
-                          </span>
-                        )}
-                      </td>
+                          )}
+                        </td>
+                      )}
                       <td className="px-3 py-2.5 whitespace-nowrap capitalize text-slate-600">
                         {s.finalDecision.replace(/_/g, " ")}
                       </td>
@@ -669,7 +681,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                           href={buildHref({ study: s.id })}
                           className="font-medium text-indigo-600 hover:text-indigo-700"
                         >
-                          4-Pass Read
+                          {features.advancedExtraction ? "4-Pass Read" : "Open"}
                         </Link>
                       </td>
                     </tr>

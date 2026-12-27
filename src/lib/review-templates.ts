@@ -5,16 +5,146 @@
 // =============================================================
 
 import type {
+  REVIEW_FEATURE_KEYS,
   REVIEW_FRAMEWORKS,
   REVIEW_PHASES,
   REVIEW_SCREENING_MODES,
   REVIEW_TITLE_STYLES,
+  ReviewEnabledFeatures,
+  ReviewFeatureKey,
 } from "@/db/schema";
 
 export type ReviewPhase = (typeof REVIEW_PHASES)[number];
 export type ReviewTitleStyle = (typeof REVIEW_TITLE_STYLES)[number];
 export type ReviewFramework = (typeof REVIEW_FRAMEWORKS)[number];
 export type ReviewScreeningMode = (typeof REVIEW_SCREENING_MODES)[number];
+export type ResolvedReviewFeatures = Record<ReviewFeatureKey, boolean>;
+
+export const LEAN_REVIEW_FEATURES: ResolvedReviewFeatures = {
+  topicCoaching: false,
+  landscapeGaps: false,
+  prismaChecklist: false,
+  advancedExtraction: false,
+  qualityAppraisal: false,
+  manuscriptWorkspace: false,
+  recordManager: false,
+};
+
+export const BEGINNER_REVIEW_FEATURES: ResolvedReviewFeatures = {
+  topicCoaching: true,
+  landscapeGaps: true,
+  prismaChecklist: false,
+  advancedExtraction: false,
+  qualityAppraisal: true,
+  manuscriptWorkspace: false,
+  recordManager: false,
+};
+
+export const FULL_REVIEW_FEATURES: ResolvedReviewFeatures = {
+  topicCoaching: true,
+  landscapeGaps: true,
+  prismaChecklist: true,
+  advancedExtraction: true,
+  qualityAppraisal: true,
+  manuscriptWorkspace: true,
+  recordManager: true,
+};
+
+export type ReviewFeaturePresetKey = "lean" | "beginner" | "full";
+
+export const REVIEW_FEATURE_PRESETS: Record<
+  ReviewFeaturePresetKey,
+  { label: string; description: string; features: ResolvedReviewFeatures }
+> = {
+  lean: {
+    label: "Lean SLR (Recommended)",
+    description: "Core workflow only: scope & RQs, IC/EC protocol, searches, screening + PRISMA diagram, extraction, taxonomy & exports.",
+    features: LEAN_REVIEW_FEATURES,
+  },
+  beginner: {
+    label: "Guided Beginner",
+    description: "Adds topic coaching & checklists (§1–2, §31–32), existing-review & gap matrices, and quality appraisal for students.",
+    features: BEGINNER_REVIEW_FEATURES,
+  },
+  full: {
+    label: "Full Formal / Clinical",
+    description: "Enables every module including 42-item PRISMA checklist, 4-pass/blinded extraction, manuscript editor, and record manager.",
+    features: FULL_REVIEW_FEATURES,
+  },
+};
+
+export const REVIEW_FEATURE_META: Record<
+  ReviewFeatureKey,
+  { label: string; group: "Coaching" | "Rigor" | "Publishing"; summary: string }
+> = {
+  topicCoaching: {
+    label: "Topic coaching & beginner checklists",
+    group: "Coaching",
+    summary: "Topic balance (§1), Grandma/Newspaper/Citation tests (§2), and 27 Preliminary & Topic-Selection checklist items (§31–32).",
+  },
+  landscapeGaps: {
+    label: "Landscape & gap matrices",
+    group: "Coaching",
+    summary: "Adds the Landscape & Gaps tab (Existing-review matrix §8, Gap verification §7/§15) and Extraction Sheet 3.",
+  },
+  prismaChecklist: {
+    label: "PRISMA 2020 checklist (42 items)",
+    group: "Rigor",
+    summary: "Adds the 42-item PRISMA 2020 reporting checklist below the live flow diagram (flow diagram is always enabled).",
+  },
+  advancedExtraction: {
+    label: "4-pass reading & blinded extraction",
+    group: "Rigor",
+    summary: "Enables Starter mode, 4-pass reading tabs, Repeated outcomes/excerpts, and independent double-blind extraction/appraisal.",
+  },
+  qualityAppraisal: {
+    label: "Quality appraisal & GRADE certainty",
+    group: "Rigor",
+    summary: "Adds Quality Appraisal rubrics (QA1–QA8 / RoB), appraisal matrix, sensitivity filter, and GRADE/CERQual RQ answers.",
+  },
+  manuscriptWorkspace: {
+    label: "Manuscript editor & target venues",
+    group: "Publishing",
+    summary: "Adds the Manuscript & Venues tab with 7-section in-app drafting, version history, venue shortlist, submission checklist, and full exports.",
+  },
+  recordManager: {
+    label: "Manage records tool",
+    group: "Publishing",
+    summary: "Adds the Manage records tab for bulk editing and reordering protocol, gap, quality, and taxonomy rows.",
+  },
+};
+
+export function resolveReviewFeatures(raw?: ReviewEnabledFeatures | null): ResolvedReviewFeatures {
+  if (!raw || typeof raw !== "object") return { ...LEAN_REVIEW_FEATURES };
+  return {
+    topicCoaching: Boolean(raw.topicCoaching),
+    landscapeGaps: Boolean(raw.landscapeGaps),
+    prismaChecklist: Boolean(raw.prismaChecklist),
+    advancedExtraction: Boolean(raw.advancedExtraction),
+    qualityAppraisal: Boolean(raw.qualityAppraisal),
+    manuscriptWorkspace: Boolean(raw.manuscriptWorkspace),
+    recordManager: Boolean(raw.recordManager),
+  };
+}
+
+export function countEnabledReviewFeatures(features: ResolvedReviewFeatures): number {
+  let n = 0;
+  for (const val of Object.values(features)) {
+    if (val) n += 1;
+  }
+  return n;
+}
+
+export function detectReviewFeaturePreset(features: ResolvedReviewFeatures): ReviewFeaturePresetKey | "custom" {
+  const keys = Object.keys(LEAN_REVIEW_FEATURES) as (typeof REVIEW_FEATURE_KEYS)[number][];
+  for (const [presetKey, preset] of Object.entries(REVIEW_FEATURE_PRESETS) as [
+    ReviewFeaturePresetKey,
+    (typeof REVIEW_FEATURE_PRESETS)[ReviewFeaturePresetKey],
+  ][]) {
+    if (keys.every((k) => features[k] === preset.features[k])) return presetKey;
+  }
+  return "custom";
+}
 
 export const REVIEW_PHASE_META: Record<
   ReviewPhase,

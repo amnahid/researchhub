@@ -12,6 +12,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import {
   REVIEW_CRITERION_KINDS,
+  REVIEW_FEATURE_KEYS,
   REVIEW_FRAMEWORKS,
   REVIEW_PHASES,
   REVIEW_SCREENING_MODES,
@@ -30,12 +31,14 @@ import {
   tasks,
   tenantMemberships,
   users,
+  type ReviewEnabledFeatures,
+  type ReviewFeatureKey,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { notify } from "@/lib/notify";
 import { requireReviewAccess } from "@/lib/review-access";
-import { FORMAL_POST_LOCK_PHASES, SLR_PROJECT_MILESTONES } from "@/lib/review-templates";
+import { FORMAL_POST_LOCK_PHASES, SLR_PROJECT_MILESTONES, resolveReviewFeatures } from "@/lib/review-templates";
 import { denyAccess } from "@/lib/security-log";
 
 async function loadReview(formData: FormData, opts?: { requireManager?: boolean }) {
@@ -51,6 +54,11 @@ function refreshReview(basePath: string, reviewId: string, groupId?: string) {
   revalidatePath(`${basePath}/reviews/${reviewId}/protocol`);
   revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
   revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/synthesis`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/manuscript`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/manage`);
   if (groupId) revalidatePath(`${basePath}/groups/${groupId}`);
 }
 
@@ -1079,4 +1087,75 @@ export async function saveChecklistNote(fd: FormData): Promise<FormState> {
   if (!rows.length) return { message: "Checklist item not found." };
   refreshReview(ctx.basePath, review.id);
   return { success: "Checklist note saved" };
+}
+
+// ---------------- SUPERVISOR WORKFLOW MODULE CONFIGURATION ----------------
+
+export async function saveReviewFeatures(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData, { requireManager: true });
+  const { review } = access;
+
+  const chosen = new Set(formData.getAll("features").map((v) => String(v)));
+  const next: ReviewEnabledFeatures = {};
+  for (const key of REVIEW_FEATURE_KEYS) {
+    next[key] = chosen.has(key);
+  }
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(literatureReviews)
+      .set({ enabledFeatures: next, updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+
+    const enabledList = REVIEW_FEATURE_KEYS.filter((k) => next[k]);
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated workflow modules for review ${review.title} (${enabledList.length}/${REVIEW_FEATURE_KEYS.length} optional enabled)`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshReview(ctx.basePath, review.id, review.groupId);
+  return { success: "Workflow modules updated" };
+}
+
+export async function enableReviewFeature(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData, { requireManager: true });
+  const { review } = access;
+
+  const rawKey = String(formData.get("featureKey") ?? "");
+  if (!(REVIEW_FEATURE_KEYS as readonly string[]).includes(rawKey)) {
+    return { message: "Unknown workflow module" };
+  }
+  const key = rawKey as ReviewFeatureKey;
+  const current = resolveReviewFeatures(review.enabledFeatures);
+  const next: ReviewEnabledFeatures = { ...current, [key]: true };
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(literatureReviews)
+      .set({ enabledFeatures: next, updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `enabled ${key} module for review ${review.title}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshReview(ctx.basePath, review.id, review.groupId);
+  return { success: "Workflow module enabled" };
 }

@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { REVIEW_PHASES, type LiteratureReview } from "@/db/schema";
-import { REVIEW_PHASE_META } from "@/lib/review-templates";
+import { REVIEW_PHASE_META, resolveReviewFeatures } from "@/lib/review-templates";
 import { LiveRefresh } from "@/components/live";
 import { ReviewPhaseBadge, cn, formatDate, textLinkClass } from "@/components/ui";
 
@@ -35,6 +35,7 @@ export function ReviewHeader({
   activeTab,
 }: Props) {
   const currentIdx = REVIEW_PHASES.indexOf(review.phase);
+  const features = resolveReviewFeatures(review.enabledFeatures);
   const tabClass = (active: boolean) =>
     cn(
       "rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
@@ -155,64 +156,70 @@ export function ReviewHeader({
           aria-current={activeTab === "topic" ? "page" : undefined}
           className={tabClass(activeTab === "topic")}
         >
-          Topic &amp; Checklists
+          {features.topicCoaching ? "Topic & Checklists" : "Overview"}
         </Link>
         <Link
           href={`${basePath}/reviews/${review.id}/protocol`}
           aria-current={activeTab === "protocol" ? "page" : undefined}
           className={tabClass(activeTab === "protocol")}
         >
-          Protocol &amp; Criteria
+          Protocol
         </Link>
         <Link
           href={`${basePath}/reviews/${review.id}/searches`}
           aria-current={activeTab === "searches" ? "page" : undefined}
           className={tabClass(activeTab === "searches")}
         >
-          Searches &amp; Import
+          Searches
         </Link>
         <Link
           href={`${basePath}/reviews/${review.id}/screening`}
           aria-current={activeTab === "screening" ? "page" : undefined}
           className={tabClass(activeTab === "screening")}
         >
-          Screening &amp; PRISMA
+          Screening
         </Link>
         <Link
           href={`${basePath}/reviews/${review.id}/studies`}
           aria-current={activeTab === "studies" ? "page" : undefined}
           className={tabClass(activeTab === "studies")}
         >
-          Studies &amp; Extraction
+          Extraction
         </Link>
-        <Link
-          href={`${basePath}/reviews/${review.id}/landscape`}
-          aria-current={activeTab === "landscape" ? "page" : undefined}
-          className={tabClass(activeTab === "landscape")}
-        >
-          Landscape &amp; Gaps
-        </Link>
+        {features.landscapeGaps && (
+          <Link
+            href={`${basePath}/reviews/${review.id}/landscape`}
+            aria-current={activeTab === "landscape" ? "page" : undefined}
+            className={tabClass(activeTab === "landscape")}
+          >
+            Landscape &amp; Gaps
+          </Link>
+        )}
         <Link
           href={`${basePath}/reviews/${review.id}/synthesis`}
           aria-current={activeTab === "synthesis" ? "page" : undefined}
           className={tabClass(activeTab === "synthesis")}
         >
-          Quality &amp; Synthesis
+          {features.qualityAppraisal ? "Quality & Synthesis" : "Synthesis & Export"}
         </Link>
-        <Link
-          href={`${basePath}/reviews/${review.id}/manuscript`}
-          aria-current={activeTab === "manuscript" ? "page" : undefined}
-          className={tabClass(activeTab === "manuscript")}
-        >
-          Manuscript &amp; Venues
-        </Link>
-        <Link
-          href={`${basePath}/reviews/${review.id}/manage`}
-          aria-current={activeTab === "manage" ? "page" : undefined}
-          className={tabClass(activeTab === "manage")}
-        >
-          Manage records
-        </Link>
+        {features.manuscriptWorkspace && (
+          <Link
+            href={`${basePath}/reviews/${review.id}/manuscript`}
+            aria-current={activeTab === "manuscript" ? "page" : undefined}
+            className={tabClass(activeTab === "manuscript")}
+          >
+            Manuscript &amp; Venues
+          </Link>
+        )}
+        {features.recordManager && (
+          <Link
+            href={`${basePath}/reviews/${review.id}/manage`}
+            aria-current={activeTab === "manage" ? "page" : undefined}
+            className={tabClass(activeTab === "manage")}
+          >
+            Manage records
+          </Link>
+        )}
       </nav>
     </div>
   );

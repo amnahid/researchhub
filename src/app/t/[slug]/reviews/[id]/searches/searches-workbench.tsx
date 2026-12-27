@@ -165,12 +165,14 @@ export function SearchLogSection({
   today,
   initial,
   locked,
+  showAdvancedMeta = false,
 }: {
   tenantSlug: string;
   reviewId: string;
   today: string;
   initial: ConceptRow[];
   locked: boolean;
+  showAdvancedMeta?: boolean;
 }) {
   const [queryText, setQueryText] = useState("");
   const [conceptsJson, setConceptsJson] = useState("");
@@ -250,37 +252,42 @@ export function SearchLogSection({
             />
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <SelectField
-              id="sourceType"
-              name="sourceType"
-              label="Source type"
-              options={[
-                { value: "database", label: "Database" },
-                { value: "register", label: "Register" },
-              ]}
-            />
-            <Field
-              id="automationRemoved"
-              label="Removed by automation"
-              name="automationRemoved"
-              type="number"
-              min={0}
-              defaultValue="0"
-            />
-            <Field
-              id="otherRemoved"
-              label="Other pre-screen removals"
-              name="otherRemoved"
-              type="number"
-              min={0}
-              defaultValue="0"
-            />
-            <Field id="search-platform" label="Platform or interface" name="platform" />
-            <Field id="search-press" label="PRESS peer review note" name="pressNote" />
-            <Field id="search-from" label="Coverage from" name="coverageFrom" type="date" />
-            <Field id="search-to" label="Coverage through" name="coverageTo" type="date" />
-          </div>
+          <details open={showAdvancedMeta} className="rounded-md border border-slate-200 bg-slate-50/60 p-3">
+            <summary className="cursor-pointer text-xs font-medium text-slate-700">
+              Advanced search metadata (PRISMA-S / PRESS, optional)
+            </summary>
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <SelectField
+                id="sourceType"
+                name="sourceType"
+                label="Source type"
+                options={[
+                  { value: "database", label: "Database" },
+                  { value: "register", label: "Register" },
+                ]}
+              />
+              <Field
+                id="automationRemoved"
+                label="Removed by automation"
+                name="automationRemoved"
+                type="number"
+                min={0}
+                defaultValue="0"
+              />
+              <Field
+                id="otherRemoved"
+                label="Other pre-screen removals"
+                name="otherRemoved"
+                type="number"
+                min={0}
+                defaultValue="0"
+              />
+              <Field id="search-platform" label="Platform or interface" name="platform" />
+              <Field id="search-press" label="PRESS peer review note" name="pressNote" />
+              <Field id="search-from" label="Coverage from" name="coverageFrom" type="date" />
+              <Field id="search-to" label="Coverage through" name="coverageTo" type="date" />
+            </div>
+          </details>
           <TextAreaField
             id="search-query"
             label="Exact search string"

@@ -212,6 +212,18 @@ export type ReviewTopicEvaluation = {
   debateSignals?: string[];
 };
 
+export const REVIEW_FEATURE_KEYS = [
+  "topicCoaching",
+  "landscapeGaps",
+  "prismaChecklist",
+  "advancedExtraction",
+  "qualityAppraisal",
+  "manuscriptWorkspace",
+  "recordManager",
+] as const;
+export type ReviewFeatureKey = (typeof REVIEW_FEATURE_KEYS)[number];
+export type ReviewEnabledFeatures = Partial<Record<ReviewFeatureKey, boolean>>;
+
 // =============================================================
 // 0. TENANTS & MEMBERSHIPS (multi-tenant workspaces)
 // Each tenant is an independent lab or department at /t/<slug>.
@@ -1175,6 +1187,7 @@ export const literatureReviews = sqliteTable(
       .$type<ReviewManuscriptDraft>()
       .notNull()
       .default({}),
+    enabledFeatures: text("enabled_features", { mode: "json" }).$type<ReviewEnabledFeatures>(),
     topicApprovedById: text("topic_approved_by_id").references(() => users.id, { onDelete: "set null" }),
     topicApprovedAt: integer("topic_approved_at", { mode: "timestamp" }),
     protocolLockedAt: integer("protocol_locked_at", { mode: "timestamp" }),

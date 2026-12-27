@@ -10,21 +10,25 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
+  REVIEW_FEATURE_KEYS,
   REVIEW_FRAMEWORKS,
   REVIEW_SCREENING_MODES,
   REVIEW_TITLE_STYLES,
   literatureReviews,
   reviewChecklists,
   reviewStudies,
+  type ReviewEnabledFeatures,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { prismaChecklistRows } from "@/lib/prisma";
-import { initialChecklistRows } from "@/lib/review-templates";
+import { getTenantGroupsWithPermission } from "@/lib/rbac";
+import { LEAN_REVIEW_FEATURES, initialChecklistRows } from "@/lib/review-templates";
 import { getTenantReviewAccess, reviewableTenantGroups } from "@/lib/reviews";
 import { denyAccess } from "@/lib/security-log";
 import { deleteFile } from "@/lib/storage";
 import { requireTenantAccess } from "@/lib/tenant";
+import { toTenantScope } from "@/lib/tenant-core";
 
 const CreateReviewSchema = z.object({
   groupId: z.string().trim().min(1, "Choose a research group").max(100),
@@ -76,6 +80,18 @@ export async function createReview(_prev: FormState, formData: FormData): Promis
     return { errors: { researchArea: ["Choose a research area from the list"] }, values };
   }
 
+  // Only supervisors/managers of the target group can enable optional workflow modules on creation.
+  // Regular researchers always start with the Lean SLR defaults; supervisors can customize anytime.
+  const manageableGroups = await getTenantGroupsWithPermission(toTenantScope(ctx), "manage_reviews");
+  const canConfigureFeatures = manageableGroups.some((g) => g.id === group.id);
+  const enabledFeatures: ReviewEnabledFeatures = { ...LEAN_REVIEW_FEATURES };
+  if (canConfigureFeatures && formData.get("featuresConfigured") === "1") {
+    const chosen = new Set(formData.getAll("features").map((v) => String(v)));
+    for (const key of REVIEW_FEATURE_KEYS) {
+      enabledFeatures[key] = chosen.has(key);
+    }
+  }
+
   const reviewId = await db.transaction(async (tx) => {
     const [created] = await tx
       .insert(literatureReviews)
@@ -88,6 +104,7 @@ export async function createReview(_prev: FormState, formData: FormData): Promis
         frameworkType: d.frameworkType,
         screeningMode: d.screeningMode,
         researchArea: d.researchArea || null,
+        enabledFeatures,
         phase: "exploratory",
         createdById: ctx.user.id,
       })

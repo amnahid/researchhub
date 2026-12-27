@@ -17,7 +17,7 @@ import { DEMO_ADMIN_TOTP_SECRET } from "../lib/demo";
 import { templateFieldRows } from "../lib/extraction-templates";
 import { prismaChecklistRows } from "../lib/prisma";
 import { defaultQualityCriteriaRows, submissionPackageChecklistRows } from "../lib/review-synthesis";
-import { initialChecklistRows } from "../lib/review-templates";
+import { FULL_REVIEW_FEATURES, initialChecklistRows } from "../lib/review-templates";
 import { DEFAULT_ROLE_PRESETS } from "../lib/permissions";
 import { encryptTotpSecret } from "../lib/totp";
 
@@ -686,6 +686,7 @@ export async function seedDatabase(options: SeedOptions = {}) {
             abstract: "This systematic literature review evaluates computational efficiency, localization accuracy, and real-UAV deployment evidence of visual-inertial odometry methods for GPS-denied aerial robots.",
             introduction: "Small autonomous UAVs operating in GPS-denied environments rely on lightweight visual-inertial state estimation.",
           },
+          enabledFeatures: FULL_REVIEW_FEATURES,
           topicApprovedById: kamal.id,
           topicApprovedAt: daysFromNow(-5),
           createdById: arif.id,

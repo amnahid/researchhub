@@ -247,45 +247,47 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
         </Card>
 
         {/* ---------- Immutable Change Log (§18) ---------- */}
-        <Card>
-          <h2 className="font-semibold text-slate-900">Protocol change log ({changes.length})</h2>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Every change made after locking the protocol is permanently recorded here with its rationale.
-          </p>
-          {changes.length === 0 ? (
-            <div className="mt-3">
-              <EmptyState>No protocol locks or amendments recorded yet.</EmptyState>
-            </div>
-          ) : (
-            <ul className="mt-3 divide-y divide-slate-100" aria-label="Protocol change log">
-              {changes.map((ch) => (
-                <li key={ch.id} className="py-3 text-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
-                        {ch.section}
-                      </span>
-                      <span className="font-medium text-slate-900">
-                        <span className="whitespace-pre-wrap">{ch.whatChanged}</span>
-                      </span>
+        {(isLocked || changes.length > 0) && (
+          <Card>
+            <h2 className="font-semibold text-slate-900">Protocol change log ({changes.length})</h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Every change made after locking the protocol is permanently recorded here with its rationale.
+            </p>
+            {changes.length === 0 ? (
+              <div className="mt-3">
+                <EmptyState>No protocol locks or amendments recorded yet.</EmptyState>
+              </div>
+            ) : (
+              <ul className="mt-3 divide-y divide-slate-100" aria-label="Protocol change log">
+                {changes.map((ch) => (
+                  <li key={ch.id} className="py-3 text-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
+                          {ch.section}
+                        </span>
+                        <span className="font-medium text-slate-900">
+                          <span className="whitespace-pre-wrap">{ch.whatChanged}</span>
+                        </span>
+                      </div>
+                      <time
+                        dateTime={ch.createdAt.toISOString()}
+                        title={fullDateTime(ch.createdAt)}
+                        className="text-xs text-slate-500"
+                      >
+                        {formatDate(ch.createdAt)}
+                      </time>
                     </div>
-                    <time
-                      dateTime={ch.createdAt.toISOString()}
-                      title={fullDateTime(ch.createdAt)}
-                      className="text-xs text-slate-500"
-                    >
-                      {formatDate(ch.createdAt)}
-                    </time>
-                  </div>
-                  <p className="mt-1 text-xs text-slate-600">
-                    <span className="font-medium">Rationale:</span> {ch.rationale}
-                    {ch.actorName && <span className="text-slate-400"> · {ch.actorName}</span>}
-                  </p>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
+                    <p className="mt-1 text-xs text-slate-600">
+                      <span className="font-medium">Rationale:</span> {ch.rationale}
+                      {ch.actorName && <span className="text-slate-400"> · {ch.actorName}</span>}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
+        )}
       </div>
     </>
   );

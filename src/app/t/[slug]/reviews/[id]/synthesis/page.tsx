@@ -21,8 +21,10 @@ import {
   reviewTaxonomyNodes,
   submissions,
   users,
+  venues,
 } from "@/db/schema";
 import { formatExtractionCell } from "@/lib/extraction-templates";
+import { resolveReviewFeatures } from "@/lib/review-templates";
 import {
   checkComparisonComparability,
   computeSynthesisCharts,
@@ -37,6 +39,7 @@ import { Answers, Statistics, RubricPicker } from "./evidence";
 import { ConfirmButton } from "@/components/confirm-button";
 import { ActionForm } from "@/components/action-form";
 import { Button, Card, EmptyState, FilterLinks, cn } from "@/components/ui";
+import { PromoteReviewForm } from "../manuscript/manuscript-workbench";
 import { ReviewHeader } from "../review-header";
 import { deleteQualityCriterion, deleteTaxonomyNode, loadDefaultQualityCriteria } from "./actions";
 import {
@@ -56,10 +59,15 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group, canContribute } = access;
+  const { review, group, canContribute, canManage, canCreateSubmissions } = access;
+  const features = resolveReviewFeatures(review.enabledFeatures);
   const sp = await props.searchParams;
   const viewParam = textParam(sp.view);
-  const activeView = ["quality", "answers", "taxonomy", "compare", "charts"].includes(viewParam) ? viewParam : "quality";
+  const allowedViews = features.qualityAppraisal
+    ? ["quality", "answers", "taxonomy", "compare", "charts"]
+    : ["taxonomy", "compare", "charts"];
+  const defaultView = features.qualityAppraisal ? "quality" : "taxonomy";
+  const activeView = allowedViews.includes(viewParam) ? viewParam : defaultView;
   const scopeParam = textParam(sp.scope) === "all" ? "all" : "included";
 
   const [
@@ -136,10 +144,17 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
   ]);
 
   const includedStudies = allStudies.filter((s) => s.pool === "formal" && s.finalDecision === "included");
-  const [questions, outcomes, ratings] = await Promise.all([
+  const [questions, outcomes, ratings, tenantVenues] = await Promise.all([
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)),
     db.select().from(reviewOutcomes).where(eq(reviewOutcomes.reviewId, review.id)),
     db.select().from(reviewObservations).where(eq(reviewObservations.reviewId, review.id)),
+    !features.manuscriptWorkspace && !linkedSubmission
+      ? db
+          .select({ id: venues.id, name: venues.name })
+          .from(venues)
+          .where(eq(venues.tenantId, ctx.tenant.id))
+          .orderBy(asc(venues.name))
+      : Promise.resolve([]),
   ]);
   const qualityPairs = new Map<string, string[]>();
   for (const r of ratings)
@@ -226,15 +241,23 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
           <FilterLinks
             label="Synthesis views"
             items={[
-              {
-                href: viewHref("quality"),
-                label: `Quality Appraisal (${criteria.length})`,
-                active: activeView === "quality",
-              },
-              { href: viewHref("answers"), label: "RQ answers", active: activeView === "answers" },
+              ...(features.qualityAppraisal
+                ? [
+                    {
+                      href: viewHref("quality"),
+                      label: `Quality Appraisal (${criteria.length})`,
+                      active: activeView === "quality",
+                    },
+                    { href: viewHref("answers"), label: "RQ answers", active: activeView === "answers" },
+                  ]
+                : []),
               { href: viewHref("taxonomy"), label: `Taxonomy (${taxNodes.length})`, active: activeView === "taxonomy" },
               { href: viewHref("compare"), label: "Comparison Matrix", active: activeView === "compare" },
-              { href: viewHref("charts"), label: "Charts & VOSviewer", active: activeView === "charts" },
+              {
+                href: viewHref("charts"),
+                label: features.manuscriptWorkspace ? "Charts & VOSviewer" : "Charts & Export",
+                active: activeView === "charts",
+              },
             ]}
           />
           <div className="flex items-center gap-1 rounded-md border border-slate-200 bg-surface p-0.5 text-xs">
@@ -649,23 +672,27 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                   </option>
                 ))}
               </select>
-              <label>
-                <input type="checkbox" name="sensitivity" value="yes" defaultChecked={sp.sensitivity === "yes"} /> Only fully
-                assessed, all applicable judgments yes
-              </label>
+              {features.qualityAppraisal && (
+                <label>
+                  <input type="checkbox" name="sensitivity" value="yes" defaultChecked={sp.sensitivity === "yes"} /> Only fully
+                  assessed, all applicable judgments yes
+                </label>
+              )}
               <Button type="submit">Filter comparison</Button>
             </form>
-            <Statistics
-              rows={[
-                ...outcomes.filter((o) => studyIds.includes(o.studyId)),
-                ...extValues.flatMap((v) => {
-                  const f = extFields.find((f) => f.id === v.fieldId);
-                  return studyIds.includes(v.studyId) && v.status === "extracted" && f?.fieldType === "number_unit"
-                    ? [{ metric: f.label, value: v.value ?? "", conditionNote: v.conditionNote ?? "", unit: v.unit ?? "" }]
-                    : [];
-                }),
-              ]}
-            />
+            {features.advancedExtraction && (
+              <Statistics
+                rows={[
+                  ...outcomes.filter((o) => studyIds.includes(o.studyId)),
+                  ...extValues.flatMap((v) => {
+                    const f = extFields.find((f) => f.id === v.fieldId);
+                    return studyIds.includes(v.studyId) && v.status === "extracted" && f?.fieldType === "number_unit"
+                      ? [{ metric: f.label, value: v.value ?? "", conditionNote: v.conditionNote ?? "", unit: v.unit ?? "" }]
+                      : [];
+                  }),
+                ]}
+              />
+            )}
             {canContribute && (
               <Card>
                 <SynthesisApproachForm
@@ -897,6 +924,73 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                     );
                   })}
                 </div>
+              </Card>
+            )}
+            {!features.manuscriptWorkspace && (
+              <Card className="space-y-4">
+                <div>
+                  <h2 className="font-semibold text-slate-900">Export &amp; publication handoff</h2>
+                  <p className="mt-0.5 text-xs text-slate-600">
+                    Export your structured evidence and bibliography for Overleaf/Word, or promote this review directly to the
+                    group&apos;s Submissions pipeline.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    {
+                      label: "Evidence workbook (.xlsx)",
+                      href: `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=xlsx`,
+                    },
+                    {
+                      label: "Included (.bib)",
+                      href: `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=bib&pool=included`,
+                    },
+                    {
+                      label: "Included (.ris)",
+                      href: `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=ris&pool=included`,
+                    },
+                    {
+                      label: "PRISMA SVG",
+                      href: `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=prisma-svg`,
+                    },
+                    {
+                      label: "Submission bundle (.zip)",
+                      href: `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=bundle`,
+                    },
+                  ].map((item) => (
+                    <a
+                      key={item.label}
+                      href={item.href}
+                      download
+                      className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      {item.label}
+                    </a>
+                  ))}
+                </div>
+                {linkedSubmission ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+                    <span>
+                      ✓ Promoted to paper submission: <strong>{linkedSubmission.title}</strong>
+                    </span>
+                    <Link
+                      href={`${ctx.basePath}/submissions/${linkedSubmission.id}`}
+                      className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800"
+                    >
+                      Open paper submission →
+                    </Link>
+                  </div>
+                ) : (
+                  (canCreateSubmissions || canManage) && (
+                    <PromoteReviewForm
+                      tenantSlug={ctx.tenant.slug}
+                      reviewId={review.id}
+                      tenantVenues={tenantVenues}
+                      defaultVenueId=""
+                      includedCount={includedStudies.length}
+                    />
+                  )
+                )}
               </Card>
             )}
           </div>

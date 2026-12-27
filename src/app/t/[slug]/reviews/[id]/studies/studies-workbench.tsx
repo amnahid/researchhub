@@ -312,6 +312,7 @@ export function StudyFourPassReader({
   prevStudy,
   nextStudy,
   initialStarterOnly = false,
+  advancedExtraction = false,
   extractionTemplate = null,
   study,
   otherStudies,
@@ -328,6 +329,7 @@ export function StudyFourPassReader({
   prevStudy?: { id: string; paperCode: string; href: string } | null;
   nextStudy?: { id: string; paperCode: string; href: string } | null;
   initialStarterOnly?: boolean;
+  advancedExtraction?: boolean;
   extractionTemplate?: string | null;
   study: StudyDetail;
   otherStudies: StudyOption[];
@@ -358,8 +360,8 @@ export function StudyFourPassReader({
   const [activePass, setActivePass] = useState<1 | 2 | 3 | 4>(
     (Math.min(4, Math.max(1, study.passCompleted + 1)) as 1 | 2 | 3 | 4) || 1,
   );
-  const [showAllFields, setShowAllFields] = useState(false);
-  const [starterOnly, setStarterOnly] = useState(initialStarterOnly);
+  const [showAllFields, setShowAllFields] = useState(!advancedExtraction);
+  const [starterOnly, setStarterOnly] = useState(advancedExtraction ? initialStarterOnly : false);
   const [splitPdf, setSplitPdf] = useState(false);
   const [isMetaDirty, setIsMetaDirty] = useState(false);
 
@@ -501,9 +503,11 @@ export function StudyFourPassReader({
           <div className="flex flex-wrap items-center gap-2">
             <code className="rounded bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">{study.paperCode}</code>
             <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">{study.pool}</span>
-            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
-              Pass {study.passCompleted}/4
-            </span>
+            {advancedExtraction && (
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
+                Pass {study.passCompleted}/4
+              </span>
+            )}
             {isDirty && (
               <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900">
                 Unsaved changes
@@ -594,39 +598,43 @@ export function StudyFourPassReader({
         )}
 
         <div className="min-w-0">
-          {/* 4-Pass tabs with field-count badges */}
-          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Progressive reading passes">
-            {([1, 2, 3, 4] as const).map((p) => {
-              const st = passStats(p);
-              return (
-                <button
-                  key={p}
-                  type="button"
-                  role="tab"
-                  aria-selected={activePass === p}
-                  onClick={() => setActivePass(p)}
-                  className={cn(
-                    "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-                    activePass === p ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200",
-                  )}
-                >
-                  <span>{READING_PASS_META[p].title}</span>
-                  <span
-                    className={cn(
-                      "rounded-full px-1.5 py-0.5 text-[10px]",
-                      activePass === p ? "bg-indigo-500 text-white" : "bg-slate-200/80 text-slate-600",
-                    )}
-                  >
-                    {st.total > 0 ? `${st.filled}/${st.total}` : "notes"}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          {advancedExtraction && (
+            <>
+              {/* 4-Pass tabs with field-count badges */}
+              <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Progressive reading passes">
+                {([1, 2, 3, 4] as const).map((p) => {
+                  const st = passStats(p);
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      role="tab"
+                      aria-selected={activePass === p}
+                      onClick={() => setActivePass(p)}
+                      className={cn(
+                        "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                        activePass === p ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200",
+                      )}
+                    >
+                      <span>{READING_PASS_META[p].title}</span>
+                      <span
+                        className={cn(
+                          "rounded-full px-1.5 py-0.5 text-[10px]",
+                          activePass === p ? "bg-indigo-500 text-white" : "bg-slate-200/80 text-slate-600",
+                        )}
+                      >
+                        {st.total > 0 ? `${st.filled}/${st.total}` : "notes"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
 
-          <div className="mt-3 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
-            <strong>Focus ({passMeta.sections}):</strong> {passMeta.tip}
-          </div>
+              <div className="mt-3 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+                <strong>Focus ({passMeta.sections}):</strong> {passMeta.tip}
+              </div>
+            </>
+          )}
 
           {/* Private Study PDF Upload & Download (Phase 5) */}
           <div className="mt-4 rounded-md border border-slate-200 bg-slate-50/60 p-3">
@@ -690,7 +698,7 @@ export function StudyFourPassReader({
             )}
           </div>
 
-          {activePass === 3 && (
+          {advancedExtraction && activePass === 3 && (
             <div className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
               <strong>Honesty guardrail (§14 &amp; Principle #9):</strong>{" "}
               {extractionTemplate === "uav_vio"
@@ -728,7 +736,8 @@ export function StudyFourPassReader({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  Technical data extraction ({showAllFields ? `All ${activeFieldScope.length} fields` : `Pass ${activePass}`}
+                  Technical data extraction (
+                  {!advancedExtraction || showAllFields ? `All ${activeFieldScope.length} fields` : `Pass ${activePass}`}
                   )
                 </h3>
                 <p className="text-xs text-slate-500">
@@ -736,7 +745,7 @@ export function StudyFourPassReader({
                   <kbd className="rounded bg-slate-100 px-1">Ctrl/Cmd+S</kbd> to save.
                 </p>
               </div>
-              {fields.length > 0 && (
+              {advancedExtraction && fields.length > 0 && (
                 <div className="flex flex-wrap items-center gap-3 text-xs text-slate-700">
                   {hasStarterFields && (
                     <label className="flex items-center gap-1.5">
@@ -807,10 +816,12 @@ export function StudyFourPassReader({
                       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-sm font-medium text-slate-900">{field.label}</span>
-                          <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                            Pass {field.readingPass}
-                          </span>
-                          {field.isStarter && (
+                          {advancedExtraction && (
+                            <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                              Pass {field.readingPass}
+                            </span>
+                          )}
+                          {advancedExtraction && field.isStarter && (
                             <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
                               Starter
                             </span>
@@ -1081,23 +1092,27 @@ export function StudyFourPassReader({
                     ))}
                   </select>
                 </div>
-                <div>
-                  <label htmlFor="study-meta-pass" className="block text-xs font-medium text-slate-700">
-                    Passes completed (0–4)
-                  </label>
-                  <select
-                    id="study-meta-pass"
-                    name="passCompleted"
-                    defaultValue={String(study.passCompleted)}
-                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
-                  >
-                    <option value="0">0 / 4 — Not started</option>
-                    <option value="1">1 / 4 — Abstract &amp; Intro</option>
-                    <option value="2">2 / 4 — Methodology</option>
-                    <option value="3">3 / 4 — Results &amp; Discussion</option>
-                    <option value="4">4 / 4 — Critical Analysis complete</option>
-                  </select>
-                </div>
+                {advancedExtraction ? (
+                  <div>
+                    <label htmlFor="study-meta-pass" className="block text-xs font-medium text-slate-700">
+                      Passes completed (0–4)
+                    </label>
+                    <select
+                      id="study-meta-pass"
+                      name="passCompleted"
+                      defaultValue={String(study.passCompleted)}
+                      className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
+                    >
+                      <option value="0">0 / 4 — Not started</option>
+                      <option value="1">1 / 4 — Abstract &amp; Intro</option>
+                      <option value="2">2 / 4 — Methodology</option>
+                      <option value="3">3 / 4 — Results &amp; Discussion</option>
+                      <option value="4">4 / 4 — Critical Analysis complete</option>
+                    </select>
+                  </div>
+                ) : (
+                  <input type="hidden" name="passCompleted" value={String(study.passCompleted)} />
+                )}
                 <div>
                   <label htmlFor="study-meta-discovery" className="block text-xs font-medium text-slate-700">
                     Discovery method

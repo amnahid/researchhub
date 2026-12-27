@@ -180,10 +180,12 @@ export function ScopeFrameworkForm({
   tenantSlug,
   review,
   areas,
+  showTopicCoaching = false,
 }: {
   tenantSlug: string;
   review: LiteratureReview;
   areas: string[];
+  showTopicCoaching?: boolean;
 }) {
   const [state, formAction, pending] = useActionState(saveScopeAndFramework, undefined);
   useResultToast(state, { inlineErrors: true });
@@ -199,25 +201,38 @@ export function ScopeFrameworkForm({
       <input type="hidden" name="reviewId" value={review.id} />
       <FormMessage error={state?.message} />
 
-      <div className="grid gap-4 md:grid-cols-2">
-        <Field
-          label="Working title"
-          name="title"
-          required
-          defaultValue={v?.title ?? review.title}
-          errors={state?.errors?.title}
-        />
-        <SelectField
-          label="Title style"
-          name="titleStyle"
-          options={Object.entries(TITLE_STYLE_LABELS).map(([value, meta]) => ({
-            value,
-            label: meta.label,
-          }))}
-          defaultValue={v?.titleStyle ?? review.titleStyle}
-          errors={state?.errors?.titleStyle}
-        />
-      </div>
+      {showTopicCoaching ? (
+        <div className="grid gap-4 md:grid-cols-2">
+          <Field
+            label="Working title"
+            name="title"
+            required
+            defaultValue={v?.title ?? review.title}
+            errors={state?.errors?.title}
+          />
+          <SelectField
+            label="Title style"
+            name="titleStyle"
+            options={Object.entries(TITLE_STYLE_LABELS).map(([value, meta]) => ({
+              value,
+              label: meta.label,
+            }))}
+            defaultValue={v?.titleStyle ?? review.titleStyle}
+            errors={state?.errors?.titleStyle}
+          />
+        </div>
+      ) : (
+        <>
+          <input type="hidden" name="titleStyle" value={review.titleStyle} />
+          <Field
+            label="Working title"
+            name="title"
+            required
+            defaultValue={v?.title ?? review.title}
+            errors={state?.errors?.title}
+          />
+        </>
+      )}
 
       <div className="grid gap-4 md:grid-cols-3">
         <div className={areas.length > 0 || review.researchArea ? "md:col-span-2" : "md:col-span-3"}>
@@ -314,23 +329,29 @@ export function ScopeFrameworkForm({
         errors={state?.errors?.intendedContribution}
       />
 
-      <fieldset>
-        <legend className="text-xs font-medium text-slate-700">Contribution types</legend>
-        <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-          {CONTRIBUTION_TYPE_OPTIONS.map((opt) => (
-            <label key={opt.key} className="flex items-start gap-2 text-xs text-slate-700">
-              <input
-                type="checkbox"
-                name="contributionTypes"
-                value={opt.key}
-                defaultChecked={selectedContributions.has(opt.key)}
-                className="mt-0.5 size-4 accent-indigo-600"
-              />
-              <span>{opt.label}</span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
+      {showTopicCoaching ? (
+        <fieldset>
+          <legend className="text-xs font-medium text-slate-700">Contribution types</legend>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {CONTRIBUTION_TYPE_OPTIONS.map((opt) => (
+              <label key={opt.key} className="flex items-start gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  name="contributionTypes"
+                  value={opt.key}
+                  defaultChecked={selectedContributions.has(opt.key)}
+                  className="mt-0.5 size-4 accent-indigo-600"
+                />
+                <span>{opt.label}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      ) : (
+        (review.contributionTypes ?? []).map((ct) => (
+          <input key={ct} type="hidden" name="contributionTypes" value={ct} />
+        ))
+      )}
 
       {review.protocolLockedAt && (
         <TextAreaField
