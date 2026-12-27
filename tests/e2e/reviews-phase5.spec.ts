@@ -1,3 +1,4 @@
+import {lockTestProtocol} from "./helpers";
 // =============================================================
 // SYSTEMATIC LITERATURE REVIEWS (Phase 5) — E2E tests
 // Covers private study PDF upload/magic-bytes/download/isolation,
@@ -11,6 +12,7 @@ import { expect, login, resetDb, tPath, test } from "./helpers";
 test.describe("Systematic literature reviews (Phase 5)", () => {
   test.beforeEach(async () => {
     await resetDb();
+    await lockTestProtocol("review-uav-vio");
   });
 
   test("uploads/validates/downloads private study PDFs and isolates cross-tenant access", async ({ page }) => {

@@ -54,10 +54,15 @@ export function reconstructAbstract(inverted: unknown): string | null {
   }
   if (words.length === 0) return null;
   words.sort((a, b) => a[0] - b[0]);
-  return words.map((w) => w[1]).join(" ").slice(0, 4000);
+  return words
+    .map((w) => w[1])
+    .join(" ")
+    .slice(0, 4000);
 }
 
 function mapOpenAlexType(t: unknown): ReferenceType {
+  if (t === "proceedings-article") return "inproceedings";
+  if (t === "preprint") return "misc";
   if (t === "article") return "article";
   if (t === "book-chapter") return "incollection";
   if (t === "book") return "book";
@@ -67,8 +72,12 @@ function mapOpenAlexType(t: unknown): ReferenceType {
 }
 
 function mapWork(work: Record<string, unknown>): ImportedRecord | null {
-  const rawTitle = typeof work.display_name === "string" ? work.display_name : typeof work.title === "string" ? work.title : "";
-  const title = rawTitle.replace(/<[^>]+>/g, "").trim().slice(0, 500);
+  const rawTitle =
+    typeof work.display_name === "string" ? work.display_name : typeof work.title === "string" ? work.title : "";
+  const title = rawTitle
+    .replace(/<[^>]+>/g, "")
+    .trim()
+    .slice(0, 500);
   if (!title) return null;
 
   const authorships = Array.isArray(work.authorships) ? work.authorships : [];
@@ -87,11 +96,10 @@ function mapWork(work: Record<string, unknown>): ImportedRecord | null {
       : null;
 
   const doi = typeof work.doi === "string" ? normalizeDoi(work.doi) : null;
-  const primaryLoc = work.primary_location as { source?: { display_name?: unknown }; landing_page_url?: unknown } | undefined;
-  const venue =
-    typeof primaryLoc?.source?.display_name === "string"
-      ? primaryLoc.source.display_name.slice(0, 500)
-      : null;
+  const primaryLoc = work.primary_location as
+    | { source?: { display_name?: unknown }; landing_page_url?: unknown }
+    | undefined;
+  const venue = typeof primaryLoc?.source?.display_name === "string" ? primaryLoc.source.display_name.slice(0, 500) : null;
   const biblio = work.biblio as { volume?: unknown; first_page?: unknown; last_page?: unknown } | undefined;
   const volume = typeof biblio?.volume === "string" ? biblio.volume.slice(0, 50) : null;
   const pages =
@@ -243,7 +251,9 @@ export async function fetchOpenAlexCitations(
   doiInput: string,
   direction: CitationDirection,
   limit = 15,
-): Promise<{ ok: true; records: ImportedRecord[]; doi: string } | { ok: false; error: string }> {
+  page = 1,
+  newest = false,
+): Promise<{ ok: true; records: ImportedRecord[]; total: number; doi: string } | { ok: false; error: string }> {
   const doi = normalizeDoi(doiInput);
   if (!doi) return { ok: false, error: "Enter a valid DOI like 10.1109/TRO.2018.2853729." };
   const safeLimit = Math.max(1, Math.min(25, Math.floor(limit)));
@@ -251,7 +261,9 @@ export async function fetchOpenAlexCitations(
   if (process.env.OPENALEX_MODE === "mock") {
     const hit = MOCK_CITATIONS[doi.toLowerCase()];
     if (!hit) return { ok: false, error: "No mock citation data found for that DOI." };
-    return { ok: true, doi, records: hit[direction].slice(0, safeLimit) };
+    const all = [...hit[direction]];
+    if (newest) all.sort((a, b) => (b.year ?? 0) - (a.year ?? 0));
+    return { ok: true, doi, total: all.length, records: all.slice((page - 1) * safeLimit, page * safeLimit) };
   }
 
   const mail = contactEmail();
@@ -261,24 +273,15 @@ export async function fetchOpenAlexCitations(
   );
   if (!workRes.ok) return workRes;
 
-  let listUrl: string;
-  if (direction === "backward") {
-    const refs = Array.isArray(workRes.data.referenced_works)
-      ? workRes.data.referenced_works.map(shortOpenAlexId).filter((id): id is string => !!id).slice(0, safeLimit)
-      : [];
-    if (refs.length === 0) return { ok: true, doi, records: [] };
-    listUrl = `https://api.openalex.org/works?filter=openalex:${refs.join("|")}&per-page=${safeLimit}${mailQuery}`;
-  } else {
-    const workId = shortOpenAlexId(workRes.data.id);
-    if (!workId) return { ok: false, error: "OpenAlex did not return a valid work ID." };
-    listUrl = `https://api.openalex.org/works?filter=cites:${workId}&per-page=${safeLimit}&sort=cited_by_count:desc${mailQuery}`;
-  }
-
-  const listRes = await fetchJson(listUrl);
+  const workId = shortOpenAlexId(workRes.data.id);
+  if (!workId) return { ok: false, error: "OpenAlex did not return a valid work ID." };
+  const filter = direction === "forward" ? "cites" : "cited_by";
+  const sort = newest ? "publication_date" : "cited_by_count";
+  const listRes = await fetchJson(
+    `https://api.openalex.org/works?filter=${filter}:${workId}&per-page=${safeLimit}&page=${page}&sort=${sort}:desc${mailQuery}`,
+  );
   if (!listRes.ok) return listRes;
   const results = Array.isArray(listRes.data.results) ? listRes.data.results : [];
-  const records = results
-    .map((item) => mapWork(item as Record<string, unknown>))
-    .filter((r): r is ImportedRecord => !!r);
-  return { ok: true, doi, records };
+  const records = results.map((item) => mapWork(item as Record<string, unknown>)).filter((r): r is ImportedRecord => !!r);
+  return { ok: true, doi, records, total: Number((listRes.data.meta as { count?: number })?.count ?? records.length) };
 }

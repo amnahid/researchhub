@@ -17,6 +17,7 @@ import {
   groupMembers,
   literatureReviews,
   reviewChecklists,
+  reviewManuscriptVersions,
   reviewStudies,
   reviewTargetVenues,
   submissionAuthors,
@@ -29,10 +30,10 @@ import {
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
-import { MANUSCRIPT_SECTIONS } from "@/lib/review-synthesis";
+import { MANUSCRIPT_SECTIONS, submissionPackageChecklistRows } from "@/lib/review-synthesis";
 import { requireReviewAccess } from "@/lib/review-access";
 import { denyAccess } from "@/lib/security-log";
-import { isTenantVenue } from "@/lib/submissions";
+import { isTenantVenue, getTenantSubmissionAccess } from "@/lib/submissions";
 
 async function loadReview(formData: FormData) {
   return requireReviewAccess(formData, { actionLabel: "modify review manuscript" });
@@ -54,28 +55,45 @@ export async function saveManuscriptDraft(_prev: FormState, formData: FormData):
 
   const draft: ReviewManuscriptDraft = {};
   for (const sec of MANUSCRIPT_SECTIONS) {
-    const val = String(formData.get(sec.key) ?? "").trim().slice(0, 15000);
+    const val = String(formData.get(sec.key) ?? "").trim();
+    if (val.length > 50000) return { message: sec.heading + " exceeds 50,000 characters." };
     if (val) draft[sec.key] = val;
   }
 
-  await db.transaction(async (tx) => {
-    await tx
-      .update(literatureReviews)
-      .set({ manuscriptDraft: draft, updatedAt: new Date() })
-      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
-    await logActivity(
-      {
-        tenantId: ctx.tenant.id,
-        actorId: ctx.user.id,
-        action: "updated manuscript outline draft",
-        entityType: "review",
-        entityId: review.id,
-        groupId: review.groupId,
-      },
-      tx,
-    );
-  });
-
+  const version = Number(formData.get("version"));
+  const saved =
+    formData.has("version") &&
+    version === review.manuscriptVersion &&
+    (await db.transaction(async (tx) => {
+      const [updated] = await tx
+        .update(literatureReviews)
+        .set({ manuscriptDraft: draft, manuscriptVersion: version + 1, updatedAt: new Date() })
+        .where(
+          and(
+            eq(literatureReviews.id, review.id),
+            eq(literatureReviews.tenantId, ctx.tenant.id),
+            eq(literatureReviews.manuscriptVersion, version),
+          ),
+        )
+        .returning({ id: literatureReviews.id });
+      if (!updated) return false;
+      await tx
+        .insert(reviewManuscriptVersions)
+        .values({ reviewId: review.id, version, draft: review.manuscriptDraft, createdById: ctx.user.id });
+      await logActivity(
+        {
+          tenantId: ctx.tenant.id,
+          actorId: ctx.user.id,
+          action: "updated manuscript outline draft",
+          entityType: "review",
+          entityId: review.id,
+          groupId: review.groupId,
+        },
+        tx,
+      );
+      return true;
+    }));
+  if (!saved) return { message: "Another author saved a newer version. Copy your edits and reload before merging." };
   refreshManuscript(ctx.basePath, review.id);
   return { success: "Manuscript draft saved" };
 }
@@ -142,8 +160,9 @@ export async function addTargetVenue(_prev: FormState, formData: FormData): Prom
     return { message: "Select a workspace venue or enter a venue name." };
   }
 
-  await db.transaction(async (tx) => {
-    await tx.insert(reviewTargetVenues).values({
+  const targetId = String(formData.get("targetId") ?? "");
+  const saved = await db.transaction(async (tx) => {
+    const values = {
       tenantId: ctx.tenant.id,
       reviewId: review.id,
       venueId: linkedVenue?.id ?? null,
@@ -151,9 +170,7 @@ export async function addTargetVenue(_prev: FormState, formData: FormData): Prom
       venueType: d.venueType || linkedVenue?.type || "journal",
       website: d.website || linkedVenue?.url || null,
       acceptsReviews:
-        d.acceptsReviews !== "unknown"
-          ? d.acceptsReviews
-          : (linkedVenue?.acceptsSystematicReviews ?? "unknown"),
+        d.acceptsReviews !== "unknown" ? d.acceptsReviews : (linkedVenue?.acceptsSystematicReviews ?? "unknown"),
       scopeFit: d.scopeFit || null,
       indexingStatus: d.indexingStatus || linkedVenue?.indexingNote || null,
       feeNote: d.feeNote || linkedVenue?.openAccessFeeNote || null,
@@ -161,8 +178,21 @@ export async function addTargetVenue(_prev: FormState, formData: FormData): Prom
       authorGuidelinesUrl: d.authorGuidelinesUrl || null,
       status: d.status,
       notes: d.notes || null,
-      createdById: ctx.user.id,
-    });
+    };
+    if (targetId) {
+      const [updated] = await tx
+        .update(reviewTargetVenues)
+        .set(values)
+        .where(
+          and(
+            eq(reviewTargetVenues.id, targetId),
+            eq(reviewTargetVenues.reviewId, review.id),
+            eq(reviewTargetVenues.tenantId, ctx.tenant.id),
+          ),
+        )
+        .returning();
+      if (!updated) return false;
+    } else await tx.insert(reviewTargetVenues).values({ ...values, createdById: ctx.user.id });
     await tx
       .update(literatureReviews)
       .set({ updatedAt: new Date() })
@@ -171,16 +201,19 @@ export async function addTargetVenue(_prev: FormState, formData: FormData): Prom
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `added target venue "${finalName}"`,
+        action: `${targetId ? "edited" : "added"} target venue "${finalName}"`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
       },
       tx,
     );
+    return true;
   });
 
   refreshManuscript(ctx.basePath, review.id);
+  if (!saved) return { message: "Venue not found." };
+  if (targetId) return { success: "Target venue updated" };
   return { success: `Added "${finalName}" to target venues` };
 }
 
@@ -238,14 +271,19 @@ export async function updateSubmissionPackageItem(formData: FormData): Promise<F
   const { review } = access;
   const itemId = String(formData.get("itemId") ?? "");
   const mode = String(formData.get("mode") ?? "toggle");
-  const note = String(formData.get("note") ?? "").trim().slice(0, 300);
+  const note = String(formData.get("note") ?? "")
+    .trim()
+    .slice(0, 300);
 
+  const template = submissionPackageChecklistRows(review.id).find((row) => row.itemKey === itemId);
+  if (!template) return { message: "Checklist item not found." };
+  await db.insert(reviewChecklists).values(template).onConflictDoNothing();
   const [item] = await db
     .select()
     .from(reviewChecklists)
     .where(
       and(
-        eq(reviewChecklists.id, itemId),
+        eq(reviewChecklists.itemKey, itemId),
         eq(reviewChecklists.reviewId, review.id),
         eq(reviewChecklists.kind, "submission_package"),
       ),
@@ -280,6 +318,10 @@ export async function promoteReviewToSubmission(_prev: FormState, formData: Form
     return denyAccess(ctx.user, "promote review to submission", ctx.tenant.id);
   }
 
+  const abstract = review.manuscriptDraft?.abstract || review.objective || review.topic;
+  if (abstract.length > 5000 || review.title.length > 300)
+    return { message: "Shorten the title to 300 characters and abstract to 5,000 before promotion." };
+  if (!review.protocolLockedAt) return { message: "Lock the protocol before promotion." };
   if (review.submissionId) {
     return { message: "This review is already linked to a paper submission." };
   }
@@ -323,8 +365,8 @@ export async function promoteReviewToSubmission(_prev: FormState, formData: Form
         groupId: review.groupId,
         projectId: review.projectId,
         venueId,
-        title: review.title.slice(0, 300),
-        abstract: (review.manuscriptDraft?.abstract || review.objective || review.topic).slice(0, 5000),
+        title: review.title,
+        abstract,
         status: "drafting",
         researchArea: review.researchArea,
         correspondingAuthorId: ctx.user.id,
@@ -418,4 +460,57 @@ export async function promoteReviewToSubmission(_prev: FormState, formData: Form
   return {
     success: `Promoted to paper submission (${created.refCount} included reference${created.refCount === 1 ? "" : "s"} copied).`,
   };
+}
+
+export async function syncSubmission(formData: FormData): Promise<FormState> {
+  const {
+    ctx,
+    access: { review },
+  } = await requireReviewAccess(formData, { requireManager: true });
+  if (!review.submissionId) return { message: "No linked submission." };
+  const linked = await getTenantSubmissionAccess(ctx, review.submissionId);
+  if (!linked?.canEdit || linked.group.id !== review.groupId)
+    return { message: "Editing this submission is not permitted." };
+  const abstract = review.manuscriptDraft.abstract || review.objective || review.topic;
+  if (abstract.length > 5000 || review.title.length > 300)
+    return { message: "Shorten the title to 300 characters and abstract to 5,000 before syncing." };
+  const [updated] = await db
+    .update(submissions)
+    .set({ title: review.title, abstract })
+    .where(
+      and(
+        eq(submissions.id, review.submissionId),
+        eq(submissions.groupId, review.groupId),
+        eq(submissions.tenantId, ctx.tenant.id),
+        eq(submissions.status, "drafting"),
+      ),
+    )
+    .returning();
+  if (!updated) return { message: "Only drafting submissions can be synchronized." };
+  refreshManuscript(ctx.basePath, review.id);
+  revalidatePath(ctx.basePath + "/submissions/" + updated.id);
+  return { success: "Submission title and abstract synchronized" };
+}
+
+export async function reorderVenue(formData: FormData): Promise<FormState> {
+  const {
+    ctx,
+    access: { review },
+  } = await loadReview(formData);
+  await db.transaction(async (tx) => {
+    const targets = await tx
+      .select()
+      .from(reviewTargetVenues)
+      .where(and(eq(reviewTargetVenues.reviewId, review.id), eq(reviewTargetVenues.tenantId, ctx.tenant.id)))
+      .orderBy(reviewTargetVenues.position, reviewTargetVenues.createdAt, reviewTargetVenues.id);
+    const index = targets.findIndex((t) => t.id === formData.get("targetId"));
+    const neighbor = index + (formData.get("move") === "up" ? -1 : 1);
+    if (index < 0 || !targets[neighbor]) return;
+    [targets[index], targets[neighbor]] = [targets[neighbor], targets[index]];
+    for (const [position, t] of targets.entries())
+      if (t.position !== position)
+        await tx.update(reviewTargetVenues).set({ position }).where(eq(reviewTargetVenues.id, t.id));
+  });
+  refreshManuscript(ctx.basePath, review.id);
+  return { success: "Shortlist reordered" };
 }

@@ -21,6 +21,16 @@ export type ManuscriptSectionKey =
   | "taxonomy"
   | "discussion"
   | "futureDirections"
+  | "relatedWork"
+  | "threatsInternal"
+  | "threatsExternal"
+  | "threatsConstruct"
+  | "threatsConclusion"
+  | "registration"
+  | "amendments"
+  | "funding"
+  | "conflicts"
+  | "availability"
   | "conclusion";
 
 export const VENUE_REVIEW_POLICY_LABELS: Record<VenueReviewPolicy, string> = {
@@ -150,10 +160,12 @@ export const MANUSCRIPT_SECTIONS: { key: ManuscriptSectionKey; heading: string; 
     heading: "1. Introduction",
     prompt: "Background, real-world motivation, problem, objectives, research questions (RQs), and intended contribution.",
   },
+  { key: "relatedWork", heading: "Related work", prompt: "Compare scope and overlap with earlier reviews." },
   {
     key: "methodology",
     heading: "2. Methodology",
-    prompt: "Protocol, databases, search strings, eligibility criteria, screening stages, extraction, quality appraisal, and synthesis plan.",
+    prompt:
+      "Protocol, databases, search strings, eligibility criteria, screening stages, extraction, quality appraisal, and synthesis plan.",
   },
   {
     key: "results",
@@ -180,6 +192,15 @@ export const MANUSCRIPT_SECTIONS: { key: ManuscriptSectionKey; heading: string; 
     heading: "7. Conclusion",
     prompt: "Concise answer to the review question, strength of evidence, and contribution.",
   },
+  { key: "threatsInternal", heading: "Internal validity", prompt: "Discuss selection and measurement bias." },
+  { key: "threatsExternal", heading: "External validity", prompt: "Specify limits on generalization." },
+  { key: "threatsConstruct", heading: "Construct validity", prompt: "Discuss definitions and outcome measures." },
+  { key: "threatsConclusion", heading: "Conclusion validity", prompt: "Discuss precision, power and heterogeneity." },
+  { key: "registration", heading: "Registration and protocol", prompt: "Provide registry identifier and protocol link." },
+  { key: "amendments", heading: "Amendments", prompt: "Explain changes after registration." },
+  { key: "funding", heading: "Support", prompt: "List funding sources and sponsor roles." },
+  { key: "conflicts", heading: "Competing interests", prompt: "Declare author interests." },
+  { key: "availability", heading: "Availability of materials", prompt: "Provide links to data, forms, and code." },
 ];
 
 function escapeXml(value: string): string {
@@ -403,9 +424,11 @@ export function computeSynthesisCharts(
       yearCounts.set(s.year, (yearCounts.get(s.year) ?? 0) + 1);
     }
   }
-  const byYear = [...yearCounts.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([year, count]) => ({ year, count }));
+  const years = [...yearCounts.keys()];
+  const start = Math.min(...years),
+    end = Math.max(...years);
+  if (end - start <= 500) for (let y = start; y <= end; y++) if (!yearCounts.has(y)) yearCounts.set(y, 0);
+  const byYear = [...yearCounts.entries()].sort((a, b) => a[0] - b[0]).map(([year, count]) => ({ year, count }));
 
   const taxCounts = new Map<string, number>();
   for (const link of studyTaxonomy) {
@@ -497,22 +520,30 @@ export function escapeLatex(text: string): string {
  */
 export function escapeLatexProse(text: string): string {
   const cites: string[] = [];
-  const withPlaceholders = text.replace(/\\cite\{([A-Za-z0-9_:.\-,\s]+)\}/g, (_m, inner: string) => {
-    const keys = inner
-      .split(",")
-      .map((k) => cleanCitationKey(k.trim()))
-      .filter(Boolean);
-    if (keys.length === 0) return "";
-    const idx = cites.length;
-    cites.push(`\\cite{${keys.join(",")}}`);
-    return `\u0002CITE${idx}\u0003`;
-  });
+  const withPlaceholders = text
+    .replace(/\$[a-zA-Z0-9 +\-*/=^_().,<>]+\$/g, (math) => {
+      const idx = cites.push(math) - 1;
+      return "\u0002CITE" + idx + "\u0003";
+    })
+    .replace(/\\cite\{([A-Za-z0-9_:.\-,\s]+)\}/g, (_m, inner: string) => {
+      const keys = inner
+        .split(",")
+        .map((k) => cleanCitationKey(k.trim()))
+        .filter(Boolean);
+      if (keys.length === 0) return "";
+      const idx = cites.length;
+      cites.push(`\\cite{${keys.join(",")}}`);
+      return `\u0002CITE${idx}\u0003`;
+    });
   return escapeLatex(withPlaceholders).replace(/\u0002CITE(\d+)\u0003/g, (_m, i: string) => cites[Number(i)] ?? "");
 }
 
 function escMdCell(value: string | number | null | undefined): string {
   if (value === null || value === undefined) return "";
-  return String(value).replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ").trim();
+  return String(value)
+    .replace(/\|/g, "\\|")
+    .replace(/[\r\n]+/g, " ")
+    .trim();
 }
 
 export type ManuscriptExportBundle = {
@@ -524,6 +555,7 @@ export type ManuscriptExportBundle = {
   frameworkData: Record<string, string | undefined>;
   synthesisApproach: SynthesisApproach;
   synthesisRationale: string | null;
+  tables?: Record<string, unknown[][]>;
   draft: Partial<Record<ManuscriptSectionKey, string>>;
   rqs: { code: string; question: string }[];
   criteria: { kind: string; code: string; description: string }[];
@@ -543,8 +575,21 @@ export type ManuscriptExportBundle = {
   };
   qualitySummary: QualitySummaryRow[];
   taxonomy: { name: string; count: number }[];
-  gaps: { title: string; status: string; cautiousFormulation: string | null; supportsCount: number; challengesCount: number }[];
-  studies: { paperCode: string; citationKey: string; title: string; authors: string | null; year: number | null; venue: string | null }[];
+  gaps: {
+    title: string;
+    status: string;
+    cautiousFormulation: string | null;
+    supportsCount: number;
+    challengesCount: number;
+  }[];
+  studies: {
+    paperCode: string;
+    citationKey: string;
+    title: string;
+    authors: string | null;
+    year: number | null;
+    venue: string | null;
+  }[];
 };
 
 function formatPrismaNarrative(p: ManuscriptExportBundle["prisma"]): string {
@@ -599,7 +644,12 @@ export function renderReviewMarkdown(b: ManuscriptExportBundle): string {
         lines.push("");
       }
       if (b.searches.length > 0) {
-        lines.push("### Search Log (Formal)", "", "| Database | Query | Retrieved | Duplicates |", "| --- | --- | ---: | ---: |");
+        lines.push(
+          "### Search Log (Formal)",
+          "",
+          "| Database | Query | Retrieved | Duplicates |",
+          "| --- | --- | ---: | ---: |",
+        );
         for (const s of b.searches) {
           lines.push(
             `| ${escMdCell(s.databaseName)} | \`${escMdCell(s.queryString).replace(/`/g, "'")}\` | ${s.recordsRetrieved} | ${s.duplicatesRemoved} |`,
@@ -630,7 +680,12 @@ export function renderReviewMarkdown(b: ManuscriptExportBundle): string {
         lines.push("");
       }
       if (b.studies.length > 0) {
-        lines.push("### Included Studies", "", "| ID | Title | Authors | Year | Venue |", "| --- | --- | --- | ---: | --- |");
+        lines.push(
+          "### Included Studies",
+          "",
+          "| ID | Title | Authors | Year | Venue |",
+          "| --- | --- | --- | ---: | --- |",
+        );
         for (const st of b.studies) {
           lines.push(
             `| ${escMdCell(st.paperCode)} | ${escMdCell(st.title)} | ${escMdCell(st.authors)} | ${st.year ?? ""} | ${escMdCell(st.venue)} |`,
@@ -658,14 +713,33 @@ export function renderReviewMarkdown(b: ManuscriptExportBundle): string {
     }
   }
 
+  for (const [heading, rows] of Object.entries(b.tables ?? {})) {
+    if (rows.length <= 1 || heading === "Search log") continue;
+    lines.push("## " + heading, "");
+    rows.forEach((row, i) => {
+      lines.push("| " + row.map((c) => escMdCell(String(c ?? ""))).join(" | ") + " |");
+      if (!i) lines.push("| " + "--- | ".repeat(row.length).trim());
+    });
+    lines.push("");
+  }
   return lines.join("\n");
 }
 
-export function renderReviewLatex(b: ManuscriptExportBundle): string {
+export function renderReviewLatex(
+  b: ManuscriptExportBundle,
+  publisher: string | null = null,
+  bibliography = "review-studies",
+): string {
   const e = escapeLatex;
   const ep = escapeLatexProse;
   const parts: string[] = [
-    "\\documentclass[11pt]{article}",
+    publisher === "ieee"
+      ? "\\documentclass[journal]{IEEEtran}"
+      : publisher === "elsevier"
+        ? "\\documentclass[preprint]{elsarticle}"
+        : "\\documentclass[11pt]{article}",
+    "\\usepackage{tabularx}",
+    "\\usepackage{graphicx}",
     "\\usepackage[utf8]{inputenc}",
     "\\usepackage{booktabs}",
     "\\usepackage{hyperref}",
@@ -673,12 +747,12 @@ export function renderReviewLatex(b: ManuscriptExportBundle): string {
     "\\author{}",
     "\\date{}",
     "\\begin{document}",
-    "\\maketitle",
+    publisher === "elsevier" ? "\\begin{frontmatter}" : "\\maketitle",
     "",
   ];
 
   const abs = b.draft.abstract?.trim() || `${b.topic} (${b.prisma.totalIncluded} studies included.)`;
-  parts.push("\\begin{abstract}", ep(abs), "\\end{abstract}", "");
+  parts.push("\\begin{abstract}", ep(abs), "\\end{abstract}", publisher === "elsevier" ? "\\end{frontmatter}" : "");
 
   parts.push("\\section{Introduction}");
   parts.push(ep(b.draft.introduction?.trim() || b.objective || b.topic));
@@ -689,6 +763,7 @@ export function renderReviewLatex(b: ManuscriptExportBundle): string {
   }
   parts.push("");
 
+  if (b.draft.relatedWork) parts.push("\\section{Related Work}", ep(b.draft.relatedWork));
   parts.push("\\section{Methodology}");
   parts.push(ep(b.draft.methodology?.trim() || formatPrismaNarrative(b.prisma)));
   if (b.criteria.length > 0) {
@@ -699,21 +774,54 @@ export function renderReviewLatex(b: ManuscriptExportBundle): string {
   parts.push("");
 
   parts.push("\\section{Results}");
+  parts.push(
+    "\\begin{figure*}[htbp]",
+    "\\centering",
+    "\\IfFileExists{prisma.pdf}{\\includegraphics[width=\\linewidth]{prisma.pdf}}{\\fbox{\\parbox{0.94\\linewidth}{" +
+      e(formatPrismaNarrative(b.prisma)) +
+      "}}}",
+    "\\caption{PRISMA study selection}",
+    "\\label{fig:prisma}",
+    "\\end{figure*}",
+  );
   if (b.draft.results?.trim()) parts.push(ep(b.draft.results.trim()), "");
-  if (b.studies.length > 0) {
-    parts.push(
-      "\\begin{tabular}{lllr}",
-      "\\toprule",
-      "ID & Title & Year & Key \\\\",
-      "\\midrule",
-      ...b.studies.map(
-        (s) => `${e(s.paperCode)} & ${e(s.title)} & ${s.year ?? ""} & \\cite{${cleanCitationKey(s.citationKey) || "ref"}} \\\\`,
-      ),
-      "\\bottomrule",
-      "\\end{tabular}",
-      "",
-    );
+  function table(heading: string, rows: unknown[][], cite = false) {
+    const [header, ...data] = rows;
+    for (let offset = 0; offset < data.length; offset += 8) {
+      parts.push(
+        "\\begin{table*}[htbp]",
+        "\\centering\\scriptsize",
+        "\\caption{" + e(heading) + (offset ? " (continued)" : "") + "}",
+        "\\label{tab:" + heading.replace(/[^A-Za-z]/g, "") + offset + "}",
+        "\\begin{tabularx}{\\textwidth}{" + ">{\\raggedright\\arraybackslash}X".repeat(header.length) + "}",
+        "\\toprule",
+        header.map((h) => e(String(h))).join(" & ") + " \\\\",
+        "\\midrule",
+        ...data
+          .slice(offset, offset + 8)
+          .map(
+            (row) =>
+              row
+                .map((v, i) =>
+                  cite && i === 3
+                    ? "\\cite{" + (cleanCitationKey(String(v)) || "ref") + "}"
+                    : e(String(v ?? "").replace(/\s+/g, " ")),
+                )
+                .join(" & ") + " \\\\",
+          ),
+        "\\bottomrule",
+        "\\end{tabularx}",
+        "\\end{table*}",
+        "",
+      );
+    }
   }
+  table(
+    "Studies",
+    [["ID", "Title", "Year", "Key"], ...b.studies.map((s) => [s.paperCode, s.title, s.year, s.citationKey])],
+    true,
+  );
+  for (const [heading, rows] of Object.entries(b.tables ?? {})) table(heading, rows);
 
   parts.push("\\section{Taxonomy and Thematic Synthesis}");
   parts.push(ep(b.draft.taxonomy?.trim() || `Synthesis approach: ${SYNTHESIS_APPROACH_META[b.synthesisApproach].label}.`));
@@ -725,16 +833,36 @@ export function renderReviewLatex(b: ManuscriptExportBundle): string {
   parts.push("");
 
   parts.push("\\section{Discussion}");
-  parts.push(ep(b.draft.discussion?.trim() || b.synthesisRationale || "Interpret findings with respect to heterogeneity and study quality."));
+  parts.push(
+    ep(
+      b.draft.discussion?.trim() ||
+        b.synthesisRationale ||
+        "Interpret findings with respect to heterogeneity and study quality.",
+    ),
+  );
   parts.push("");
 
   parts.push("\\section{Future Research Directions}");
-  parts.push(ep(b.draft.futureDirections?.trim() || "Prioritize evidence-supported gaps corroborated across multiple studies."));
+  parts.push(
+    ep(b.draft.futureDirections?.trim() || "Prioritize evidence-supported gaps corroborated across multiple studies."),
+  );
   parts.push("");
 
   parts.push("\\section{Conclusion}");
   parts.push(ep(b.draft.conclusion?.trim() || "Summarize evidence strength, limitations, and main contribution."));
-  parts.push("", "\\bibliographystyle{plain}", "\\bibliography{review-studies}", "\\end{document}", "");
+  for (const sec of MANUSCRIPT_SECTIONS.slice(MANUSCRIPT_SECTIONS.findIndex((s) => s.key === "conclusion") + 1)) {
+    const content = b.draft[sec.key];
+    if (content) parts.push("\\section{" + e(sec.heading) + "}", ep(content));
+  }
+  parts.push(
+    "",
+    "\\bibliographystyle{" +
+      (publisher === "ieee" ? "IEEEtran" : publisher === "elsevier" ? "elsarticle-num" : "plain") +
+      "}",
+    "\\bibliography{" + bibliography + "}",
+    "\\end{document}",
+    "",
+  );
 
   return parts.join("\n");
 }
@@ -766,15 +894,20 @@ export function buildVosviewerCsv(
   const rows = studies.map((s) => {
     const tags = (taxonomyNamesByStudyId.get(s.id) ?? []).join("; ");
     return [
-      s.authors ?? "",
+      s.authors?.replace(/\s+and\s+/gi, "; ") ?? "",
       s.title,
       s.year ?? "",
       s.venue ?? "",
       s.doi ?? "",
       s.abstract ?? "",
+      "",
       tags,
-      tags,
-      s.entryType,
+      (
+        { article: "Article", inproceedings: "Conference Paper", incollection: "Book Chapter", book: "Book" } as Record<
+          string,
+          string
+        >
+      )[s.entryType] ?? "Other",
     ];
   });
   return toCsv(header, rows);

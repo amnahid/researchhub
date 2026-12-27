@@ -23,7 +23,9 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
     // Create a brand new review
     await page.getByRole("link", { name: "New review" }).click();
     await expect(page).toHaveURL(/\/t\/default\/reviews\/new$/);
-    await page.getByLabel("Core research problem / topic").fill("Evaluating lightweight anomaly detection on constrained IoT edge nodes.");
+    await page
+      .getByLabel("Core research problem / topic")
+      .fill("Evaluating lightweight anomaly detection on constrained IoT edge nodes.");
     await page.getByLabel("Working title").fill("Edge Anomaly Detection SLR");
     await page.getByRole("button", { name: "Create review" }).click();
 
@@ -33,13 +35,17 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
 
     // Save Topic Assessment (Grandma + Newspaper + Citation tests)
     await page.getByLabel("Plain-language version").fill("How can tiny sensors spot hacks without draining their battery?");
-    await page.getByLabel("Real-world need / why it matters").fill("Smart-home and industrial IoT devices face constant attacks.");
+    await page
+      .getByLabel("Real-world need / why it matters")
+      .fill("Smart-home and industrial IoT devices face constant attacks.");
     await page.getByRole("checkbox", { name: /Missing real-world deployment evidence/ }).check();
     await page.getByRole("button", { name: "Save topic assessment" }).click();
     await expect(page.getByText("Topic assessment saved")).toBeVisible();
 
     // Add a research question
-    await page.getByRole("textbox", { name: "Research question" }).fill("Which lightweight anomaly detectors run on microcontrollers?");
+    await page
+      .getByRole("textbox", { name: "Research question" })
+      .fill("Which lightweight anomaly detectors run on microcontrollers?");
     await page.getByRole("button", { name: "Add research question" }).click();
     await expect(page.getByText("Which lightweight anomaly detectors run on microcontrollers?")).toBeVisible();
 
@@ -49,7 +55,9 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
 
     // Reload and confirm persistence
     await page.reload();
-    await expect(page.getByLabel("Plain-language version")).toHaveValue("How can tiny sensors spot hacks without draining their battery?");
+    await expect(page.getByLabel("Plain-language version")).toHaveValue(
+      "How can tiny sensors spot hacks without draining their battery?",
+    );
     await expect(page.getByRole("button", { name: /Uncheck: Find 5 foundational or influential papers/ })).toBeVisible();
 
     // Navigate to Protocol & Criteria and add IC1 & EC1
@@ -100,7 +108,9 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
     expect(String(row.topic_evaluation)).not.toContain("Tampered text");
   });
 
-  test("supervisor approves topic, locks protocol, logs post-lock amendment, and creates linked SLR project", async ({ page }) => {
+  test("supervisor approves topic, locks protocol, logs post-lock amendment, and creates linked SLR project", async ({
+    page,
+  }) => {
     // First test lock validation on a review with 0 RQs and 0 ICs
     await login(page, "arif@lab.test");
     await page.goto(tPath("/reviews/new"));
@@ -123,10 +133,14 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
     await expect(page.getByText(/Protocol locked \(3 RQs, 3 ICs\)/)).toBeVisible();
 
     // Post-lock criterion addition records an amendment with rationale
-    await page.getByLabel("Inclusion criterion").fill("Provides open-source evaluation scripts or reproducible benchmark config.");
+    await page
+      .getByLabel("Inclusion criterion")
+      .fill("Provides open-source evaluation scripts or reproducible benchmark config.");
     await page.locator("#inclusion-changeRationale").fill("Ensure reproducibility assessment is explicit.");
     await page.getByRole("button", { name: "Add IC" }).click();
-    await expect(page.getByText("Added IC4: Provides open-source evaluation scripts or reproducible benchmark config.")).toBeVisible();
+    await expect(
+      page.getByText("Added IC4: Provides open-source evaluation scripts or reproducible benchmark config."),
+    ).toBeVisible();
     await expect(page.getByText(/Ensure reproducibility assessment is explicit\./)).toBeVisible();
 
     // Create linked SLR project with 5 milestones
@@ -151,4 +165,70 @@ test("clear review search and stage together on a phone", async ({ page }) => {
   await expect(page).toHaveURL(/\/t\/default\/reviews$/);
   await expect(page.getByLabel("Search reviews")).toHaveValue("");
   await expect(page.getByText(/Visual-Inertial Odometry for Resource-Constrained UAV Navigation/)).toBeVisible();
+});
+
+test("manager reorders questions, preserves the locked version and archives a protocol copy", async ({ page }) => {
+  await resetDb();
+  await login(page, "kamal@lab.test");
+  const base = tPath("/reviews/review-uav-vio");
+  await page.goto(base + "/protocol");
+  await page.getByRole("button", { name: "Lock protocol" }).click();
+  await expect(page.getByText("Original protocol v1.0")).toBeVisible();
+  await page.getByRole("link", { name: "Manage records" }).click();
+  const first = page.locator("details").filter({ hasText: "RQ1" }).first();
+  await first.locator("summary").click();
+  await first.getByRole("textbox", { name: "Question", exact: true }).fill("Which methods report memory usage?");
+  await first.getByLabel("Position").fill("2");
+  await first.getByLabel("Amendment rationale").fill("Clarify measurement scope");
+  const code = first.getByRole("textbox", { name: "Code", exact: true });
+  await code.fill("RQ2");
+  await first.getByRole("button", { name: "Save changes" }).click();
+  await expect(first.getByRole("alert")).toContainText("already in use");
+  await expect(first.getByRole("textbox", { name: "Question", exact: true })).toHaveValue(
+    "Which methods report memory usage?",
+  );
+  await code.fill("RQ1");
+  await first.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText("Changes saved", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.locator("summary").filter({ hasText: "2. RQ1" })).toContainText("memory usage");
+  await page.goto(base + "/protocol");
+  await expect(page.getByText("Clarify measurement scope")).toBeVisible();
+  await page.getByText("Original protocol v1.0").click();
+  await expect(page.getByTestId("protocol-baseline")).toContainText("RQ1");
+  await expect(page.getByTestId("protocol-baseline")).not.toContainText("Which methods report memory usage?");
+  await page.goto(base + "/manage");
+  await page.getByRole("button", { name: "Duplicate protocol" }).click();
+  await expect(page.getByRole("heading", { name: /Copy of Visual/ })).toBeVisible();
+  await page.getByRole("link", { name: "Manage records" }).click();
+  await page.getByRole("button", { name: "Archive review" }).click();
+  await expect(page.getByText("Archived", { exact: true })).toBeVisible();
+  await page.goto(tPath("/reviews?archived=yes"));
+  await page.getByRole("link", { name: /Copy of Visual/ }).click();
+  await page.getByRole("link", { name: "Manage records" }).click();
+  await page.getByRole("button", { name: "Restore review" }).click();
+  await expect(page.getByRole("heading", { name: /Copy of Visual/ })).toBeVisible();
+  await expect(page.getByText("Archived", { exact: true })).toHaveCount(0);
+});
+
+test("pre-lock work stays exploratory and managers can limit criteria to a screening stage", async ({ page }) => {
+  await resetDb();
+  await login(page, "kamal@lab.test");
+  const root = tPath("/reviews/review-uav-vio");
+  await page.goto(root + "/searches");
+  await expect(page.locator("#import-pool")).toHaveValue("exploratory");
+  await expect(page.locator("#search-phase")).toHaveValue("exploratory");
+  await expect(page.locator('#import-pool option[value="formal"]')).toHaveCount(0);
+  await page.goto(root + "/protocol");
+  await page.locator("#exclusion-description").fill("No benchmark results in full text");
+  await page.locator("#exclusion-stage").selectOption("Full text");
+  await page.getByRole("button", { name: "Add EC" }).click();
+  await expect(page.getByText("No benchmark results in full text", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Lock protocol" }).click();
+  await expect(page.getByText("Formal protocol is locked")).toBeVisible();
+  await page.goto(root + "/screening?view=ta");
+  await expect(page.getByLabel("Filter screening queue")).toBeVisible();
+  await expect(page.locator("select[name=criterionId] option").filter({ hasText: "No benchmark results" })).toHaveCount(0);
+  await page.goto(root + "/searches");
+  await expect(page.locator("#import-pool")).toHaveValue("formal");
 });

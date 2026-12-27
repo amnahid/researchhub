@@ -14,6 +14,7 @@ import {
   QUALITY_JUDGMENTS,
   SYNTHESIS_APPROACHES,
   literatureReviews,
+  reviewStudies,
   reviewQualityAssessments,
   reviewQualityCriteria,
   reviewStudyTaxonomy,
@@ -23,10 +24,7 @@ import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { defaultQualityCriteriaRows } from "@/lib/review-synthesis";
 import { requireReviewAccess } from "@/lib/review-access";
-import {
-  validateReviewStudyLink,
-  validateReviewTaxonomyNodeLink,
-} from "@/lib/reviews";
+import { validateReviewStudyLink, validateReviewTaxonomyNodeLink } from "@/lib/reviews";
 
 async function loadReview(formData: FormData) {
   return requireReviewAccess(formData, { actionLabel: "modify review synthesis" });
@@ -149,7 +147,16 @@ export async function saveStudyQualityBatch(_prev: FormState, formData: FormData
     return { message: "Study not found in this review." };
   }
 
-  const submittedIds = [...new Set(formData.getAll("criterionIds").map((v) => String(v).slice(0, 100)).filter(Boolean))];
+  const [study] = await db.select().from(reviewStudies).where(eq(reviewStudies.id, studyId));
+  if (study?.pool === "formal" && !review.protocolLockedAt) return { message: "Lock the protocol before formal appraisal." };
+  const submittedIds = [
+    ...new Set(
+      formData
+        .getAll("criterionIds")
+        .map((v) => String(v).slice(0, 100))
+        .filter(Boolean),
+    ),
+  ];
   if (submittedIds.length === 0) return { message: "No quality criteria submitted." };
 
   const validCriteria = await db
@@ -193,7 +200,10 @@ export async function saveStudyQualityBatch(_prev: FormState, formData: FormData
       studyId,
       criterionId: c.id,
       judgment: parsed.data,
-      note: String(formData.get(`note__${c.id}`) ?? "").trim().slice(0, 500) || null,
+      note:
+        String(formData.get(`note__${c.id}`) ?? "")
+          .trim()
+          .slice(0, 500) || null,
       assessedById: ctx.user.id,
       updatedAt: new Date(),
     });
@@ -369,7 +379,16 @@ export async function saveStudyTaxonomy(_prev: FormState, formData: FormData): P
     return { message: "Study not found in this review." };
   }
 
-  const submittedIds = [...new Set(formData.getAll("nodeIds").map((v) => String(v).slice(0, 100)).filter(Boolean))];
+  const [study] = await db.select().from(reviewStudies).where(eq(reviewStudies.id, studyId));
+  if (study?.pool === "formal" && !review.protocolLockedAt) return { message: "Lock the protocol before formal appraisal." };
+  const submittedIds = [
+    ...new Set(
+      formData
+        .getAll("nodeIds")
+        .map((v) => String(v).slice(0, 100))
+        .filter(Boolean),
+    ),
+  ];
   const validNodes = submittedIds.length
     ? await db
         .select({ id: reviewTaxonomyNodes.id })
@@ -421,7 +440,9 @@ export async function saveSynthesisApproach(_prev: FormState, formData: FormData
 
   const approachParsed = z.enum(SYNTHESIS_APPROACHES).safeParse(String(formData.get("synthesisApproach") ?? "narrative"));
   if (!approachParsed.success) return { message: "Choose a valid synthesis approach." };
-  const rationale = String(formData.get("synthesisRationale") ?? "").trim().slice(0, 2000);
+  const rationale = String(formData.get("synthesisRationale") ?? "")
+    .trim()
+    .slice(0, 2000);
 
   await db.transaction(async (tx) => {
     await tx

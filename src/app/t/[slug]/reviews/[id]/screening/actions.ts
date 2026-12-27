@@ -16,6 +16,9 @@ import {
   REVIEW_SCREENING_STAGES,
   REVIEW_VOTE_CHOICES,
   literatureReviews,
+  groupMembers,
+  tenantMemberships,
+  users,
   reviewChecklists,
   reviewCriteria,
   reviewQuestions,
@@ -24,7 +27,7 @@ import {
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
-import { evaluateDualBlindStage } from "@/lib/prisma";
+import { prismaChecklistRows, evaluateDualBlindStage } from "@/lib/prisma";
 import { requireReviewAccess } from "@/lib/review-access";
 import { denyAccess } from "@/lib/security-log";
 
@@ -44,18 +47,20 @@ function refreshScreening(basePath: string, reviewId: string) {
 }
 
 // Validate exclusion criterion belongs to this review with kind="exclusion"
-async function validateExclusionCriterion(reviewId: string, criterionId: string | null) {
+async function validateExclusionCriterion(reviewId: string, criterionId: string | null, stage: string) {
   if (!criterionId) return null;
   const [row] = await db
-    .select({ id: reviewCriteria.id, code: reviewCriteria.code, description: reviewCriteria.description })
+    .select({
+      id: reviewCriteria.id,
+      code: reviewCriteria.code,
+      description: reviewCriteria.description,
+      applicability: reviewCriteria.applicability,
+    })
     .from(reviewCriteria)
     .where(
-      and(
-        eq(reviewCriteria.id, criterionId),
-        eq(reviewCriteria.reviewId, reviewId),
-        eq(reviewCriteria.kind, "exclusion"),
-      ),
+      and(eq(reviewCriteria.id, criterionId), eq(reviewCriteria.reviewId, reviewId), eq(reviewCriteria.kind, "exclusion")),
     );
+  if (row?.applicability === (stage === "full_text" ? "Title and abstract" : "Full text")) return null;
   return row ?? null;
 }
 
@@ -83,6 +88,7 @@ const VoteSchema = z.object({
 export async function castScreeningVote(_prev: FormState, formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
+  if (!review.protocolLockedAt) return { message: "Lock the protocol before formal screening." };
 
   const raw = {
     studyId: String(formData.get("studyId") ?? ""),
@@ -100,7 +106,7 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
 
   let criterion: { id: string; code: string; description: string } | null = null;
   if (d.criterionId) {
-    criterion = await validateExclusionCriterion(review.id, d.criterionId);
+    criterion = await validateExclusionCriterion(review.id, d.criterionId, d.stage);
     if (!criterion) return { message: "Selected exclusion criterion does not belong to this review." };
   }
 
@@ -308,7 +314,7 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
         }
       } else if (evalResult.status === "agreed_exclude") {
         // At full-text stage, if reviewers chose different ECs, route to Conflicts for PRISMA accuracy
-        const distinctCriteria = new Set(allVotes.map((v) => v.criterionId).filter(Boolean));
+        const distinctCriteria = new Set(allVotes.map((v) => v.criterionId || v.reason?.toLowerCase()));
         if (d.stage === "full_text" && distinctCriteria.size > 1) {
           msg = `Exclusion reason conflict on ${study.paperCode} (reviewers selected different ECs) — awaiting supervisor resolution`;
         } else {
@@ -373,6 +379,7 @@ const ResolveSchema = z.object({
 export async function resolveScreeningConflict(_prev: FormState, formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData, { requireManager: true });
   const { review } = access;
+  if (!review.protocolLockedAt) return { message: "Lock the protocol before formal screening." };
 
   const parsed = ResolveSchema.safeParse({
     studyId: String(formData.get("studyId") ?? ""),
@@ -388,7 +395,11 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
 
   let criterion: { id: string } | null = null;
   if (d.criterionId) {
-    criterion = await validateExclusionCriterion(review.id, d.criterionId);
+    criterion = await validateExclusionCriterion(
+      review.id,
+      d.criterionId,
+      d.resolution === "excluded_ft" ? "full_text" : "title_abstract",
+    );
     if (!criterion) return { message: "Invalid exclusion criterion." };
   }
   if (d.resolution === "excluded_ft" && !criterion && !d.reason) {
@@ -418,12 +429,33 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
     if (study.pool !== "formal") return { ok: false, err: "Only formal studies can be resolved here." };
     if (study.finalDecision !== "pending") return { ok: false, err: "This study already has a final decision." };
 
+    const votes = await tx
+      .select()
+      .from(reviewScreeningVotes)
+      .where(
+        and(
+          eq(reviewScreeningVotes.tenantId, ctx.tenant.id),
+          eq(reviewScreeningVotes.reviewId, review.id),
+          eq(reviewScreeningVotes.studyId, study.id),
+          eq(reviewScreeningVotes.stage, study.screeningStage),
+        ),
+      );
+    const state = evaluateDualBlindStage(votes).status;
+    const disagreement =
+      study.screeningStage === "full_text" &&
+      state === "agreed_exclude" &&
+      new Set(votes.map((v) => v.criterionId || v.reason?.toLowerCase())).size > 1;
+    if (review.screeningMode !== "dual_blind" || (!disagreement && state !== "conflict"))
+      return { ok: false, err: "There is no active conflict for this study." };
     const validForStage =
       study.screeningStage === "title_abstract"
         ? ["advance_ft", "excluded_ta", "background_only"].includes(d.resolution)
         : ["included", "excluded_ft", "background_only"].includes(d.resolution);
     if (!validForStage) {
-      return { ok: false, err: `Resolution "${d.resolution}" is not valid for the ${study.screeningStage.replace("_", "/")} stage.` };
+      return {
+        ok: false,
+        err: `Resolution "${d.resolution}" is not valid for the ${study.screeningStage.replace("_", "/")} stage.`,
+      };
     }
 
     const validRqIds = submittedRqIds ?? study.rqIds;
@@ -497,6 +529,10 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
       .set({ updatedAt: new Date() })
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
 
+    await tx
+      .update(reviewStudies)
+      .set({ resolvedById: ctx.user.id, resolvedAt: new Date(), resolutionNote: d.reason || null })
+      .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.reviewId, review.id)));
     const rationaleSuffix = d.reason ? ` — ${d.reason.slice(0, 120)}` : "";
     await logActivity(
       {
@@ -524,6 +560,7 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
 export async function updateFullTextStatus(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
+  if (!review.protocolLockedAt) return { message: "Lock the protocol before formal screening." };
   const studyId = String(formData.get("studyId") ?? "");
   const statusParsed = z.enum(REVIEW_FULL_TEXT_STATUSES).safeParse(String(formData.get("fullTextStatus") ?? ""));
   if (!statusParsed.success) return { message: "Choose a valid full-text status." };
@@ -544,11 +581,7 @@ export async function updateFullTextStatus(formData: FormData): Promise<FormStat
       })
       .from(reviewStudies)
       .where(
-        and(
-          eq(reviewStudies.id, studyId),
-          eq(reviewStudies.reviewId, review.id),
-          eq(reviewStudies.tenantId, ctx.tenant.id),
-        ),
+        and(eq(reviewStudies.id, studyId), eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id)),
       );
     if (!study) return { ok: false, err: "Study not found." };
     if (study.pool !== "formal") return { ok: false, err: "Only formal studies can update full-text retrieval status." };
@@ -600,16 +633,22 @@ export async function updateFullTextStatus(formData: FormData): Promise<FormStat
 export async function updatePrismaChecklistItem(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
-  const itemId = String(formData.get("itemId") ?? "");
+
+  const key = String(formData.get("itemId") ?? "");
+  const template = prismaChecklistRows(review.id).find((row) => row.itemKey === key);
+  if (!template) return { message: "Unknown PRISMA item." };
+  await db.insert(reviewChecklists).values(template).onConflictDoNothing();
   const mode = String(formData.get("mode") ?? "toggle");
-  const note = String(formData.get("note") ?? "").trim().slice(0, 300);
+  const note = String(formData.get("note") ?? "")
+    .trim()
+    .slice(0, 300);
 
   const [item] = await db
     .select()
     .from(reviewChecklists)
     .where(
       and(
-        eq(reviewChecklists.id, itemId),
+        eq(reviewChecklists.itemKey, key),
         eq(reviewChecklists.reviewId, review.id),
         eq(reviewChecklists.kind, "prisma_2020"),
       ),
@@ -646,6 +685,7 @@ const ReopenSchema = z.object({
 export async function reopenStudyScreening(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
+  if (!review.protocolLockedAt) return { message: "Lock the protocol before formal screening." };
   if (review.screeningMode === "dual_blind" && !access.canManage) {
     return denyAccess(ctx.user, "re-open screening decision in dual-blind review", ctx.tenant.id);
   }
@@ -699,8 +739,7 @@ export async function reopenStudyScreening(formData: FormData): Promise<FormStat
         screeningStage: d.targetStage,
         finalDecision: "pending",
         readingStatus: d.targetStage === "full_text" ? "full_text_needed" : "not_screened",
-        fullTextStatus:
-          d.targetStage === "full_text" ? (study.pdfFileName ? "retrieved" : "sought") : "unknown",
+        fullTextStatus: d.targetStage === "full_text" ? (study.pdfFileName ? "retrieved" : "sought") : "unknown",
         exclusionCriterionId: null,
         exclusionReason: null,
         updatedAt: new Date(),
@@ -747,8 +786,16 @@ const BulkScreenSchema = z.object({
 export async function bulkScreenStudies(_prev: FormState, formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
+  if (!review.protocolLockedAt) return { message: "Lock the protocol before formal screening." };
 
-  const studyIds = [...new Set(formData.getAll("studyIds").map((v) => String(v).slice(0, 100)).filter(Boolean))];
+  const studyIds = [
+    ...new Set(
+      formData
+        .getAll("studyIds")
+        .map((v) => String(v).slice(0, 100))
+        .filter(Boolean),
+    ),
+  ];
   if (studyIds.length === 0) return { message: "Select at least one study first." };
   if (studyIds.length > 100) return { message: "Bulk screening supports up to 100 studies at a time." };
 
@@ -767,7 +814,7 @@ export async function bulkScreenStudies(_prev: FormState, formData: FormData): P
 
   let criterion: { id: string; code: string; description: string } | null = null;
   if (d.criterionId) {
-    criterion = await validateExclusionCriterion(review.id, d.criterionId);
+    criterion = await validateExclusionCriterion(review.id, d.criterionId, d.stage);
     if (!criterion) return { message: "Selected exclusion criterion does not belong to this review." };
   }
   if (d.stage === "full_text" && d.bulkAction === "vote_exclude" && !criterion && !d.reason) {
@@ -956,7 +1003,7 @@ export async function bulkScreenStudies(_prev: FormState, formData: FormData): P
                 .where(pendingGuard);
             }
           } else if (evalResult.status === "agreed_exclude") {
-            const distinctCriteria = new Set(allVotes.map((v) => v.criterionId).filter(Boolean));
+            const distinctCriteria = new Set(allVotes.map((v) => v.criterionId || v.reason?.toLowerCase()));
             if (d.stage === "full_text" && distinctCriteria.size > 1) {
               conflicts += 1;
             } else {
@@ -1016,4 +1063,48 @@ export async function bulkScreenStudies(_prev: FormState, formData: FormData): P
   if (summary.conflicts > 0) parts.push(`${summary.conflicts} conflict${summary.conflicts === 1 ? "" : "s"} flagged`);
   if (summary.skipped > 0) parts.push(`${summary.skipped} skipped`);
   return { success: `${parts.join(" · ")}.` };
+}
+
+export async function assignScreening(fd: FormData): Promise<FormState> {
+  const {
+    ctx,
+    access: { review },
+  } = await requireReviewAccess(fd, { requireManager: true });
+  const reviewerId = String(fd.get("reviewerId") ?? "") || null;
+  const studyId = String(fd.get("studyId") ?? "");
+  if (reviewerId) {
+    const [person] = await db
+      .select({ id: users.id })
+      .from(groupMembers)
+      .innerJoin(users, eq(users.id, groupMembers.userId))
+      .innerJoin(
+        tenantMemberships,
+        and(eq(tenantMemberships.userId, users.id), eq(tenantMemberships.tenantId, ctx.tenant.id)),
+      )
+      .where(
+        and(
+          eq(users.id, reviewerId),
+          eq(groupMembers.groupId, review.groupId),
+          eq(users.disabled, false),
+          eq(tenantMemberships.disabled, false),
+        ),
+      );
+    if (!person) return { message: "Choose an active member of this group." };
+  }
+  const updated = await db
+    .update(reviewStudies)
+    .set({ assignedReviewerId: reviewerId })
+    .where(
+      and(
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+        eq(reviewStudies.reviewId, review.id),
+        eq(reviewStudies.id, studyId),
+        eq(reviewStudies.pool, "formal"),
+        eq(reviewStudies.finalDecision, "pending"),
+      ),
+    )
+    .returning({ code: reviewStudies.paperCode });
+  if (!updated.length) return { message: "Select a pending study." };
+  refreshScreening(ctx.basePath, review.id);
+  return { success: "Assignment updated" };
 }

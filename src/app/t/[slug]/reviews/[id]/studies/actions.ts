@@ -23,12 +23,7 @@ import {
   reviewStudies,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
-import {
-  EXTRACTION_TEMPLATES,
-  getExtractionTemplate,
-  slugifyFieldKey,
-  templateFieldRows,
-} from "@/lib/extraction-templates";
+import { EXTRACTION_TEMPLATES, getExtractionTemplate, slugifyFieldKey, templateFieldRows } from "@/lib/extraction-templates";
 import type { FormState } from "@/lib/form-state";
 import { rateLimit } from "@/lib/rate-limit";
 import { requireReviewAccess } from "@/lib/review-access";
@@ -71,7 +66,14 @@ export async function applyExtractionTemplate(_prev: FormState, formData: FormDa
 
   await db.transaction(async (tx) => {
     if (rows.length > 0) {
-      await tx.insert(reviewExtractionFields).values(rows).onConflictDoNothing();
+      const [last] = await tx
+        .select({ pos: max(reviewExtractionFields.position) })
+        .from(reviewExtractionFields)
+        .where(eq(reviewExtractionFields.reviewId, review.id));
+      await tx
+        .insert(reviewExtractionFields)
+        .values(rows.map((row, i) => ({ ...row, position: (last.pos ?? -1) + 1 + i })))
+        .onConflictDoNothing();
     }
     await tx
       .update(literatureReviews)
@@ -166,7 +168,10 @@ export async function addExtractionField(_prev: FormState, formData: FormData): 
     .from(reviewExtractionFields)
     .where(and(eq(reviewExtractionFields.tenantId, ctx.tenant.id), eq(reviewExtractionFields.reviewId, review.id)));
 
-  const key = slugifyFieldKey(d.label, existing.map((e) => e.key));
+  const key = slugifyFieldKey(
+    d.label,
+    existing.map((e) => e.key),
+  );
 
   await db.transaction(async (tx) => {
     await tx.insert(reviewExtractionFields).values({
@@ -262,6 +267,7 @@ const StudyMetaSchema = z.object({
   criticalObservation: z.string().trim().max(4000),
   debateEvidence: z.string().trim().max(4000),
   potentialGap: z.string().trim().max(4000),
+  abstract: z.string().trim().max(30000),
   supportingPapersNote: z.string().trim().max(2000),
 });
 
@@ -282,6 +288,7 @@ export async function updateStudyReadingAndGaps(_prev: FormState, formData: Form
     criticalObservation: String(formData.get("criticalObservation") ?? ""),
     debateEvidence: String(formData.get("debateEvidence") ?? ""),
     potentialGap: String(formData.get("potentialGap") ?? ""),
+    abstract: String(formData.get("abstract") ?? ""),
     supportingPapersNote: String(formData.get("supportingPapersNote") ?? ""),
   });
   if (!parsed.success) {
@@ -296,11 +303,7 @@ export async function updateStudyReadingAndGaps(_prev: FormState, formData: Form
     .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
     .from(reviewStudies)
     .where(
-      and(
-        eq(reviewStudies.id, d.studyId),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-        eq(reviewStudies.reviewId, review.id),
-      ),
+      and(eq(reviewStudies.id, d.studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)),
     );
   if (!study) return { message: "Study not found in this review." };
 
@@ -311,6 +314,17 @@ export async function updateStudyReadingAndGaps(_prev: FormState, formData: Form
     }
     const validSeed = await validateReviewStudyLink(ctx.tenant.id, review.id, d.seededFromStudyId);
     if (!validSeed) return { message: "Selected parent paper does not belong to this review." };
+    const lineage = await db
+      .select({ id: reviewStudies.id, parent: reviewStudies.seededFromStudyId })
+      .from(reviewStudies)
+      .where(eq(reviewStudies.reviewId, review.id));
+    const seen = new Set([study.id]);
+    let ptr: string | null = d.seededFromStudyId;
+    while (ptr) {
+      if (seen.has(ptr)) return { message: "This source would create a citation cycle." };
+      seen.add(ptr);
+      ptr = lineage.find((r) => r.id === ptr)?.parent ?? null;
+    }
     seededFromStudyId = d.seededFromStudyId;
   }
 
@@ -340,6 +354,7 @@ export async function updateStudyReadingAndGaps(_prev: FormState, formData: Form
         criticalObservation: d.criticalObservation || null,
         debateEvidence: d.debateEvidence || null,
         potentialGap: d.potentialGap || null,
+        abstract: d.abstract || null,
         supportingPapersNote: d.supportingPapersNote || null,
         rqIds: validRqIds,
         updatedAt: new Date(),
@@ -380,18 +395,23 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
   const studyId = String(formData.get("studyId") ?? "");
 
   const [study] = await db
-    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+    .select({ id: reviewStudies.id, pool: reviewStudies.pool, paperCode: reviewStudies.paperCode })
     .from(reviewStudies)
     .where(
-      and(
-        eq(reviewStudies.id, studyId),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-        eq(reviewStudies.reviewId, review.id),
-      ),
+      and(eq(reviewStudies.id, studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)),
     );
+  if (study?.pool === "formal" && !review.protocolLockedAt)
+    return { message: "Lock the protocol before formal extraction." };
   if (!study) return { message: "Study not found in this review." };
 
-  const submittedFieldIds = [...new Set(formData.getAll("fieldIds").map((v) => String(v).slice(0, 100)).filter(Boolean))];
+  const submittedFieldIds = [
+    ...new Set(
+      formData
+        .getAll("fieldIds")
+        .map((v) => String(v).slice(0, 100))
+        .filter(Boolean),
+    ),
+  ];
   if (submittedFieldIds.length === 0) {
     return { message: "No extraction fields submitted." };
   }
@@ -445,8 +465,7 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
             .filter(Boolean)
         : [String(formData.get(`value__${field.id}`) ?? "").trim()].filter(Boolean);
 
-    const joinedValue =
-      field.fieldType === "multi_select" ? rawValues.join("; ") : (rawValues[0] ?? "");
+    const joinedValue = field.fieldType === "multi_select" ? rawValues.join("; ") : (rawValues[0] ?? "");
 
     if (joinedValue.length > 4000) {
       return { message: `"${field.label}" exceeds the 4,000-character limit.` };
@@ -503,7 +522,19 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
     });
   }
 
-  await db.transaction(async (tx) => {
+  const saved = await db.transaction(async (tx) => {
+    const prior = await tx
+      .select()
+      .from(reviewExtractionValues)
+      .where(and(eq(reviewExtractionValues.reviewId, review.id), eq(reviewExtractionValues.studyId, study.id)));
+    if (
+      upserts.some(
+        (item) =>
+          Number(formData.get("revision__" + item.fieldId) ?? -1) !==
+          (prior.find((p) => p.fieldId === item.fieldId)?.revision ?? 0),
+      )
+    )
+      return false;
     for (const row of upserts) {
       await tx
         .insert(reviewExtractionValues)
@@ -511,6 +542,7 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
         .onConflictDoUpdate({
           target: [reviewExtractionValues.studyId, reviewExtractionValues.fieldId],
           set: {
+            revision: (prior.find((p) => p.fieldId === row.fieldId)?.revision ?? 0) + 1,
             status: row.status,
             value: row.value,
             unit: row.unit,
@@ -541,8 +573,9 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
       },
       tx,
     );
+    return true;
   });
-
+  if (!saved) return { message: "A teammate changed an extraction value. Copy your draft and reload to compare." };
   refreshTracker(ctx.basePath, review.id);
   return { success: `Saved extraction data for ${study.paperCode}` };
 }
@@ -557,14 +590,10 @@ export async function quickSaveExtractionCell(_prev: FormState, formData: FormDa
 
   const [[study], [field]] = await Promise.all([
     db
-      .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+      .select({ id: reviewStudies.id, pool: reviewStudies.pool, paperCode: reviewStudies.paperCode })
       .from(reviewStudies)
       .where(
-        and(
-          eq(reviewStudies.id, studyId),
-          eq(reviewStudies.tenantId, ctx.tenant.id),
-          eq(reviewStudies.reviewId, review.id),
-        ),
+        and(eq(reviewStudies.id, studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)),
       ),
     db
       .select({
@@ -582,6 +611,8 @@ export async function quickSaveExtractionCell(_prev: FormState, formData: FormDa
         ),
       ),
   ]);
+  if (study?.pool === "formal" && !review.protocolLockedAt)
+    return { message: "Lock the protocol before formal extraction." };
   if (!study) return { message: "Study not found in this review." };
   if (!field) return { message: "Extraction field not found in this review." };
 
@@ -643,13 +674,24 @@ export async function quickSaveExtractionCell(_prev: FormState, formData: FormDa
     updatedAt: now,
   };
 
-  await db.transaction(async (tx) => {
+  const saved = await db.transaction(async (tx) => {
+    const prior = await tx
+      .select()
+      .from(reviewExtractionValues)
+      .where(and(eq(reviewExtractionValues.reviewId, review.id), eq(reviewExtractionValues.studyId, study.id)));
+    if (
+      [row].some(
+        (item) => Number(formData.get("revision") ?? -1) !== (prior.find((p) => p.fieldId === item.fieldId)?.revision ?? 0),
+      )
+    )
+      return false;
     await tx
       .insert(reviewExtractionValues)
       .values(row)
       .onConflictDoUpdate({
         target: [reviewExtractionValues.studyId, reviewExtractionValues.fieldId],
         set: {
+          revision: (prior.find((p) => p.fieldId === row.fieldId)?.revision ?? 0) + 1,
           status: row.status,
           value: row.value,
           unit: row.unit,
@@ -668,8 +710,9 @@ export async function quickSaveExtractionCell(_prev: FormState, formData: FormDa
       .update(literatureReviews)
       .set({ updatedAt: now })
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    return true;
   });
-
+  if (!saved) return { message: "A teammate changed an extraction value. Copy your draft and reload to compare." };
   refreshTracker(ctx.basePath, review.id);
   return { success: `Saved "${field.label}" for ${study.paperCode}` };
 }
@@ -695,11 +738,7 @@ export async function quickUpdateStudyInline(_prev: FormState, formData: FormDat
     .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
     .from(reviewStudies)
     .where(
-      and(
-        eq(reviewStudies.id, studyId),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-        eq(reviewStudies.reviewId, review.id),
-      ),
+      and(eq(reviewStudies.id, studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)),
     );
   if (!study) return { message: "Study not found in this review." };
 
@@ -764,11 +803,7 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
     })
     .from(reviewStudies)
     .where(
-      and(
-        eq(reviewStudies.id, studyId),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-        eq(reviewStudies.reviewId, review.id),
-      ),
+      and(eq(reviewStudies.id, studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)),
     );
   if (!study) return { message: "Study not found in this review." };
   if (study.pdfFilePath && study.pdfUploadedById && study.pdfUploadedById !== ctx.user.id && !access.canManage) {
@@ -792,7 +827,11 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
     return { message: "Only valid PDF files are accepted." };
   }
 
-  const displayName = rawFile.name.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200) || "study.pdf";
+  const displayName =
+    rawFile.name
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .trim()
+      .slice(0, 200) || "study.pdf";
   const cleanName = `${safeFileName(displayName)}.pdf`;
   const key = `${tenantStudyPdfPrefix(ctx.tenant.id, review.id)}${study.id}-${Date.now().toString(36)}-${cleanName}`;
   await saveFile(key, bytes, "application/pdf");
@@ -864,11 +903,7 @@ export async function deleteStudyPdf(formData: FormData): Promise<FormState> {
     })
     .from(reviewStudies)
     .where(
-      and(
-        eq(reviewStudies.id, studyId),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-        eq(reviewStudies.reviewId, review.id),
-      ),
+      and(eq(reviewStudies.id, studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)),
     );
   if (!study) return { message: "Study not found." };
   if (study.pdfUploadedById !== ctx.user.id && !access.canManage) {

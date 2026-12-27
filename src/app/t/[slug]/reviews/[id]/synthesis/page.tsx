@@ -32,14 +32,13 @@ import {
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
+import { reviewOutcomes, reviewQuestions, reviewObservations } from "@/db/schema";
+import { Answers, Statistics, RubricPicker } from "./evidence";
+import { ConfirmButton } from "@/components/confirm-button";
 import { ActionForm } from "@/components/action-form";
 import { Button, Card, EmptyState, FilterLinks, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
-import {
-  deleteQualityCriterion,
-  deleteTaxonomyNode,
-  loadDefaultQualityCriteria,
-} from "./actions";
+import { deleteQualityCriterion, deleteTaxonomyNode, loadDefaultQualityCriteria } from "./actions";
 import {
   AddQualityCriterionForm,
   AddTaxonomyNodeForm,
@@ -60,7 +59,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
   const { review, group, canContribute } = access;
   const sp = await props.searchParams;
   const viewParam = textParam(sp.view);
-  const activeView = ["quality", "taxonomy", "compare", "charts"].includes(viewParam) ? viewParam : "quality";
+  const activeView = ["quality", "answers", "taxonomy", "compare", "charts"].includes(viewParam) ? viewParam : "quality";
   const scopeParam = textParam(sp.scope) === "all" ? "all" : "included";
 
   const [
@@ -80,6 +79,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
       .select({
         id: reviewStudies.id,
         paperCode: reviewStudies.paperCode,
+        rqIds: reviewStudies.rqIds,
         pool: reviewStudies.pool,
         finalDecision: reviewStudies.finalDecision,
         title: libraryReferences.title,
@@ -99,12 +99,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
     db
       .select()
       .from(reviewQualityAssessments)
-      .where(
-        and(
-          eq(reviewQualityAssessments.tenantId, ctx.tenant.id),
-          eq(reviewQualityAssessments.reviewId, review.id),
-        ),
-      ),
+      .where(and(eq(reviewQualityAssessments.tenantId, ctx.tenant.id), eq(reviewQualityAssessments.reviewId, review.id))),
     db
       .select()
       .from(reviewTaxonomyNodes)
@@ -127,7 +122,10 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
       ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
       : Promise.resolve([]),
     review.submissionId
-      ? db.select({ id: submissions.id, title: submissions.title }).from(submissions).where(eq(submissions.id, review.submissionId))
+      ? db
+          .select({ id: submissions.id, title: submissions.title })
+          .from(submissions)
+          .where(eq(submissions.id, review.submissionId))
       : Promise.resolve([]),
     review.topicApprovedById
       ? db.select({ name: users.name }).from(users).where(eq(users.id, review.topicApprovedById))
@@ -138,7 +136,36 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
   ]);
 
   const includedStudies = allStudies.filter((s) => s.pool === "formal" && s.finalDecision === "included");
-  const studies = scopeParam === "all" ? allStudies : includedStudies;
+  const [questions, outcomes, ratings] = await Promise.all([
+    db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)),
+    db.select().from(reviewOutcomes).where(eq(reviewOutcomes.reviewId, review.id)),
+    db.select().from(reviewObservations).where(eq(reviewObservations.reviewId, review.id)),
+  ]);
+  const qualityPairs = new Map<string, string[]>();
+  for (const r of ratings)
+    if (r.criterionId) {
+      const key = r.studyId + ":" + r.criterionId;
+      const list = qualityPairs.get(key) ?? [];
+      list.push(r.value);
+      qualityPairs.set(key, list);
+    }
+  // A one-pair aggregate would disclose a peer's judgment to an unpaired reviewer.
+  const pairs = Array.from(qualityPairs.values()).filter((pair) => pair.length === 2);
+  const studies = (scopeParam === "all" ? allStudies : includedStudies).filter(
+    (st) =>
+      activeView !== "compare" ||
+      ((!sp.rq || st.rqIds.includes(textParam(sp.rq))) &&
+        (!sp.theme || taxLinks.some((l) => l.nodeId === sp.theme && l.studyId === st.id)) &&
+        (sp.sensitivity !== "yes" ||
+          (criteria.length > 0 &&
+            criteria.every((c) =>
+              assessments.some(
+                (a) => a.studyId === st.id && a.criterionId === c.id && (a.judgment === "yes" || a.judgment === "na"),
+              ),
+            ) &&
+            assessments.some((a) => a.studyId === st.id && a.judgment === "yes")))),
+  );
+  const evidenceScope = { tenantSlug: slug, reviewId: review.id, canContribute };
   const studyIds = studies.map((s) => s.id);
 
   const qualitySummary = summarizeQualityAssessments(criteria, studyIds, assessments);
@@ -148,8 +175,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
   const chartsData = computeSynthesisCharts(studies, taxNodes, taxLinks, extFields, extValues);
 
   const baseUrl = `${ctx.basePath}/reviews/${review.id}/synthesis`;
-  const viewHref = (view: string, sc = scopeParam) =>
-    `${baseUrl}?view=${view}${sc === "all" ? "&scope=all" : ""}`;
+  const viewHref = (view: string, sc = scopeParam) => `${baseUrl}?view=${view}${sc === "all" ? "&scope=all" : ""}`;
 
   // Build lookup maps
   const nodeById = new Map(taxNodes.map((n) => [n.id, n]));
@@ -200,7 +226,12 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
           <FilterLinks
             label="Synthesis views"
             items={[
-              { href: viewHref("quality"), label: `Quality Appraisal (${criteria.length})`, active: activeView === "quality" },
+              {
+                href: viewHref("quality"),
+                label: `Quality Appraisal (${criteria.length})`,
+                active: activeView === "quality",
+              },
+              { href: viewHref("answers"), label: "RQ answers", active: activeView === "answers" },
               { href: viewHref("taxonomy"), label: `Taxonomy (${taxNodes.length})`, active: activeView === "taxonomy" },
               { href: viewHref("compare"), label: "Comparison Matrix", active: activeView === "compare" },
               { href: viewHref("charts"), label: "Charts & VOSviewer", active: activeView === "charts" },
@@ -239,9 +270,11 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
         )}
 
         {/* ---------- View 1: Quality Appraisal (§25) ---------- */}
+        {activeView === "answers" && <Answers {...evidenceScope} />}
         {activeView === "quality" && (
           <div className="space-y-5">
             <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              <RubricPicker {...evidenceScope} />
               <strong>Quality appraisal rule (§25):</strong> Choose criteria before assessing studies — do not invent a
               scoring system after seeing results. Quality appraisal informs interpretation, not a simplistic ranking.
             </div>
@@ -283,14 +316,15 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                           <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                           <input type="hidden" name="reviewId" value={review.id} />
                           <input type="hidden" name="criterionId" value={c.id} />
-                          <Button
+                          <ConfirmButton
+                            message="Remove this item and its dependent evidence? This cannot be undone."
                             type="submit"
                             variant="ghost"
                             aria-label={`Delete criterion ${c.code}`}
                             className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
                           >
                             Remove
-                          </Button>
+                          </ConfirmButton>
                         </ActionForm>
                       )}
                     </li>
@@ -306,7 +340,11 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                 <h2 className="mb-3 font-semibold text-slate-900">
                   Quality distribution (n={studies.length} stud{studies.length === 1 ? "y" : "ies"})
                 </h2>
-                <div className="space-y-2.5" role="img" aria-label={`Quality appraisal chart across ${studies.length} studies`}>
+                <div
+                  className="space-y-2.5"
+                  role="img"
+                  aria-label={`Quality appraisal chart across ${studies.length} studies`}
+                >
                   {qualitySummary.map((row) => {
                     const total = Math.max(1, row.total);
                     const applicable = row.yes + row.partial + row.no + row.unclear;
@@ -315,12 +353,48 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                       <div key={row.criterionId} className="grid items-center gap-3 text-xs sm:grid-cols-12">
                         <div className="font-semibold text-slate-800 sm:col-span-2">{row.code}</div>
                         <div className="flex h-5 overflow-hidden rounded bg-slate-100 sm:col-span-7">
-                          {row.yes > 0 && <div style={{ width: `${(row.yes / total) * 100}%` }} className="bg-emerald-500" title={`Yes: ${row.yes}`} />}
-                          {row.partial > 0 && <div style={{ width: `${(row.partial / total) * 100}%` }} className="bg-amber-400" title={`Partial: ${row.partial}`} />}
-                          {row.no > 0 && <div style={{ width: `${(row.no / total) * 100}%` }} className="bg-rose-500" title={`No: ${row.no}`} />}
-                          {row.unclear > 0 && <div style={{ width: `${(row.unclear / total) * 100}%` }} className="bg-slate-400" title={`Unclear: ${row.unclear}`} />}
-                          {row.na > 0 && <div style={{ width: `${(row.na / total) * 100}%` }} className="bg-slate-500" title={`N/A: ${row.na}`} />}
-                          {row.unassessed > 0 && <div style={{ width: `${(row.unassessed / total) * 100}%` }} className="bg-slate-200" title={`Unassessed: ${row.unassessed}`} />}
+                          {row.yes > 0 && (
+                            <div
+                              style={{ width: `${(row.yes / total) * 100}%` }}
+                              className="bg-emerald-500"
+                              title={`Yes: ${row.yes}`}
+                            />
+                          )}
+                          {row.partial > 0 && (
+                            <div
+                              style={{ width: `${(row.partial / total) * 100}%` }}
+                              className="bg-amber-400"
+                              title={`Partial: ${row.partial}`}
+                            />
+                          )}
+                          {row.no > 0 && (
+                            <div
+                              style={{ width: `${(row.no / total) * 100}%` }}
+                              className="bg-rose-500"
+                              title={`No: ${row.no}`}
+                            />
+                          )}
+                          {row.unclear > 0 && (
+                            <div
+                              style={{ width: `${(row.unclear / total) * 100}%` }}
+                              className="bg-slate-400"
+                              title={`Unclear: ${row.unclear}`}
+                            />
+                          )}
+                          {row.na > 0 && (
+                            <div
+                              style={{ width: `${(row.na / total) * 100}%` }}
+                              className="bg-slate-500"
+                              title={`N/A: ${row.na}`}
+                            />
+                          )}
+                          {row.unassessed > 0 && (
+                            <div
+                              style={{ width: `${(row.unassessed / total) * 100}%` }}
+                              className="bg-slate-200"
+                              title={`Unassessed: ${row.unassessed}`}
+                            />
+                          )}
                         </div>
                         <div className="text-right text-slate-600 sm:col-span-3">
                           {pctYes !== null ? `${pctYes}% Yes (${applicable}/${row.total})` : `Unassessed (0/${row.total})`}
@@ -329,12 +403,24 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                     );
                   })}
                   <div className="flex flex-wrap gap-4 pt-2 text-[11px] text-slate-600">
-                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-emerald-500" /> Yes</span>
-                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-amber-400" /> Partial</span>
-                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-rose-500" /> No</span>
-                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-slate-400" /> Unclear</span>
-                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-slate-500" /> N/A</span>
-                    <span className="flex items-center gap-1"><span className="inline-block size-2.5 rounded-sm bg-slate-200" /> Unassessed</span>
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block size-2.5 rounded-sm bg-emerald-500" /> Yes
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block size-2.5 rounded-sm bg-amber-400" /> Partial
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block size-2.5 rounded-sm bg-rose-500" /> No
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block size-2.5 rounded-sm bg-slate-400" /> Unclear
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block size-2.5 rounded-sm bg-slate-500" /> N/A
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block size-2.5 rounded-sm bg-slate-200" /> Unassessed
+                    </span>
                   </div>
                 </div>
               </Card>
@@ -342,6 +428,56 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
 
             {criteria.length > 0 && studies.length > 0 && (
               <div className="space-y-4">
+                {criteria.length > 0 && (
+                  <Card className="overflow-x-auto">
+                    <h3 className="font-semibold">Appraisal matrix</h3>
+                    {pairs.length >= 2 && (
+                      <p>
+                        Independent agreement across all paired judgments: {pairs.filter(([a, b]) => a === b).length}/
+                        {pairs.length}
+                      </p>
+                    )}
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr>
+                          <th>Study</th>
+                          {criteria.map((c) => (
+                            <th key={c.id} title={c.question}>
+                              {c.code}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {studies.map((st) => (
+                          <tr key={st.id}>
+                            <th>{st.paperCode}</th>
+                            {criteria.map((c) => {
+                              const a = assessments.find((a) => a.criterionId === c.id && a.studyId === st.id);
+                              return (
+                                <td
+                                  key={c.id}
+                                  className={cn(
+                                    "text-center p-1",
+                                    a?.judgment === "yes"
+                                      ? "bg-emerald-100"
+                                      : a?.judgment === "no"
+                                        ? "bg-rose-100"
+                                        : a && a.judgment !== "na"
+                                          ? "bg-amber-100"
+                                          : "bg-slate-100",
+                                  )}
+                                >
+                                  {a?.judgment ?? "—"}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </Card>
+                )}
                 {studies.map((st) => {
                   const existingMap: Record<string, { judgment: QualityJudgment; note: string | null }> = {};
                   for (const a of assessments) {
@@ -351,33 +487,36 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                   }
                   return (
                     <Card key={st.id}>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
-                          {st.paperCode}
-                        </code>
-                        <h3 className="font-semibold text-slate-900">{st.title}</h3>
-                      </div>
-                      {canContribute ? (
-                        <StudyQualityForm
-                          tenantSlug={ctx.tenant.slug}
-                          reviewId={review.id}
-                          studyId={st.id}
-                          paperCode={st.paperCode}
-                          criteria={criteria}
-                          existingMap={existingMap}
-                        />
-                      ) : (
-                        <div className="mt-2 flex flex-wrap gap-1.5 text-xs">
-                          {criteria.map((c) => {
-                            const ex = existingMap[c.id];
-                            return (
-                              <span key={c.id} className="rounded bg-slate-100 px-2 py-0.5 text-slate-700">
-                                <strong>{c.code}:</strong> {ex ? ex.judgment.toUpperCase() : "Unassessed"}
-                              </span>
-                            );
-                          })}
+                      <details id={"quality-" + st.id} open={studies.length <= 3}>
+                        <summary className="cursor-pointer">Appraise {st.paperCode}</summary>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
+                            {st.paperCode}
+                          </code>
+                          <h3 className="font-semibold text-slate-900">{st.title}</h3>
                         </div>
-                      )}
+                        {canContribute ? (
+                          <StudyQualityForm
+                            tenantSlug={ctx.tenant.slug}
+                            reviewId={review.id}
+                            studyId={st.id}
+                            paperCode={st.paperCode}
+                            criteria={criteria}
+                            existingMap={existingMap}
+                          />
+                        ) : (
+                          <div className="mt-2 flex flex-wrap gap-1.5 text-xs">
+                            {criteria.map((c) => {
+                              const ex = existingMap[c.id];
+                              return (
+                                <span key={c.id} className="rounded bg-slate-100 px-2 py-0.5 text-slate-700">
+                                  <strong>{c.code}:</strong> {ex ? ex.judgment.toUpperCase() : "Unassessed"}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </details>
                     </Card>
                   );
                 })}
@@ -407,7 +546,10 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
               {flatTree.length === 0 ? (
                 <EmptyState>No taxonomy categories yet. Add top-level or nested categories above.</EmptyState>
               ) : (
-                <ul className="divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50/40" aria-label="Taxonomy tree">
+                <ul
+                  className="divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50/40"
+                  aria-label="Taxonomy tree"
+                >
                   {flatTree.map(({ node, depth }) => {
                     const assignedIds = (studiesByNode.get(node.id) ?? []).filter((sid) => studyIds.includes(sid));
                     return (
@@ -424,7 +566,10 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                               {assignedIds.length} stud{assignedIds.length === 1 ? "y" : "ies"}
                             </span>
                             {assignedIds.map((sid) => (
-                              <code key={sid} className="rounded bg-slate-200/70 px-1 py-0.5 text-[10px] font-semibold text-slate-700">
+                              <code
+                                key={sid}
+                                className="rounded bg-slate-200/70 px-1 py-0.5 text-[10px] font-semibold text-slate-700"
+                              >
                                 {studyCodeById.get(sid) ?? "?"}
                               </code>
                             ))}
@@ -436,14 +581,15 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                             <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                             <input type="hidden" name="reviewId" value={review.id} />
                             <input type="hidden" name="nodeId" value={node.id} />
-                            <Button
+                            <ConfirmButton
+                              message="Remove this item and its dependent evidence? This cannot be undone."
                               type="submit"
                               variant="ghost"
                               aria-label={`Delete category ${node.name}`}
                               className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
                             >
                               Delete
-                            </Button>
+                            </ConfirmButton>
                           </ActionForm>
                         )}
                       </li>
@@ -484,6 +630,42 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
         {/* ---------- View 3: Comparison Matrix & Guardrails ---------- */}
         {activeView === "compare" && (
           <div className="space-y-5">
+            <form className="flex flex-wrap items-center gap-3 text-sm">
+              <input type="hidden" name="view" value="compare" />
+              <input type="hidden" name="scope" value={scopeParam} />
+              <select name="rq" aria-label="Filter by question" defaultValue={textParam(sp.rq)}>
+                <option value="">All questions</option>
+                {questions.map((q) => (
+                  <option key={q.id} value={q.id}>
+                    {q.code}
+                  </option>
+                ))}
+              </select>
+              <select name="theme" aria-label="Filter by theme" defaultValue={textParam(sp.theme)}>
+                <option value="">All themes</option>
+                {taxNodes.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+              <label>
+                <input type="checkbox" name="sensitivity" value="yes" defaultChecked={sp.sensitivity === "yes"} /> Only fully
+                assessed, all applicable judgments yes
+              </label>
+              <Button type="submit">Filter comparison</Button>
+            </form>
+            <Statistics
+              rows={[
+                ...outcomes.filter((o) => studyIds.includes(o.studyId)),
+                ...extValues.flatMap((v) => {
+                  const f = extFields.find((f) => f.id === v.fieldId);
+                  return studyIds.includes(v.studyId) && v.status === "extracted" && f?.fieldType === "number_unit"
+                    ? [{ metric: f.label, value: v.value ?? "", conditionNote: v.conditionNote ?? "", unit: v.unit ?? "" }]
+                    : [];
+                }),
+              ]}
+            />
             {canContribute && (
               <Card>
                 <SynthesisApproachForm
@@ -506,13 +688,13 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
               >
                 {comparability.comparable ? (
                   <span>
-                    <strong>Comparability check (Principle #10):</strong> Tagged context columns match across the
-                    compared studies. Verify metric definitions before pooling quantitative outcomes.
+                    <strong>Comparability check (Principle #10):</strong> Tagged context columns match across the compared
+                    studies. Verify metric definitions before pooling quantitative outcomes.
                   </span>
                 ) : (
                   <div>
-                    <strong>Comparability warning (Principle #10):</strong> Compared studies differ or have missing
-                    context — do not compare headline metrics as directly equivalent without noting these conditions:
+                    <strong>Comparability warning (Principle #10):</strong> Compared studies differ or have missing context —
+                    do not compare headline metrics as directly equivalent without noting these conditions:
                     <ul className="mt-1 list-disc pl-5">
                       {comparability.warnings.map((w) => (
                         <li key={w.fieldId}>
@@ -536,7 +718,13 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                       <th className="min-w-44 px-3 py-2.5 font-semibold">Title &amp; Year</th>
                       <th className="min-w-32 px-3 py-2.5 font-semibold">Taxonomy</th>
                       {extFields.map((f) => (
-                        <th key={f.id} className={cn("min-w-32 px-3 py-2.5 font-semibold", f.isComparisonContext && "bg-amber-50/70 text-amber-900")}>
+                        <th
+                          key={f.id}
+                          className={cn(
+                            "min-w-32 px-3 py-2.5 font-semibold",
+                            f.isComparisonContext && "bg-amber-50/70 text-amber-900",
+                          )}
+                        >
                           {f.label}
                           {f.isComparisonContext && <span className="ml-1 text-[10px] font-normal">(context)</span>}
                         </th>
@@ -561,7 +749,10 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                             {tags.length > 0 ? (
                               <div className="flex flex-wrap gap-1">
                                 {tags.map((t) => (
-                                  <span key={t} className="rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-800">
+                                  <span
+                                    key={t}
+                                    className="rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-800"
+                                  >
                                     {t}
                                   </span>
                                 ))}
@@ -574,7 +765,13 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                             const cell = valueMap.get(`${st.id}:${f.id}`);
                             const text = formatExtractionCell(cell);
                             return (
-                              <td key={f.id} className={cn("px-3 py-2.5 align-top text-slate-700", f.isComparisonContext && "bg-amber-50/30")}>
+                              <td
+                                key={f.id}
+                                className={cn(
+                                  "px-3 py-2.5 align-top text-slate-700",
+                                  f.isComparisonContext && "bg-amber-50/30",
+                                )}
+                              >
                                 {text || <span className="text-slate-300">—</span>}
                               </td>
                             );
@@ -671,9 +868,27 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                           {c.label}
                         </span>
                         <div className="flex h-4 overflow-hidden rounded bg-slate-100 sm:col-span-6">
-                          {c.extracted > 0 && <div style={{ width: `${(c.extracted / total) * 100}%` }} className="bg-emerald-500" title={`Extracted: ${c.extracted}`} />}
-                          {c.nr > 0 && <div style={{ width: `${(c.nr / total) * 100}%` }} className="bg-amber-400" title={`NR: ${c.nr}`} />}
-                          {c.na > 0 && <div style={{ width: `${(c.na / total) * 100}%` }} className="bg-slate-500" title={`N/A: ${c.na}`} />}
+                          {c.extracted > 0 && (
+                            <div
+                              style={{ width: `${(c.extracted / total) * 100}%` }}
+                              className="bg-emerald-500"
+                              title={`Extracted: ${c.extracted}`}
+                            />
+                          )}
+                          {c.nr > 0 && (
+                            <div
+                              style={{ width: `${(c.nr / total) * 100}%` }}
+                              className="bg-amber-400"
+                              title={`NR: ${c.nr}`}
+                            />
+                          )}
+                          {c.na > 0 && (
+                            <div
+                              style={{ width: `${(c.na / total) * 100}%` }}
+                              className="bg-slate-500"
+                              title={`N/A: ${c.na}`}
+                            />
+                          )}
                         </div>
                         <span className="text-right text-[11px] text-slate-500 sm:col-span-2">
                           {c.extracted} ext · {c.nr} NR

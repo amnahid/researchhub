@@ -8,7 +8,7 @@
 // =============================================================
 
 import "server-only";
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, isNotNull, isNull, desc, eq, inArray, or } from "drizzle-orm";
 import { db, type DbOrTx } from "@/db";
 import {
   libraryReferences,
@@ -72,6 +72,7 @@ export async function getTenantReviewAccess(ctx: TenantContext | TenantScope, re
 export async function listViewableTenantReviews(
   ctx: TenantContext | TenantScope,
   filters?: {
+    archived?: boolean;
     phaseGroup?: "exploratory" | "protocol" | "formal" | "completed";
     phase?: ReviewPhase;
     groupId?: string;
@@ -119,6 +120,7 @@ export async function listViewableTenantReviews(
         eq(researchGroups.tenantId, scope.tenantId),
         inArray(literatureReviews.groupId, groupIds),
         filters?.groupId ? eq(literatureReviews.groupId, filters.groupId) : undefined,
+        filters?.archived ? isNotNull(literatureReviews.archivedAt) : isNull(literatureReviews.archivedAt),
         phaseFilter,
         filters?.area ? eq(literatureReviews.researchArea, filters.area) : undefined,
         filters?.q

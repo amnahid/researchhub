@@ -12,7 +12,16 @@ type Props = {
   linkedSubmission?: { id: string; title: string } | null;
   approverName: string | null;
   lockerName: string | null;
-  activeTab: "topic" | "protocol" | "searches" | "screening" | "studies" | "landscape" | "synthesis" | "manuscript";
+  activeTab:
+    | "topic"
+    | "protocol"
+    | "searches"
+    | "screening"
+    | "studies"
+    | "landscape"
+    | "synthesis"
+    | "manuscript"
+    | "manage";
 };
 
 export function ReviewHeader({
@@ -44,6 +53,7 @@ export function ReviewHeader({
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-2xl font-semibold text-slate-900">{review.title}</h1>
             <ReviewPhaseBadge phase={review.phase} />
+            {review.archivedAt && <span className="text-xs font-semibold text-amber-700">Archived</span>}
             {review.researchArea && (
               <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
                 {review.researchArea}
@@ -195,6 +205,13 @@ export function ReviewHeader({
           className={tabClass(activeTab === "manuscript")}
         >
           Manuscript &amp; Venues
+        </Link>
+        <Link
+          href={`${basePath}/reviews/${review.id}/manage`}
+          aria-current={activeTab === "manage" ? "page" : undefined}
+          className={tabClass(activeTab === "manage")}
+        >
+          Manage records
         </Link>
       </nav>
     </div>

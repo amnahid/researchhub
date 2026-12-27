@@ -6,11 +6,13 @@
 
 "use server";
 
+import { lookupDoi } from "@/lib/crossref";
 import { revalidatePath } from "next/cache";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
+  reviewScreeningVotes,
   REFERENCE_TYPES,
   REVIEW_DISCOVERY_METHODS,
   REVIEW_SEARCH_PHASES,
@@ -28,11 +30,7 @@ import type { FormState } from "@/lib/form-state";
 import { fetchOpenAlexCitations, type CitationDirection } from "@/lib/openalex";
 import { rateLimit } from "@/lib/rate-limit";
 import { requireReviewAccess } from "@/lib/review-access";
-import {
-  nextPaperCodes,
-  validateReviewReferenceLink,
-  validateReviewStudyLink,
-} from "@/lib/reviews";
+import { nextPaperCodes, validateReviewReferenceLink, validateReviewStudyLink } from "@/lib/reviews";
 import {
   MAX_IMPORT_BYTES,
   parseImportText,
@@ -117,6 +115,40 @@ export async function addReviewSearch(_prev: FormState, formData: FormData): Pro
   const parsed = SearchSchema.safeParse(raw);
   if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, values: raw };
   const d = parsed.data;
+  if (d.phase === "formal" && !review.protocolLockedAt)
+    return { message: "Lock the protocol before logging formal searches.", values: raw };
+  const automationRemoved = Number(formData.get("automationRemoved")),
+    otherRemoved = Number(formData.get("otherRemoved"));
+  const sourceType = formData.get("sourceType") === "register" ? "register" : "database";
+  if (
+    ![automationRemoved, otherRemoved].every((n) => Number.isInteger(n) && n >= 0) ||
+    d.duplicatesRemoved + automationRemoved + otherRemoved > d.recordsRetrieved
+  )
+    return { message: "Pre-screen removals cannot exceed records retrieved.", values: raw };
+  const optional = (key: string, max = 250) =>
+    String(formData.get(key) ?? "")
+      .trim()
+      .slice(0, max) || null;
+  const source = optional("searchId");
+  const edit = source && formData.get("intent") === "edit";
+  const [existing] = source
+    ? await db
+        .select()
+        .from(reviewSearches)
+        .where(
+          and(
+            eq(reviewSearches.id, source),
+            eq(reviewSearches.reviewId, review.id),
+            eq(reviewSearches.tenantId, ctx.tenant.id),
+          ),
+        )
+    : [];
+  if (source && !existing) return { message: "Search not found." };
+  if (edit && existing?.phase !== d.phase) return { message: "Use a new search to change the phase." };
+  const coverageFrom = optional("coverageFrom", 10),
+    coverageTo = optional("coverageTo", 10);
+  if (coverageFrom && coverageTo && coverageFrom > coverageTo)
+    return { message: "Coverage end must follow its start.", values: raw };
 
   let concepts: ReviewSearchConcept[] = [];
   const conceptsRaw = String(formData.get("conceptsJson") ?? "").trim();
@@ -129,7 +161,10 @@ export async function addReviewSearch(_prev: FormState, formData: FormData): Pro
           .filter((c) => c && typeof c.concept === "string" && Array.isArray(c.synonyms))
           .map((c) => ({
             concept: String(c.concept).trim().slice(0, 80),
-            synonyms: (c.synonyms as unknown[]).map((s) => String(s).trim().slice(0, 120)).filter(Boolean).slice(0, 30),
+            synonyms: (c.synonyms as unknown[])
+              .map((s) => String(s).trim().slice(0, 120))
+              .filter(Boolean)
+              .slice(0, 30),
           }))
           .filter((c) => c.concept || c.synonyms.length > 0);
       }
@@ -141,7 +176,14 @@ export async function addReviewSearch(_prev: FormState, formData: FormData): Pro
   const searchedDate = parseDateInput(d.searchedAt) ?? new Date();
 
   await db.transaction(async (tx) => {
-    await tx.insert(reviewSearches).values({
+    const fields = {
+      automationRemoved,
+      otherRemoved,
+      sourceType,
+      platform: optional("platform"),
+      pressNote: optional("pressNote", 1000),
+      coverageFrom,
+      coverageTo,
       tenantId: ctx.tenant.id,
       reviewId: review.id,
       phase: d.phase,
@@ -153,8 +195,13 @@ export async function addReviewSearch(_prev: FormState, formData: FormData): Pro
       recordsRetrieved: d.recordsRetrieved,
       duplicatesRemoved: d.duplicatesRemoved,
       pilotCheckNote: d.pilotCheckNote || null,
-      createdById: ctx.user.id,
-    });
+    };
+    if (edit && existing)
+      await tx
+        .update(reviewSearches)
+        .set(fields)
+        .where(and(eq(reviewSearches.id, existing.id), eq(reviewSearches.reviewId, review.id)));
+    else await tx.insert(reviewSearches).values({ ...fields, parentSearchId: source, createdById: ctx.user.id });
     await tx
       .update(literatureReviews)
       .set({ updatedAt: new Date() })
@@ -163,7 +210,7 @@ export async function addReviewSearch(_prev: FormState, formData: FormData): Pro
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `logged ${d.phase} search on ${d.databaseName} (${d.recordsRetrieved} records)`,
+        action: `${edit ? "edited" : "logged"} ${d.phase} search on ${d.databaseName} (${d.recordsRetrieved} records)`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
@@ -173,7 +220,7 @@ export async function addReviewSearch(_prev: FormState, formData: FormData): Pro
   });
 
   refreshAll(ctx.basePath, review.id, review.groupId);
-  return { success: `Logged ${d.databaseName} search` };
+  return { success: `${edit ? "Updated" : "Logged"} ${d.databaseName} search` };
 }
 
 export async function deleteReviewSearch(formData: FormData): Promise<FormState> {
@@ -208,7 +255,8 @@ export async function deleteReviewSearch(formData: FormData): Promise<FormState>
       .limit(1);
     if (linked) {
       return {
-        message: "Cannot delete a formal search that still has linked studies. Remove those studies first so PRISMA identification counts stay accurate.",
+        message:
+          "Cannot delete a formal search that still has linked studies. Remove those studies first so PRISMA identification counts stay accurate.",
       };
     }
   }
@@ -255,14 +303,17 @@ export type ReviewImportPreview = {
     authors: string | null;
     doi: string | null;
     duplicateReason: string | null;
+    matchedTitle?: string;
   }[];
 };
 
-const FormatSchema = z.enum(["bibtex", "ris", "csv"]);
+const FormatSchema = z.enum(["bibtex", "ris", "csv", "nbib", "wos"]);
 
 async function loadExistingReviewStudies(tenantId: string, reviewId: string) {
   return db
     .select({
+      authors: libraryReferences.authors,
+      id: reviewStudies.id,
       doi: libraryReferences.doi,
       title: libraryReferences.title,
       year: libraryReferences.year,
@@ -284,7 +335,7 @@ export async function previewReviewImport(
   const formatParsed = FormatSchema.safeParse(formatRaw);
   if (!formatParsed.success) return { error: "Choose BibTeX, RIS, or CSV format." };
   if (typeof text !== "string" || !text.trim()) return { error: "Paste or upload bibliographic records first." };
-  if (Buffer.byteLength(text, "utf8") > MAX_IMPORT_BYTES) return { error: "The file is bigger than 2 MB." };
+  if (Buffer.byteLength(text, "utf8") > MAX_IMPORT_BYTES) return { error: "The file is bigger than 4 MB." };
 
   const limit = await rateLimit("reviewImport", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
   if (!limit.ok) return { error: limit.message };
@@ -299,7 +350,8 @@ export async function previewReviewImport(
     total: plan.items.length,
     freshCount: plan.fresh.length,
     duplicateCount: plan.duplicateCount,
-    entries: plan.items.map(({ entry, duplicateReason }) => ({
+    entries: plan.items.map(({ entry, duplicateReason, matched }) => ({
+      matchedTitle: matched?.title,
       citationKey: entry.citationKey,
       title: entry.title,
       year: entry.year,
@@ -313,6 +365,8 @@ export async function previewReviewImport(
 export async function commitReviewImport(input: {
   tenantSlug: string;
   reviewId: string;
+  keep?: number[];
+  merge?: boolean;
   format: string;
   text: string;
   pool: string;
@@ -331,11 +385,13 @@ export async function commitReviewImport(input: {
   if (!formatParsed.success || !poolParsed.success || !methodParsed.success) {
     return { error: "Invalid import options." };
   }
+  if (poolParsed.data === "formal" && !review.protocolLockedAt)
+    return { error: "Lock the protocol before importing formal studies." };
   if (typeof input.text !== "string" || !input.text.trim()) {
     return { error: "Paste or upload bibliographic records first." };
   }
   if (Buffer.byteLength(input.text, "utf8") > MAX_IMPORT_BYTES) {
-    return { error: "The file is bigger than 2 MB." };
+    return { error: "The file is bigger than 4 MB." };
   }
 
   const limit = await rateLimit("reviewImport", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
@@ -363,7 +419,7 @@ export async function commitReviewImport(input: {
   if (!parsed.ok) return { error: parsed.error };
 
   const existingStudies = await loadExistingReviewStudies(ctx.tenant.id, review.id);
-  const plan = planStudyDeduplication(parsed.entries, existingStudies);
+  const plan = planStudyDeduplication(parsed.entries, existingStudies, new Set(Array.isArray(input.keep) ? input.keep : []));
   const fresh: ImportedRecord[] = plan.fresh;
 
   // Ensure at least one overlapping type checkbox stays true
@@ -372,6 +428,35 @@ export async function commitReviewImport(input: {
   const isPrimary = !!input.isPrimary || (!isReview && !isFoundational);
 
   const insertedCount = await db.transaction(async (tx) => {
+    if (input.merge === true)
+      for (const { entry, matched, duplicateReason } of plan.items) {
+        if (!duplicateReason || !matched?.id) continue;
+        const [study] = await tx
+          .select()
+          .from(reviewStudies)
+          .where(
+            and(
+              eq(reviewStudies.id, matched.id),
+              eq(reviewStudies.tenantId, ctx.tenant.id),
+              eq(reviewStudies.reviewId, review.id),
+            ),
+          );
+        if (!study) continue;
+        if (!study.abstract && entry.abstract)
+          await tx.update(reviewStudies).set({ abstract: entry.abstract }).where(eq(reviewStudies.id, study.id));
+        if (!matched.doi && entry.doi && access.canManage)
+          await tx
+            .update(libraryReferences)
+            .set({ doi: entry.doi })
+            .where(
+              and(
+                eq(libraryReferences.id, study.referenceId),
+                eq(libraryReferences.groupId, review.groupId),
+                eq(libraryReferences.tenantId, ctx.tenant.id),
+                sql`${libraryReferences.doi} is null`,
+              ),
+            );
+      }
     const groupRefs = await tx
       .select({ id: libraryReferences.id, key: libraryReferences.citationKey, doi: libraryReferences.doi })
       .from(libraryReferences)
@@ -448,12 +533,7 @@ export async function commitReviewImport(input: {
       added++;
     }
 
-    if (
-      validSearchId &&
-      validSearchPhase === "formal" &&
-      poolParsed.data === "formal" &&
-      methodParsed.data === "database"
-    ) {
+    if (validSearchId && validSearchPhase === "formal" && poolParsed.data === "formal" && methodParsed.data === "database") {
       const [{ linkedCount }] = await tx
         .select({ linkedCount: sql<number>`count(*)` })
         .from(reviewStudies)
@@ -469,7 +549,7 @@ export async function commitReviewImport(input: {
         .update(reviewSearches)
         .set({
           duplicatesRemoved: sql`${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount}`,
-          recordsRetrieved: sql`case when ${reviewSearches.recordsRetrieved} < (${Number(linkedCount)} + ${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount}) then (${Number(linkedCount)} + ${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount}) else ${reviewSearches.recordsRetrieved} end`,
+          recordsRetrieved: sql`case when ${reviewSearches.recordsRetrieved} < (${Number(linkedCount)} + ${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount} + ${reviewSearches.automationRemoved} + ${reviewSearches.otherRemoved}) then (${Number(linkedCount)} + ${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount} + ${reviewSearches.automationRemoved} + ${reviewSearches.otherRemoved}) else ${reviewSearches.recordsRetrieved} end`,
         })
         .where(
           and(
@@ -514,44 +594,52 @@ export async function commitReviewImport(input: {
 export async function addStudyFromLibrary(_prev: FormState, formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
-  const referenceId = String(formData.get("referenceId") ?? "").slice(0, 100);
+  const referenceIds = [...new Set(formData.getAll("referenceId").map(String))];
+  if (referenceIds.length > 50) return { message: "Select up to 50 references at once." };
+  const referenceId = referenceIds[0];
   const poolParsed = z.enum(REVIEW_STUDY_POOLS).safeParse(String(formData.get("pool") ?? "formal"));
   const methodParsed = z.enum(REVIEW_DISCOVERY_METHODS).safeParse(String(formData.get("discoveryMethod") ?? "manual"));
   if (!referenceId || !poolParsed.success || !methodParsed.success) {
     return { message: "Choose a valid reference, pool, and discovery method." };
   }
 
-  const validRef = await validateReviewReferenceLink(ctx.tenant.id, review.groupId, referenceId);
-  if (!validRef) {
-    return denyAccess(ctx.user, "link cross-group or cross-tenant reference to review", ctx.tenant.id);
+  if (poolParsed.data === "formal" && !review.protocolLockedAt)
+    return { message: "Lock the protocol before adding formal studies." };
+  for (const referenceId of referenceIds) {
+    const validRef = await validateReviewReferenceLink(ctx.tenant.id, review.groupId, referenceId);
+    if (!validRef) {
+      return denyAccess(ctx.user, "link cross-group or cross-tenant reference to review", ctx.tenant.id);
+    }
+
+    const [dup] = await db
+      .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+      .from(reviewStudies)
+      .where(and(eq(reviewStudies.reviewId, review.id), eq(reviewStudies.referenceId, referenceId)));
+    if (dup) return { message: `That reference is already in this review (${dup.paperCode}).` };
   }
-
-  const [dup] = await db
-    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
-    .from(reviewStudies)
-    .where(and(eq(reviewStudies.reviewId, review.id), eq(reviewStudies.referenceId, referenceId)));
-  if (dup) return { message: `That reference is already in this review (${dup.paperCode}).` };
-
   const isReview = formData.get("isReview") === "on";
   const isFoundational = formData.get("isFoundational") === "on";
   const isPrimary = formData.get("isPrimary") === "on" || (!isReview && !isFoundational);
 
   const code = await db.transaction(async (tx) => {
-    const [paperCode] = await nextPaperCodes(review.id, 1, tx);
-    await tx.insert(reviewStudies).values({
-      tenantId: ctx.tenant.id,
-      reviewId: review.id,
-      referenceId,
-      paperCode,
-      pool: poolParsed.data,
-      discoveryMethod: methodParsed.data,
-      isReview,
-      isFoundational,
-      isPrimary,
-      readingStatus: poolParsed.data === "exploratory" ? "background_only" : "not_screened",
-      finalDecision: poolParsed.data === "exploratory" ? "background_only" : "pending",
-      addedById: ctx.user.id,
-    });
+    const codes = await nextPaperCodes(review.id, referenceIds.length, tx);
+    for (const [index, referenceId] of referenceIds.entries()) {
+      const paperCode = codes[index];
+      await tx.insert(reviewStudies).values({
+        tenantId: ctx.tenant.id,
+        reviewId: review.id,
+        referenceId,
+        paperCode,
+        pool: poolParsed.data,
+        discoveryMethod: methodParsed.data,
+        isReview,
+        isFoundational,
+        isPrimary,
+        readingStatus: poolParsed.data === "exploratory" ? "background_only" : "not_screened",
+        finalDecision: poolParsed.data === "exploratory" ? "background_only" : "pending",
+        addedById: ctx.user.id,
+      });
+    }
     await tx
       .update(literatureReviews)
       .set({ updatedAt: new Date() })
@@ -560,14 +648,14 @@ export async function addStudyFromLibrary(_prev: FormState, formData: FormData):
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `added study ${paperCode} from group library`,
+        action: `added studies ${codes.join(", ")} from group library`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
       },
       tx,
     );
-    return paperCode;
+    return codes.join(", ");
   });
 
   refreshAll(ctx.basePath, review.id, review.groupId);
@@ -579,17 +667,14 @@ export async function addStudyFromLibrary(_prev: FormState, formData: FormData):
 export async function promoteExploratoryToFormal(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
+  if (!review.protocolLockedAt) return { message: "Lock the protocol before promoting studies." };
   const studyId = String(formData.get("studyId") ?? "");
 
   const [study] = await db
     .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode, pool: reviewStudies.pool })
     .from(reviewStudies)
     .where(
-      and(
-        eq(reviewStudies.id, studyId),
-        eq(reviewStudies.reviewId, review.id),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-      ),
+      and(eq(reviewStudies.id, studyId), eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id)),
     );
   if (!study) return { message: "Study not found." };
   if (study.pool === "formal") return { message: "Study is already in the formal pool." };
@@ -646,13 +731,18 @@ export async function updateStudyCategories(formData: FormData): Promise<FormSta
 
   await db
     .update(reviewStudies)
-    .set({ isReview, isFoundational, isPrimary, updatedAt: new Date() })
+    .set({
+      isReview,
+      isFoundational,
+      isPrimary,
+      reportGroup:
+        String(formData.get("reportGroup") ?? "")
+          .trim()
+          .slice(0, 80) || null,
+      updatedAt: new Date(),
+    })
     .where(
-      and(
-        eq(reviewStudies.id, studyId),
-        eq(reviewStudies.reviewId, review.id),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-      ),
+      and(eq(reviewStudies.id, studyId), eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id)),
     );
 
   refreshAll(ctx.basePath, review.id, review.groupId);
@@ -668,11 +758,7 @@ export async function removeStudy(formData: FormData): Promise<FormState> {
     .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode, pdfFilePath: reviewStudies.pdfFilePath })
     .from(reviewStudies)
     .where(
-      and(
-        eq(reviewStudies.id, studyId),
-        eq(reviewStudies.reviewId, review.id),
-        eq(reviewStudies.tenantId, ctx.tenant.id),
-      ),
+      and(eq(reviewStudies.id, studyId), eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id)),
     );
   if (!study) return { message: "Study not found." };
 
@@ -716,6 +802,8 @@ export type OpenAlexPreviewState =
       direction?: CitationDirection;
       seedStudyId?: string;
       seedDoi?: string;
+      page?: number;
+      total?: number;
       items?: (ImportedRecord & { duplicateReason: string | null })[];
     }
   | undefined;
@@ -751,7 +839,9 @@ export async function discoverOpenAlexCitations(
     validatedSeedId = seedStudyId;
   }
 
-  const found = await fetchOpenAlexCitations(targetDoi, direction, 15);
+  const page = Math.max(1, Math.min(666, Math.floor(Number(formData.get("page"))) || 1));
+  const newest = formData.get("sort") === "newest";
+  const found = await fetchOpenAlexCitations(targetDoi, direction, 15, page, newest);
   if (!found.ok) return { message: found.error };
 
   const existing = await db
@@ -764,11 +854,21 @@ export async function discoverOpenAlexCitations(
     .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
     .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)));
 
+  await logActivity({
+    tenantId: ctx.tenant.id,
+    actorId: ctx.user.id,
+    entityType: "review",
+    entityId: review.id,
+    groupId: review.groupId,
+    action: `searched OpenAlex ${direction} citations for ${found.doi}, page ${page}, ${newest ? "newest" : "most cited"}, ${found.total} results`,
+  });
   const dedup = planStudyDeduplication(found.records, existing);
   return {
     direction,
     seedStudyId: validatedSeedId,
     seedDoi: found.doi,
+    page,
+    total: found.total,
     items: dedup.items.map((item) => ({
       ...item.entry,
       duplicateReason: item.duplicateReason,
@@ -790,6 +890,7 @@ export async function importOpenAlexCitations(_prev: FormState, formData: FormDa
   const direction: CitationDirection =
     String(formData.get("direction") ?? "backward") === "forward" ? "forward" : "backward";
   const pool = String(formData.get("pool") ?? "formal") === "exploratory" ? "exploratory" : "formal";
+  if (pool === "formal" && !review.protocolLockedAt) return { message: "Lock the protocol before formal import." };
   const rawSeedId = String(formData.get("seedStudyId") ?? "").trim();
   let seededFromStudyId: string | null = null;
   if (rawSeedId) {
@@ -830,7 +931,8 @@ export async function importOpenAlexCitations(_prev: FormState, formData: FormDa
       const safeDoi = normalizeDoi(item.doi);
       const rawUrl = item.url?.trim() ?? "";
       const safeUrl = /^https?:\/\/\S+$/i.test(rawUrl) ? rawUrl : safeDoi ? `https://doi.org/${safeDoi}` : null;
-      const citationKey = cleanCitationKey(item.citationKey ?? "") || makeCitationKey(item.authors ?? null, item.year ?? null, item.title);
+      const citationKey =
+        cleanCitationKey(item.citationKey ?? "") || makeCitationKey(item.authors ?? null, item.year ?? null, item.title);
       const rec: ImportedRecord = {
         citationKey,
         entryType,
@@ -901,10 +1003,7 @@ export async function importOpenAlexCitations(_prev: FormState, formData: FormDa
       let refId = normDoi ? refByDoi.get(normDoi.toLowerCase()) : undefined;
 
       if (!refId) {
-        const key = allocateLocalKey(
-          takenKeys,
-          rec.citationKey || makeCitationKey(rec.authors, rec.year, rec.title),
-        );
+        const key = allocateLocalKey(takenKeys, rec.citationKey || makeCitationKey(rec.authors, rec.year, rec.title));
         const bibtexRaw = toBibtexFile([{ ...rec, citationKey: key, doi: normDoi }]).slice(0, 20_000);
         const [newRef] = await tx
           .insert(libraryReferences)
@@ -977,4 +1076,72 @@ export async function importOpenAlexCitations(_prev: FormState, formData: FormDa
         ? `Imported ${importedCount} citation${importedCount === 1 ? "" : "s"} via OpenAlex.`
         : "All selected citations were already in this review.",
   };
+}
+
+export async function editSearch(fd: FormData): Promise<FormState> {
+  const result = await addReviewSearch(undefined, fd);
+  if (result?.errors) return { message: Object.values(result.errors).flat().join(" ") };
+  return result;
+}
+export async function findDoi(tenantSlug: string, reviewId: string, doi: string) {
+  const { ctx } = await loadReview(tenantSlug, reviewId);
+  const limit = await rateLimit("doiLookup", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
+  if (!limit.ok) return { error: limit.message };
+  const res = await lookupDoi(doi);
+  if (!res.ok) return { error: res.error };
+  return { text: toBibtexFile([res.result]) };
+}
+
+export async function changePool(fd: FormData): Promise<FormState> {
+  const {
+    ctx,
+    access: { review },
+  } = await requireReviewAccess(fd, { requireManager: true });
+  const ids = new Set(fd.getAll("poolStudy").map(String));
+  if (!ids.size || ids.size > 50) return { message: "Select 1–50 studies." };
+  const formal = fd.get("targetPool") === "formal";
+  if (formal && !review.protocolLockedAt) return { message: "Lock the protocol before promotion." };
+  const count = await db.transaction(async (tx) => {
+    let changed = 0;
+    for (const id of ids) {
+      const guard = and(
+        eq(reviewStudies.id, id),
+        eq(reviewStudies.reviewId, review.id),
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+        eq(reviewStudies.pool, formal ? "exploratory" : "formal"),
+        eq(reviewStudies.screeningStage, "title_abstract"),
+        eq(reviewStudies.finalDecision, formal ? "background_only" : "pending"),
+      );
+      const [vote] = await tx
+        .select({ id: reviewScreeningVotes.id })
+        .from(reviewScreeningVotes)
+        .where(and(eq(reviewScreeningVotes.studyId, id), eq(reviewScreeningVotes.reviewId, review.id)))
+        .limit(1);
+      if (vote) continue;
+      const rows = await tx
+        .update(reviewStudies)
+        .set({
+          pool: formal ? "formal" : "exploratory",
+          finalDecision: formal ? "pending" : "background_only",
+          readingStatus: formal ? "not_screened" : "background_only",
+        })
+        .where(guard)
+        .returning({ id: reviewStudies.id });
+      changed += rows.length;
+    }
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+        action: `moved ${changed} studies to the ${formal ? "formal" : "exploratory"} pool`,
+      },
+      tx,
+    );
+    return changed;
+  });
+  refreshAll(ctx.basePath, review.id, review.groupId);
+  return { success: `Moved ${count} of ${ids.size} studies. Screened or unchanged studies were skipped.` };
 }

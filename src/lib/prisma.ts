@@ -14,6 +14,13 @@ export const DATABASE_PRESETS = [
   "ACM Digital Library",
   "Google Scholar",
   "PubMed",
+  "ClinicalTrials.gov",
+  "Cochrane CENTRAL",
+  "Embase",
+  "arXiv",
+  "bioRxiv",
+  "medRxiv",
+  "DBLP",
   "Other",
 ] as const;
 
@@ -75,36 +82,139 @@ export function externalSearchLinks(query: string) {
   ];
 }
 
-// ---------------- OFFICIAL PRISMA 2020 CHECKLIST (27 ITEMS) ----------------
+// ---------------- PRISMA 2020 CHECKLIST (27 ITEMS, 42 SUBITEMS) ----------------
 
 export const PRISMA_2020_ITEMS: readonly { key: string; section: string; label: string }[] = [
   { key: "prisma_1", section: "Title", label: "1. Identify the report as a systematic review." },
   { key: "prisma_2", section: "Abstract", label: "2. Provide a structured abstract following PRISMA 2020 for Abstracts." },
-  { key: "prisma_3", section: "Introduction", label: "3. Describe the rationale for the review in the context of existing knowledge." },
-  { key: "prisma_4", section: "Introduction", label: "4. Provide an explicit statement of the objective(s) or question(s) addressed." },
-  { key: "prisma_5", section: "Methods", label: "5. Specify inclusion and exclusion criteria and how studies were grouped for synthesis." },
-  { key: "prisma_6", section: "Methods", label: "6. Specify all databases, registers, websites, and other sources searched, with dates." },
-  { key: "prisma_7", section: "Methods", label: "7. Present full search strategies for all databases, registers, and websites, including filters." },
-  { key: "prisma_8", section: "Methods", label: "8. Specify the methods used to decide whether a study met inclusion criteria (reviewers, blinding)." },
-  { key: "prisma_9", section: "Methods", label: "9. Specify the methods used to collect data from reports and any tools or reviewers involved." },
-  { key: "prisma_10", section: "Methods", label: "10. List and define all outcomes and other variables for which data were sought." },
-  { key: "prisma_11", section: "Methods", label: "11. Specify the methods used to assess risk of bias or study quality in included studies." },
-  { key: "prisma_12", section: "Methods", label: "12. Specify effect measures or comparison metrics used in the synthesis." },
-  { key: "prisma_13", section: "Methods", label: "13. Describe processes used to synthesize results (taxonomy, narrative, or meta-analysis)." },
-  { key: "prisma_14", section: "Methods", label: "14. Describe methods used to assess reporting bias due to missing results." },
-  { key: "prisma_15", section: "Methods", label: "15. Describe methods used to assess certainty or strength in the body of evidence." },
-  { key: "prisma_16", section: "Results", label: "16. Describe results of the search and selection process (PRISMA flow diagram & excluded reports)." },
+  {
+    key: "prisma_3",
+    section: "Introduction",
+    label: "3. Describe the rationale for the review in the context of existing knowledge.",
+  },
+  {
+    key: "prisma_4",
+    section: "Introduction",
+    label: "4. Provide an explicit statement of the objective(s) or question(s) addressed.",
+  },
+  {
+    key: "prisma_5",
+    section: "Methods",
+    label: "5. Specify inclusion and exclusion criteria and how studies were grouped for synthesis.",
+  },
+  {
+    key: "prisma_6",
+    section: "Methods",
+    label: "6. Specify all databases, registers, websites, and other sources searched, with dates.",
+  },
+  {
+    key: "prisma_7",
+    section: "Methods",
+    label: "7. Present full search strategies for all databases, registers, and websites, including filters.",
+  },
+  {
+    key: "prisma_8",
+    section: "Methods",
+    label: "8. Specify the methods used to decide whether a study met inclusion criteria (reviewers, blinding).",
+  },
+  {
+    key: "prisma_9",
+    section: "Methods",
+    label: "9. Specify the methods used to collect data from reports and any tools or reviewers involved.",
+  },
+  { key: "prisma_10", section: "Methods", label: "10a. Define outcomes and explain how results were selected." },
+  {
+    key: "prisma_10b",
+    section: "Methods",
+    label: "10b. Define other variables and assumptions about missing or unclear data.",
+  },
+  {
+    key: "prisma_11",
+    section: "Methods",
+    label: "11. Specify the methods used to assess risk of bias or study quality in included studies.",
+  },
+  {
+    key: "prisma_12",
+    section: "Methods",
+    label: "12. Specify effect measures or comparison metrics used in the synthesis.",
+  },
+  { key: "prisma_13", section: "Methods", label: "13a. Explain how eligibility for each synthesis was decided." },
+  { key: "prisma_13b", section: "Methods", label: "13b. Describe data conversions and handling of missing statistics." },
+  { key: "prisma_13c", section: "Methods", label: "13c. Describe tabulation and visual display methods." },
+  { key: "prisma_13d", section: "Methods", label: "13d. Justify synthesis methods, models and tools." },
+  { key: "prisma_13e", section: "Methods", label: "13e. Describe investigations of heterogeneity." },
+  { key: "prisma_13f", section: "Methods", label: "13f. Describe sensitivity analyses." },
+  {
+    key: "prisma_14",
+    section: "Methods",
+    label: "14. Describe methods used to assess reporting bias due to missing results.",
+  },
+  {
+    key: "prisma_15",
+    section: "Methods",
+    label: "15. Describe methods used to assess certainty or strength in the body of evidence.",
+  },
+  {
+    key: "prisma_16",
+    section: "Results",
+    label: "16a. Show the search and selection flow, including record and report counts.",
+  },
+  {
+    key: "prisma_16b",
+    section: "Results",
+    label: "16b. Cite seemingly eligible reports excluded after assessment and explain why.",
+  },
   { key: "prisma_17", section: "Results", label: "17. Cite each included study and present its key characteristics." },
-  { key: "prisma_18", section: "Results", label: "18. Present assessments of risk of bias or study quality for each included study." },
-  { key: "prisma_19", section: "Results", label: "19. Present results of individual studies (with metrics, units, and experimental context)." },
-  { key: "prisma_20", section: "Results", label: "20. Present results of each synthesis, including heterogeneity and sensitivity findings." },
-  { key: "prisma_21", section: "Results", label: "21. Present assessments of risk of bias due to missing results for each synthesis." },
-  { key: "prisma_22", section: "Results", label: "22. Present assessments of certainty or confidence in the body of evidence." },
-  { key: "prisma_23", section: "Discussion", label: "23. Provide general interpretation, limitations of evidence and review process, and implications." },
-  { key: "prisma_24", section: "Other information", label: "24. Provide registration info and protocol access, and describe/explain any protocol amendments." },
-  { key: "prisma_25", section: "Other information", label: "25. Describe sources of financial or non-financial support and the role of funders." },
+  {
+    key: "prisma_18",
+    section: "Results",
+    label: "18. Present assessments of risk of bias or study quality for each included study.",
+  },
+  {
+    key: "prisma_19",
+    section: "Results",
+    label: "19. Present results of individual studies (with metrics, units, and experimental context).",
+  },
+  { key: "prisma_20", section: "Results", label: "20a. Summarize study characteristics and risk of bias by synthesis." },
+  {
+    key: "prisma_20b",
+    section: "Results",
+    label: "20b. Report pooled estimates, uncertainty, direction of effects and heterogeneity.",
+  },
+  { key: "prisma_20c", section: "Results", label: "20c. Report investigations of causes of heterogeneity." },
+  { key: "prisma_20d", section: "Results", label: "20d. Report sensitivity analysis results." },
+  {
+    key: "prisma_21",
+    section: "Results",
+    label: "21. Present assessments of risk of bias due to missing results for each synthesis.",
+  },
+  {
+    key: "prisma_22",
+    section: "Results",
+    label: "22. Present assessments of certainty or confidence in the body of evidence.",
+  },
+  { key: "prisma_23", section: "Discussion", label: "23a. Interpret findings in context." },
+  { key: "prisma_23b", section: "Discussion", label: "23b. Discuss limitations of included evidence." },
+  { key: "prisma_23c", section: "Discussion", label: "23c. Discuss limitations of the review process." },
+  { key: "prisma_23d", section: "Discussion", label: "23d. Explain implications for practice, policy and future research." },
+  {
+    key: "prisma_24",
+    section: "Other information",
+    label: "24a. Provide a registry and registration number or explain non-registration.",
+  },
+  { key: "prisma_24b", section: "Other information", label: "24b. Give protocol access details or explain its absence." },
+  { key: "prisma_24c", section: "Other information", label: "24c. Explain protocol or registration amendments." },
+  {
+    key: "prisma_25",
+    section: "Other information",
+    label: "25. Describe sources of financial or non-financial support and the role of funders.",
+  },
   { key: "prisma_26", section: "Other information", label: "26. Declare any competing interests of the review authors." },
-  { key: "prisma_27", section: "Other information", label: "27. Report availability of extracted data, search records, and analysis code." },
+  {
+    key: "prisma_27",
+    section: "Other information",
+    label: "27. Report availability of extracted data, search records, and analysis code.",
+  },
 ];
 
 export function prismaChecklistRows(reviewId: string) {
@@ -121,12 +231,16 @@ export function prismaChecklistRows(reviewId: string) {
 // ---------------- PRISMA 2020 FLOW COUNTS ----------------
 
 export type PrismaSearchInput = {
+  sourceType?: string | null;
+  automationRemoved?: number;
+  otherRemoved?: number;
   phase: "exploratory" | "formal";
   recordsRetrieved: number;
   duplicatesRemoved: number;
 };
 
 export type PrismaStudyInput = {
+  reportGroup?: string | null;
   pool: "exploratory" | "formal";
   discoveryMethod: "database" | "backward_citation" | "forward_citation" | "related" | "manual";
   screeningStage: "title_abstract" | "full_text";
@@ -139,6 +253,11 @@ export type PrismaStudyInput = {
 export type ExclusionBreakdownItem = { label: string; count: number };
 
 export type PrismaCounts = {
+  automationRemoved: number;
+  otherRemoved: number;
+  registerCount: number;
+  citationCount: number;
+  manualCount: number;
   dbRecordsIdentified: number;
   dbDuplicatesRemoved: number;
   dbRecordsScreened: number;
@@ -212,7 +331,12 @@ export function computePrismaCounts(
 
   const searchRetrievedSum = formalSearches.reduce((sum, s) => sum + Math.max(0, s.recordsRetrieved), 0);
   const dbDuplicatesRemoved = formalSearches.reduce((sum, s) => sum + Math.max(0, s.duplicatesRemoved), 0);
-  const dbRecordsIdentified = searchRetrievedSum > 0 ? searchRetrievedSum : dbStudies.length + dbDuplicatesRemoved;
+  const automationRemoved = formalSearches.reduce((sum, s) => sum + (s.automationRemoved ?? 0), 0);
+  const otherRemoved = formalSearches.reduce((sum, s) => sum + (s.otherRemoved ?? 0), 0);
+  const dbRecordsIdentified = Math.max(
+    searchRetrievedSum,
+    dbStudies.length + dbDuplicatesRemoved + automationRemoved + otherRemoved,
+  );
   const dbRecordsScreened = dbStudies.length;
   const dbExcludedTA = dbStudies.filter((s) => s.finalDecision === "excluded_ta").length;
   const dbSoughtList = dbStudies.filter(isReportSought);
@@ -236,12 +360,19 @@ export function computePrismaCounts(
   const otherIncluded = otherStudies.filter((s) => s.finalDecision === "included").length;
 
   const backgroundOnlyCount = formalStudies.filter((s) => s.finalDecision === "background_only").length;
-  const pendingTACount = formalStudies.filter((s) => s.finalDecision === "pending" && s.screeningStage === "title_abstract").length;
+  const pendingTACount = formalStudies.filter(
+    (s) => s.finalDecision === "pending" && s.screeningStage === "title_abstract",
+  ).length;
   const pendingFTCount = formalStudies.filter(
     (s) => s.finalDecision === "pending" && s.screeningStage === "full_text" && s.fullTextStatus !== "not_retrieved",
   ).length;
 
   return {
+    registerCount: formalSearches.filter((s) => s.sourceType === "register").reduce((sum, s) => sum + s.recordsRetrieved, 0),
+    citationCount: otherStudies.filter((s) => s.discoveryMethod.endsWith("_citation")).length,
+    manualCount: otherStudies.filter((s) => s.discoveryMethod === "manual").length,
+    automationRemoved,
+    otherRemoved,
     dbRecordsIdentified,
     dbDuplicatesRemoved,
     dbRecordsScreened,
@@ -260,7 +391,7 @@ export function computePrismaCounts(
     otherExcludedFT: otherExcludedFTList.length,
     otherExclusionReasons: groupExclusionReasons(otherExcludedFTList, criteriaById),
     otherIncluded,
-    totalIncluded: dbIncluded + otherIncluded,
+    totalIncluded: new Set(formalStudies.filter((s) => s.finalDecision === "included").map((s) => s.reportGroup || s)).size,
     exploratoryCount,
     backgroundOnlyCount,
     pendingTACount,
@@ -272,9 +403,10 @@ export function computePrismaCounts(
 
 export type VoteChoice = "include" | "exclude" | "maybe";
 
-export function evaluateDualBlindStage(
-  votes: { reviewerId: string; vote: VoteChoice }[],
-): { status: "awaiting_votes" | "awaiting_second" | "agreed_include" | "agreed_exclude" | "conflict"; voterIds: string[] } {
+export function evaluateDualBlindStage(votes: { reviewerId: string; vote: VoteChoice }[]): {
+  status: "awaiting_votes" | "awaiting_second" | "agreed_include" | "agreed_exclude" | "conflict";
+  voterIds: string[];
+} {
   const byReviewer = new Map<string, VoteChoice>();
   for (const v of votes) byReviewer.set(v.reviewerId, v.vote);
   const voterIds = [...byReviewer.keys()];
@@ -299,9 +431,12 @@ function kappaLabel(kappa: number): string {
   return "Almost perfect";
 }
 
-export function computeCohensKappa(
-  pairs: { a: VoteChoice; b: VoteChoice }[],
-): { n: number; observedAgreement: number | null; kappa: number | null; label: string } {
+export function computeCohensKappa(pairs: { a: VoteChoice; b: VoteChoice }[]): {
+  n: number;
+  observedAgreement: number | null;
+  kappa: number | null;
+  label: string;
+} {
   const n = pairs.length;
   if (n === 0) return { n: 0, observedAgreement: null, kappa: null, label: "No dual-screened pairs yet" };
 
@@ -336,9 +471,7 @@ export type StageIrrResult = {
  * - Uses canonical reviewer-ordered Cohen's κ when exactly 2 distinct reviewers participated.
  * - Uses generalized Fleiss' κ (supporting varying raters per study) when ≥3 distinct reviewers participated.
  */
-export function computeReviewerStageIrr(
-  votes: { studyId: string; reviewerId: string; vote: VoteChoice }[],
-): StageIrrResult {
+export function computeReviewerStageIrr(votes: { studyId: string; reviewerId: string; vote: VoteChoice }[]): StageIrrResult {
   const byStudy = new Map<string, Map<string, VoteChoice>>();
   for (const v of votes) {
     let m = byStudy.get(v.studyId);
@@ -357,9 +490,7 @@ export function computeReviewerStageIrr(
   const allReviewers = [...new Set(multiVoted.flatMap((m) => [...m.keys()]))].sort();
   if (allReviewers.length === 2) {
     const [r1, r2] = allReviewers;
-    const pairs = multiVoted
-      .filter((m) => m.has(r1) && m.has(r2))
-      .map((m) => ({ a: m.get(r1)!, b: m.get(r2)! }));
+    const pairs = multiVoted.filter((m) => m.has(r1) && m.has(r2)).map((m) => ({ a: m.get(r1)!, b: m.get(r2)! }));
     return { ...computeCohensKappa(pairs), method: "cohen" };
   }
 
@@ -485,18 +616,18 @@ export function renderPrismaSvg(counts: PrismaCounts): string {
   <text x="32" y="550" text-anchor="middle" transform="rotate(-90 32 550)" font-family="system-ui, sans-serif" font-size="11" font-weight="600" fill="#1e40af">Included</text>
 
   <!-- Database arm -->
-  ${svgBox(65, 92, 230, 86, ["Records identified from databases", `n = ${counts.dbRecordsIdentified}`])}
-  ${svgBox(325, 92, 230, 86, ["Records removed before screening:", `Duplicate records (n = ${counts.dbDuplicatesRemoved})`])}
+  ${svgBox(65, 92, 230, 86, ["Records identified", `Databases n = ${counts.dbRecordsIdentified - counts.registerCount}`, `Registers n = ${counts.registerCount}`])}
+  ${svgBox(325, 92, 230, 86, ["Records removed before screening:", `Duplicate records (n = ${counts.dbDuplicatesRemoved})`, `Automation n = ${counts.automationRemoved}`, `Other reasons n = ${counts.otherRemoved}`])}
   ${svgBox(65, 210, 230, 68, ["Records screened", `n = ${counts.dbRecordsScreened}`])}
   ${svgBox(325, 210, 230, 68, ["Records excluded (T/A)", `n = ${counts.dbExcludedTA}`])}
   ${svgBox(65, 304, 230, 64, ["Reports sought for retrieval", `n = ${counts.dbReportsSought}`])}
   ${svgBox(325, 304, 230, 64, ["Reports not retrieved", `n = ${counts.dbReportsNotRetrieved}`])}
   ${svgBox(65, 394, 230, 86, ["Reports assessed for eligibility", `n = ${counts.dbReportsAssessed}`])}
   ${svgBox(325, 394, 230, 86, [`Reports excluded (n = ${counts.dbExcludedFT}):`, ...dbReasons])}
-  ${svgBox(65, 508, 230, 84, ["Studies included in review", `Total n = ${counts.totalIncluded}`, `Databases n = ${counts.dbIncluded} · Other n = ${counts.otherIncluded}`], "#ecfdf5", "#059669")}
+  ${svgBox(65, 508, 230, 84, ["Studies included in review", `Total n = ${counts.totalIncluded}`, `Reports n = ${counts.dbIncluded + counts.otherIncluded}`, `Databases n = ${counts.dbIncluded} · Other n = ${counts.otherIncluded}`], "#ecfdf5", "#059669")}
 
   <!-- Other methods arm -->
-  ${svgBox(575, 92, 155, 86, ["Records identified", "citation / manual", `n = ${counts.otherRecordsIdentified}`])}
+  ${svgBox(575, 92, 155, 86, ["Records identified", `Citations n = ${counts.citationCount}`, `Manual n = ${counts.manualCount}`, `Related n = ${counts.otherRecordsIdentified - counts.manualCount - counts.citationCount}`])}
   ${svgBox(575, 304, 155, 64, ["Reports sought", `n = ${counts.otherReportsSought}`])}
   ${svgBox(745, 304, 155, 64, ["Not retrieved", `n = ${counts.otherReportsNotRetrieved}`])}
   ${svgBox(575, 394, 155, 86, ["Reports assessed", `n = ${counts.otherReportsAssessed}`])}

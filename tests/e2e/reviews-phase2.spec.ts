@@ -1,3 +1,4 @@
+import {lockTestProtocol} from "./helpers";
 // =============================================================
 // SYSTEMATIC LITERATURE REVIEWS (Phase 2) — E2E tests
 // Covers search log, RIS batch import & deduplication, exploratory
@@ -11,6 +12,7 @@ import { expect, login, resetDb, tApi, tPath, test } from "./helpers";
 test.describe("Systematic literature reviews (Phase 2)", () => {
   test.beforeEach(async () => {
     await resetDb();
+    await lockTestProtocol("review-uav-vio");
   });
 
   test("logs database search, previews & imports RIS with dedup, and promotes exploratory study", async ({ page }) => {
@@ -85,6 +87,7 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
     await page.getByRole("button", { name: "Add EC" }).click();
     await expect(page.getByText("No quantitative metrics reported.")).toBeVisible();
 
+    await lockTestProtocol(reviewId);
     // Import 2 studies
     await page.goto(tPath(`/reviews/${reviewId}/searches`));
     const ris = [

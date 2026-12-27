@@ -7,7 +7,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { and, asc, count, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, count, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -26,6 +26,7 @@ import {
   reviewProtocolChanges,
   reviewQuestions,
   reviewStudies,
+  reviewScreeningVotes,
   tasks,
   tenantMemberships,
   users,
@@ -51,6 +52,22 @@ function refreshReview(basePath: string, reviewId: string, groupId?: string) {
   revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
   revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
   if (groupId) revalidatePath(`${basePath}/groups/${groupId}`);
+}
+
+function amendmentDiff(before: Record<string, unknown>, after: Record<string, unknown>, prefix = ""): string {
+  return (
+    Object.entries(after)
+      .flatMap(([key, next]) => {
+        const old = before[key];
+        if (key === "updatedAt" || JSON.stringify(old ?? "") === JSON.stringify(next ?? "")) return [];
+        if (key === "frameworkData")
+          return amendmentDiff(old as Record<string, unknown>, next as Record<string, unknown>, "Framework · ");
+        const show = (v: unknown) => (Array.isArray(v) ? v.join(", ") : String(v || "—"));
+        return [prefix + key + " · " + show(old) + " → " + show(next)];
+      })
+      .filter(Boolean)
+      .join("\n") || "No field changes"
+  );
 }
 
 const optText = (max: number) => z.string().trim().max(max, `Keep under ${max} characters`);
@@ -157,15 +174,15 @@ export async function saveScopeAndFramework(_prev: FormState, formData: FormData
     titleStyle: String(formData.get("titleStyle") ?? review.titleStyle),
     researchArea: String(formData.get("researchArea") ?? ""),
     frameworkType: String(formData.get("frameworkType") ?? review.frameworkType),
-    population: String(formData.get("population") ?? ""),
-    intervention: String(formData.get("intervention") ?? ""),
-    comparison: String(formData.get("comparison") ?? ""),
-    outcome: String(formData.get("outcome") ?? ""),
-    context: String(formData.get("context") ?? ""),
-    concept: String(formData.get("concept") ?? ""),
-    customNotes: String(formData.get("customNotes") ?? ""),
-    studyDesign: String(formData.get("studyDesign") ?? ""),
-    timePeriod: String(formData.get("timePeriod") ?? ""),
+    population: String(formData.get("population") ?? review.frameworkData.population ?? ""),
+    intervention: String(formData.get("intervention") ?? review.frameworkData.intervention ?? ""),
+    comparison: String(formData.get("comparison") ?? review.frameworkData.comparison ?? ""),
+    outcome: String(formData.get("outcome") ?? review.frameworkData.outcome ?? ""),
+    context: String(formData.get("context") ?? review.frameworkData.context ?? ""),
+    concept: String(formData.get("concept") ?? review.frameworkData.concept ?? ""),
+    customNotes: String(formData.get("customNotes") ?? review.frameworkData.customNotes ?? ""),
+    studyDesign: String(formData.get("studyDesign") ?? review.frameworkData.studyDesign ?? ""),
+    timePeriod: String(formData.get("timePeriod") ?? review.frameworkData.timePeriod ?? ""),
     objective: String(formData.get("objective") ?? ""),
     intendedContribution: String(formData.get("intendedContribution") ?? ""),
     changeRationale: String(formData.get("changeRationale") ?? ""),
@@ -197,37 +214,38 @@ export async function saveScopeAndFramework(_prev: FormState, formData: FormData
     .slice(0, 12);
 
   await db.transaction(async (tx) => {
+    const changes = {
+      topic: d.topic,
+      title: d.title,
+      titleStyle: d.titleStyle,
+      researchArea: d.researchArea || null,
+      frameworkType: d.frameworkType,
+      frameworkData: {
+        population: d.population,
+        intervention: d.intervention,
+        comparison: d.comparison,
+        outcome: d.outcome,
+        context: d.context,
+        concept: d.concept,
+        customNotes: d.customNotes,
+        studyDesign: d.studyDesign,
+        timePeriod: d.timePeriod,
+      },
+      objective: d.objective || null,
+      intendedContribution: d.intendedContribution || null,
+      contributionTypes,
+      updatedAt: new Date(),
+    };
     await tx
       .update(literatureReviews)
-      .set({
-        topic: d.topic,
-        title: d.title,
-        titleStyle: d.titleStyle,
-        researchArea: d.researchArea || null,
-        frameworkType: d.frameworkType,
-        frameworkData: {
-          population: d.population,
-          intervention: d.intervention,
-          comparison: d.comparison,
-          outcome: d.outcome,
-          context: d.context,
-          concept: d.concept,
-          customNotes: d.customNotes,
-          studyDesign: d.studyDesign,
-          timePeriod: d.timePeriod,
-        },
-        objective: d.objective || null,
-        intendedContribution: d.intendedContribution || null,
-        contributionTypes,
-        updatedAt: new Date(),
-      })
+      .set(changes)
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
 
     if (review.protocolLockedAt) {
       await tx.insert(reviewProtocolChanges).values({
         reviewId: review.id,
         section: "Scope & framework",
-        whatChanged: `Updated scope, ${d.frameworkType.toUpperCase()} framework, objective, or contribution statement`,
+        whatChanged: amendmentDiff(review, changes),
         rationale: d.changeRationale,
         changedById: ctx.user.id,
       });
@@ -280,14 +298,24 @@ export async function addResearchQuestion(_prev: FormState, formData: FormData):
     }
   }
 
-  const [{ maxPos }] = await db
-    .select({ maxPos: sql<number>`coalesce(max(${reviewQuestions.position}), -1)` })
-    .from(reviewQuestions)
-    .where(eq(reviewQuestions.reviewId, review.id));
-  const nextPos = Number(maxPos) + 1;
-  const code = parsed.data.code || `RQ${nextPos + 1}`;
-
-  await db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
+    const [active] = await tx
+      .select({ locked: literatureReviews.protocolLockedAt })
+      .from(literatureReviews)
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.groupId, review.groupId)));
+    if (!active || !!active.locked !== !!review.protocolLockedAt)
+      return { message: "The protocol changed. Reload before editing.", values: raw };
+    const existing = await tx
+      .select({ code: reviewQuestions.code, position: reviewQuestions.position })
+      .from(reviewQuestions)
+      .where(eq(reviewQuestions.reviewId, review.id));
+    const nextPos = existing.reduce((max, item) => Math.max(max, item.position + 1), 0);
+    const taken = new Set(existing.map((item) => item.code.toLowerCase()));
+    const prefix = "RQ";
+    let n = nextPos + 1;
+    while (taken.has((prefix + n).toLowerCase())) n++;
+    const code = parsed.data.code || prefix + n;
+    if (taken.has(code.toLowerCase())) return { errors: { code: ["This code is already in use."] }, values: raw };
     await tx.insert(reviewQuestions).values({
       reviewId: review.id,
       code,
@@ -318,17 +346,19 @@ export async function addResearchQuestion(_prev: FormState, formData: FormData):
       },
       tx,
     );
+    return { success: "Added " + code };
   });
-
-  refreshReview(ctx.basePath, review.id);
-  return { success: `Added ${code}` };
+  if (result.success) refreshReview(ctx.basePath, review.id);
+  return result;
 }
 
 export async function deleteResearchQuestion(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
   const questionId = String(formData.get("questionId") ?? "");
-  const changeRationale = String(formData.get("changeRationale") ?? "").trim().slice(0, 500);
+  const changeRationale = String(formData.get("changeRationale") ?? "")
+    .trim()
+    .slice(0, 500);
 
   if (review.protocolLockedAt) {
     if (!access.canManage) {
@@ -346,10 +376,7 @@ export async function deleteResearchQuestion(formData: FormData): Promise<FormSt
   if (!existing) return { message: "Research question not found." };
 
   if (review.protocolLockedAt) {
-    const [rqCount] = await db
-      .select({ n: count() })
-      .from(reviewQuestions)
-      .where(eq(reviewQuestions.reviewId, review.id));
+    const [rqCount] = await db.select({ n: count() }).from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id));
     if (rqCount.n <= 1) {
       return { message: "A locked protocol must keep at least 1 research question." };
     }
@@ -655,6 +682,7 @@ export async function createLinkedSlrProject(formData: FormData): Promise<FormSt
 
 const ProtocolDetailsSchema = z.object({
   screeningMode: z.enum(REVIEW_SCREENING_MODES),
+  registryId: optText(120),
   registryName: optText(100),
   registryUrl: z.union([
     z.url({ protocol: /^https?$/, error: "Enter a full URL starting with https://" }).max(500),
@@ -671,6 +699,7 @@ export async function saveProtocolDetails(_prev: FormState, formData: FormData):
   const { review } = access;
   const raw = {
     screeningMode: String(formData.get("screeningMode") ?? review.screeningMode),
+    registryId: String(formData.get("registryId") ?? ""),
     registryName: String(formData.get("registryName") ?? ""),
     registryUrl: String(formData.get("registryUrl") ?? "").trim(),
     searchStrategyNotes: String(formData.get("searchStrategyNotes") ?? ""),
@@ -694,25 +723,36 @@ export async function saveProtocolDetails(_prev: FormState, formData: FormData):
     }
   }
 
+  if (d.screeningMode !== review.screeningMode) {
+    const [vote] = await db
+      .select({ id: reviewScreeningVotes.id })
+      .from(reviewScreeningVotes)
+      .where(eq(reviewScreeningVotes.reviewId, review.id))
+      .limit(1);
+    if (vote)
+      return { message: "Screening has started. Keep the current mode to preserve independent decisions.", values: raw };
+  }
   await db.transaction(async (tx) => {
+    const changes = {
+      screeningMode: d.screeningMode,
+      registryId: d.registryId || null,
+      registryName: d.registryName || null,
+      registryUrl: d.registryUrl || null,
+      searchStrategyNotes: d.searchStrategyNotes || null,
+      qualityPlan: d.qualityPlan || null,
+      synthesisPlan: d.synthesisPlan || null,
+      updatedAt: new Date(),
+    };
     await tx
       .update(literatureReviews)
-      .set({
-        screeningMode: d.screeningMode,
-        registryName: d.registryName || null,
-        registryUrl: d.registryUrl || null,
-        searchStrategyNotes: d.searchStrategyNotes || null,
-        qualityPlan: d.qualityPlan || null,
-        synthesisPlan: d.synthesisPlan || null,
-        updatedAt: new Date(),
-      })
+      .set(changes)
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
 
     if (review.protocolLockedAt) {
       await tx.insert(reviewProtocolChanges).values({
         reviewId: review.id,
         section: "Protocol details",
-        whatChanged: "Updated screening mode, registry, search strategy, quality plan, or synthesis plan",
+        whatChanged: amendmentDiff(review, changes),
         rationale: d.changeRationale,
         changedById: ctx.user.id,
       });
@@ -736,6 +776,8 @@ export async function saveProtocolDetails(_prev: FormState, formData: FormData):
 }
 
 const CriterionSchema = z.object({
+  domain: optText(100),
+  applicability: z.enum(["Both stages", "Title and abstract", "Full text"]),
   kind: z.enum(REVIEW_CRITERION_KINDS),
   code: z.string().trim().max(20),
   description: z.string().trim().min(3, "Describe the criterion (at least 3 characters)").max(500),
@@ -746,6 +788,8 @@ export async function addCriterion(_prev: FormState, formData: FormData): Promis
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
   const raw = {
+    domain: String(formData.get("domain") ?? ""),
+    applicability: String(formData.get("applicability") ?? "Both stages"),
     kind: String(formData.get("kind") ?? "inclusion"),
     code: String(formData.get("code") ?? ""),
     description: String(formData.get("description") ?? ""),
@@ -767,18 +811,28 @@ export async function addCriterion(_prev: FormState, formData: FormData): Promis
     }
   }
 
-  const existing = await db
-    .select({ code: reviewCriteria.code, position: reviewCriteria.position })
-    .from(reviewCriteria)
-    .where(and(eq(reviewCriteria.reviewId, review.id), eq(reviewCriteria.kind, d.kind)))
-    .orderBy(asc(reviewCriteria.position));
-  const nextPos = existing.length > 0 ? Math.max(...existing.map((e) => e.position)) + 1 : 0;
-  const prefix = d.kind === "inclusion" ? "IC" : "EC";
-  const code = d.code || `${prefix}${nextPos + 1}`;
-
-  await db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
+    const [active] = await tx
+      .select({ locked: literatureReviews.protocolLockedAt })
+      .from(literatureReviews)
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.groupId, review.groupId)));
+    if (!active || !!active.locked !== !!review.protocolLockedAt)
+      return { message: "The protocol changed. Reload before editing.", values: raw };
+    const existing = await tx
+      .select({ code: reviewCriteria.code, position: reviewCriteria.position })
+      .from(reviewCriteria)
+      .where(and(eq(reviewCriteria.reviewId, review.id), eq(reviewCriteria.kind, d.kind)));
+    const nextPos = existing.reduce((max, item) => Math.max(max, item.position + 1), 0);
+    const taken = new Set(existing.map((item) => item.code.toLowerCase()));
+    const prefix = d.kind === "inclusion" ? "IC" : "EC";
+    let n = nextPos + 1;
+    while (taken.has((prefix + n).toLowerCase())) n++;
+    const code = d.code || prefix + n;
+    if (taken.has(code.toLowerCase())) return { errors: { code: ["This code is already in use."] }, values: raw };
     await tx.insert(reviewCriteria).values({
       reviewId: review.id,
+      domain: d.domain || null,
+      applicability: d.applicability,
       kind: d.kind,
       code,
       description: d.description,
@@ -808,17 +862,19 @@ export async function addCriterion(_prev: FormState, formData: FormData): Promis
       },
       tx,
     );
+    return { success: "Added " + code };
   });
-
-  refreshReview(ctx.basePath, review.id);
-  return { success: `Added ${code}` };
+  if (result.success) refreshReview(ctx.basePath, review.id);
+  return result;
 }
 
 export async function deleteCriterion(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
   const criterionId = String(formData.get("criterionId") ?? "");
-  const changeRationale = String(formData.get("changeRationale") ?? "").trim().slice(0, 500);
+  const changeRationale = String(formData.get("changeRationale") ?? "")
+    .trim()
+    .slice(0, 500);
 
   if (review.protocolLockedAt) {
     if (!access.canManage) {
@@ -864,9 +920,7 @@ export async function deleteCriterion(formData: FormData): Promise<FormState> {
   }
 
   await db.transaction(async (tx) => {
-    await tx
-      .delete(reviewCriteria)
-      .where(and(eq(reviewCriteria.id, existing.id), eq(reviewCriteria.reviewId, review.id)));
+    await tx.delete(reviewCriteria).where(and(eq(reviewCriteria.id, existing.id), eq(reviewCriteria.reviewId, review.id)));
     await tx
       .update(literatureReviews)
       .set({ updatedAt: new Date() })
@@ -902,33 +956,74 @@ export async function lockProtocol(formData: FormData): Promise<FormState> {
   const { review } = access;
   if (review.protocolLockedAt) return { message: "This protocol is already locked." };
 
-  const [[rqCount], [icCount]] = await Promise.all([
-    db.select({ n: count() }).from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)),
-    db
-      .select({ n: count() })
+  const result = await db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(literatureReviews)
+      .where(
+        and(
+          eq(literatureReviews.id, review.id),
+          eq(literatureReviews.tenantId, ctx.tenant.id),
+          isNull(literatureReviews.protocolLockedAt),
+        ),
+      );
+    if (!current) return "This protocol is already locked.";
+    const questions = await tx
+      .select()
+      .from(reviewQuestions)
+      .where(eq(reviewQuestions.reviewId, review.id))
+      .orderBy(asc(reviewQuestions.position));
+    const criteria = await tx
+      .select()
       .from(reviewCriteria)
-      .where(and(eq(reviewCriteria.reviewId, review.id), eq(reviewCriteria.kind, "inclusion"))),
-  ]);
-
-  if (rqCount.n < 1 || icCount.n < 1) {
-    return {
-      message: "Before locking, add at least 1 research question (RQ) and at least 1 inclusion criterion (IC).",
-    };
-  }
-
-  const nextPhase =
-    review.phase === "exploratory" || review.phase === "protocol_draft" ? "protocol_locked" : review.phase;
-
-  await db.transaction(async (tx) => {
+      .where(eq(reviewCriteria.reviewId, review.id))
+      .orderBy(asc(reviewCriteria.position));
+    const rqCount = { n: questions.length },
+      icCount = { n: criteria.filter((c) => c.kind === "inclusion").length };
+    if (!rqCount.n || !icCount.n)
+      return "Before locking, add at least 1 research question (RQ) and at least 1 inclusion criterion (IC).";
+    const {
+      title,
+      topic,
+      objective,
+      frameworkType,
+      frameworkData,
+      screeningMode,
+      registryName,
+      registryId,
+      registryUrl,
+      searchStrategyNotes,
+      qualityPlan,
+      synthesisPlan,
+      intendedContribution,
+      contributionTypes,
+    } = current;
     await tx
       .update(literatureReviews)
       .set({
         protocolLockedAt: new Date(),
         protocolLockedById: ctx.user.id,
-        phase: nextPhase,
-        updatedAt: new Date(),
+        phase: "protocol_locked",
+        protocolSnapshot: {
+          title,
+          topic,
+          objective,
+          frameworkType,
+          frameworkData,
+          screeningMode,
+          registryName,
+          registryId,
+          registryUrl,
+          searchStrategyNotes,
+          qualityPlan,
+          synthesisPlan,
+          intendedContribution,
+          contributionTypes,
+          questions,
+          criteria,
+        },
       })
-      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+      .where(eq(literatureReviews.id, review.id));
 
     await tx.insert(reviewProtocolChanges).values({
       reviewId: review.id,
@@ -964,6 +1059,24 @@ export async function lockProtocol(formData: FormData): Promise<FormState> {
     );
   });
 
+  if (result) return { message: result };
   refreshReview(ctx.basePath, review.id);
   return { success: "Protocol locked — future edits require a logged rationale" };
+}
+
+export async function saveChecklistNote(fd: FormData): Promise<FormState> {
+  const {
+    ctx,
+    access: { review },
+  } = await loadReview(fd);
+  const note = String(fd.get("note") ?? "").trim();
+  if (note.length > 1000) return { message: "Keep notes under 1,000 characters." };
+  const rows = await db
+    .update(reviewChecklists)
+    .set({ note: note || null, updatedById: ctx.user.id, updatedAt: new Date() })
+    .where(and(eq(reviewChecklists.reviewId, review.id), eq(reviewChecklists.id, String(fd.get("itemId")))))
+    .returning({ id: reviewChecklists.id });
+  if (!rows.length) return { message: "Checklist item not found." };
+  refreshReview(ctx.basePath, review.id);
+  return { success: "Checklist note saved" };
 }

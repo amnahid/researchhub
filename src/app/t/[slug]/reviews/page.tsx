@@ -1,3 +1,5 @@
+import { getTenantGroupsWithPermission } from "@/lib/rbac";
+import { toTenantScope } from "@/lib/tenant-core";
 // =============================================================
 // REVIEWS LIST — all systematic reviews viewable in this tenant.
 //   admin  → all reviews in this tenant
@@ -7,7 +9,7 @@
 import Link from "next/link";
 import { and, count, inArray } from "drizzle-orm";
 import { db } from "@/db";
-import { reviewChecklists, reviewQuestions } from "@/db/schema";
+import { REVIEW_PHASES, reviewChecklists, reviewQuestions } from "@/db/schema";
 import { hasTenantPermission, requireTenantAccess } from "@/lib/tenant";
 import { listViewableTenantReviews, reviewableTenantGroups } from "@/lib/reviews";
 import { textParam, withParams } from "@/lib/url";
@@ -39,18 +41,22 @@ export default async function ReviewsPage(props: PageProps<"/t/[slug]/reviews">)
   const { slug } = await props.params;
   const ctx = await requireTenantAccess(slug);
   const searchParams = await props.searchParams;
-  const stage = STAGE_FILTERS.find((f) => f.value && f.value === searchParams.stage)?.value as
-    | PhaseGroup
-    | undefined;
+  const stage = STAGE_FILTERS.find((f) => f.value && f.value === searchParams.stage)?.value as PhaseGroup | undefined;
   const q = textParam(searchParams.q);
   const researchAreas = ctx.tenant.researchAreas;
   const area = researchAreas.find((a) => a === searchParams.area);
 
-  const [list, groups] = await Promise.all([
-    listViewableTenantReviews(ctx, { phaseGroup: stage, area, q: q || undefined }),
+  const archived = searchParams.archived === "yes";
+  const groupId = textParam(searchParams.group);
+  const sort = textParam(searchParams.sort);
+  const [list, groups, visibleGroups] = await Promise.all([
+    listViewableTenantReviews(ctx, { phaseGroup: stage, area, archived, groupId: groupId || undefined, q: q || undefined }),
     reviewableTenantGroups(ctx),
+    getTenantGroupsWithPermission(toTenantScope(ctx), "view_group"),
   ]);
 
+  if (sort === "title") list.sort((a, b) => a.title.localeCompare(b.title));
+  if (sort === "created") list.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   const ids = list.map((r) => r.id);
   const [rqCounts, checklistCounts] = await Promise.all([
     ids.length
@@ -65,10 +71,7 @@ export default async function ReviewsPage(props: PageProps<"/t/[slug]/reviews">)
           .select({ reviewId: reviewChecklists.reviewId, done: reviewChecklists.done, n: count() })
           .from(reviewChecklists)
           .where(
-            and(
-              inArray(reviewChecklists.reviewId, ids),
-              inArray(reviewChecklists.kind, ["preliminary", "topic_selection"]),
-            ),
+            and(inArray(reviewChecklists.reviewId, ids), inArray(reviewChecklists.kind, ["preliminary", "topic_selection"])),
           )
           .groupBy(reviewChecklists.reviewId, reviewChecklists.done)
       : Promise.resolve([]),
@@ -123,7 +126,53 @@ export default async function ReviewsPage(props: PageProps<"/t/[slug]/reviews">)
             }))}
           />
         )}
-        {(q || stage || area) && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <FilterLinks
+            label="Review visibility"
+            items={[
+              {
+                label: "Active reviews",
+                active: !archived,
+                href: withParams(ctx.basePath + "/reviews", searchParams, { archived: undefined }),
+              },
+              {
+                label: "Archived reviews",
+                active: archived,
+                href: withParams(ctx.basePath + "/reviews", searchParams, { archived: "yes" }),
+              },
+            ]}
+          />
+          <form className="flex flex-wrap items-center gap-2 text-sm" action={ctx.basePath + "/reviews"}>
+            {Object.entries({ q, stage, area, archived: archived ? "yes" : undefined }).map(([name, value]) =>
+              value ? <input key={name} type="hidden" name={name} value={value} /> : null,
+            )}
+            <select
+              name="group"
+              aria-label="Filter by research group"
+              defaultValue={groupId}
+              className="max-w-full rounded border border-slate-300 bg-surface p-2"
+            >
+              <option value="">All groups</option>
+              {visibleGroups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name}
+                </option>
+              ))}
+            </select>
+            <select
+              name="sort"
+              aria-label="Sort reviews"
+              defaultValue={sort}
+              className="rounded border border-slate-300 bg-surface p-2"
+            >
+              <option value="">Recently updated</option>
+              <option value="created">Newest first</option>
+              <option value="title">Title A–Z</option>
+            </select>
+            <button className="rounded bg-indigo-600 px-3 py-2 font-medium text-white">Apply</button>
+          </form>
+        </div>
+        {(q || stage || area || archived || sort || groupId) && (
           <a href={`${ctx.basePath}/reviews`} className="inline-block text-sm font-medium text-indigo-700 underline">
             Clear search and filters
           </a>
@@ -134,11 +183,13 @@ export default async function ReviewsPage(props: PageProps<"/t/[slug]/reviews">)
         <EmptyState>
           {q
             ? `No reviews match "${q}".`
-            : stage || area
+            : stage || area || groupId
               ? "No reviews match these filters."
-              : groups.length > 0
-                ? "No systematic reviews yet. Start one with “New review” to separate exploratory investigation from formal protocol."
-                : "You aren't in a research group yet, so there are no reviews to show."}
+              : archived
+                ? "There are no archived reviews."
+                : groups.length > 0
+                  ? "No systematic reviews yet. Start one with “New review” to separate exploratory investigation from formal protocol."
+                  : "No reviews are available. Ask your group manager for review access."}
         </EmptyState>
       ) : (
         <div className="grid gap-4 md:grid-cols-2">
@@ -177,9 +228,9 @@ export default async function ReviewsPage(props: PageProps<"/t/[slug]/reviews">)
                   </div>
                   <div className="mt-4">
                     <ProgressBar
-                      done={checklist.done}
-                      total={checklist.total}
-                      label={`${r.title} checklist progress`}
+                      done={r.protocolLockedAt ? REVIEW_PHASES.indexOf(r.phase) : checklist.done}
+                      total={r.protocolLockedAt ? REVIEW_PHASES.length - 1 : checklist.total}
+                      label={r.protocolLockedAt ? "Review phase progress" : `${r.title} checklist progress`}
                     />
                   </div>
                   <p className="mt-2 text-xs text-slate-500">

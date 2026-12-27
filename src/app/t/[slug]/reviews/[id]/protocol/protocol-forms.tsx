@@ -7,13 +7,7 @@ import { SCREENING_MODE_LABELS } from "@/lib/review-templates";
 import type { LiteratureReview } from "@/db/schema";
 import { addCriterion, saveProtocolDetails } from "../actions";
 
-export function ProtocolDetailsForm({
-  tenantSlug,
-  review,
-}: {
-  tenantSlug: string;
-  review: LiteratureReview;
-}) {
+export function ProtocolDetailsForm({ tenantSlug, review }: { tenantSlug: string; review: LiteratureReview }) {
   const [state, formAction, pending] = useActionState(saveProtocolDetails, undefined);
   useResultToast(state, { inlineErrors: true });
   const v = state?.values;
@@ -43,6 +37,12 @@ export function ProtocolDetailsForm({
           defaultValue={v?.registryName ?? review.registryName ?? ""}
           hint="PROSPERO is primarily for health/social-care reviews."
           errors={state?.errors?.registryName}
+        />
+        <Field
+          label="Registration ID"
+          name="registryId"
+          defaultValue={v?.registryId ?? review.registryId ?? ""}
+          errors={state?.errors?.registryId}
         />
         <Field
           label="Registry URL (optional)"
@@ -87,6 +87,7 @@ export function ProtocolDetailsForm({
           id="protocol-changeRationale"
           label="Amendment rationale (required — protocol is locked)"
           name="changeRationale"
+          defaultValue={state?.values?.changeRationale ?? ""}
           required
           rows={2}
           placeholder="Explain why protocol details are being amended after lock."
@@ -148,11 +149,29 @@ export function AddCriterionForm({
           />
         </div>
       </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field
+          id={`${kind}-domain`}
+          name="domain"
+          label="Eligibility domain"
+          placeholder="Population, language, study design…"
+          defaultValue={state?.values?.domain ?? ""}
+          errors={state?.errors?.domain}
+        />
+        <SelectField
+          id={`${kind}-stage`}
+          name="applicability"
+          label="Applies at"
+          options={["Both stages", "Title and abstract", "Full text"].map((value) => ({ value, label: value }))}
+          defaultValue={state?.values?.applicability ?? "Both stages"}
+        />
+      </div>
       {isLocked && (
         <Field
           id={`${kind}-changeRationale`}
           label="Amendment rationale (required — protocol is locked)"
           name="changeRationale"
+          defaultValue={state?.values?.changeRationale ?? ""}
           required
           placeholder="Explain why this criterion is being added after lock."
           errors={state?.errors?.changeRationale}

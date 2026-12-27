@@ -30,6 +30,7 @@ export function InlineExtractionCell({
   const [status, setStatus] = useState<ExtractionValueStatus>(cell?.status ?? "empty");
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const dirty = useRef(false);
+  const [revision, setRevision] = useState(0);
   const [showError, setShowError] = useState(false);
   const clearing = status === "empty";
   const reporting = status === "extracted";
@@ -110,6 +111,7 @@ export function InlineExtractionCell({
         type="button"
         onClick={() => {
           setStatus(cell && cell.status !== "empty" ? cell.status : "extracted");
+          setRevision(cell?.revision ?? 0);
           dirty.current = false;
           setShowError(false);
           setOpen(true);
@@ -171,6 +173,7 @@ export function InlineExtractionCell({
               <input type="hidden" name="reviewId" value={reviewId} />
               <input type="hidden" name="studyId" value={studyId} />
               <input type="hidden" name="fieldId" value={field.id} />
+              <input type="hidden" name="revision" value={revision} />
               <input type="hidden" name="status" value={status} />
               {showError && <FormMessage error={state?.message} />}
 

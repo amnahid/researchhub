@@ -20,26 +20,20 @@ import {
   reviewStudies,
   users,
 } from "@/db/schema";
-import {
-  DISCOVERY_METHOD_LABELS,
-  READING_STATUS_LABELS,
-  RELEVANCE_LABELS,
-} from "@/lib/extraction-templates";
+import { DISCOVERY_METHOD_LABELS, READING_STATUS_LABELS, RELEVANCE_LABELS } from "@/lib/extraction-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { comparePaperCodes } from "@/lib/slr-ux";
 import { requireTenantAccess } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
 import { CommentThread } from "@/components/comments/comment-thread";
+import { removeStudy } from "../searches/actions";
+import { Measurements } from "../synthesis/evidence";
 import { ConfirmButton } from "@/components/confirm-button";
 import { Button, Card, EmptyState, FilterLinks, ProgressBar, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
 import { deleteExtractionField } from "./actions";
-import {
-  InlineExtractionCell,
-  InlineGapNoteCell,
-  InlineStudySelect,
-} from "./inline-sheet-editors";
+import { InlineExtractionCell, InlineGapNoteCell, InlineStudySelect } from "./inline-sheet-editors";
 import {
   AddExtractionFieldForm,
   ExtractionTemplateForm,
@@ -71,9 +65,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
   const readingParam = textParam(sp.reading);
   const relevanceParam = textParam(sp.relevance);
   const sortParam = textParam(sp.sort);
-  const activeSort = ["code", "year_desc", "year_asc", "pass_desc", "relevance"].includes(sortParam)
-    ? sortParam
-    : "code";
+  const activeSort = ["code", "year_desc", "year_asc", "pass_desc", "relevance"].includes(sortParam) ? sortParam : "code";
 
   const [rawStudies, fields, values, rqs, [linkedProject], [approver], [locker]] = await Promise.all([
     db
@@ -102,6 +94,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
         pdfFileName: reviewStudies.pdfFileName,
         pdfUploadedById: reviewStudies.pdfUploadedById,
         title: libraryReferences.title,
+        citationKey: libraryReferences.citationKey,
         authors: libraryReferences.authors,
         year: libraryReferences.year,
         venue: libraryReferences.venue,
@@ -120,11 +113,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
       .select()
       .from(reviewExtractionValues)
       .where(and(eq(reviewExtractionValues.tenantId, ctx.tenant.id), eq(reviewExtractionValues.reviewId, review.id))),
-    db
-      .select()
-      .from(reviewQuestions)
-      .where(eq(reviewQuestions.reviewId, review.id))
-      .orderBy(asc(reviewQuestions.position)),
+    db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)).orderBy(asc(reviewQuestions.position)),
     review.projectId
       ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
       : Promise.resolve([]),
@@ -159,16 +148,24 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
     })
     .sort((a, b) => {
       if (activeSort === "year_desc") return (b.year ?? -1) - (a.year ?? -1) || comparePaperCodes(a.paperCode, b.paperCode);
-      if (activeSort === "year_asc") return (a.year ?? 9999) - (b.year ?? 9999) || comparePaperCodes(a.paperCode, b.paperCode);
-      if (activeSort === "pass_desc") return b.passCompleted - a.passCompleted || comparePaperCodes(a.paperCode, b.paperCode);
+      if (activeSort === "year_asc")
+        return (a.year ?? 9999) - (b.year ?? 9999) || comparePaperCodes(a.paperCode, b.paperCode);
+      if (activeSort === "pass_desc")
+        return b.passCompleted - a.passCompleted || comparePaperCodes(a.paperCode, b.paperCode);
       if (activeSort === "relevance") {
-        return (RELEVANCE_RANK[b.relevance ?? ""] ?? 0) - (RELEVANCE_RANK[a.relevance ?? ""] ?? 0) || comparePaperCodes(a.paperCode, b.paperCode);
+        return (
+          (RELEVANCE_RANK[b.relevance ?? ""] ?? 0) - (RELEVANCE_RANK[a.relevance ?? ""] ?? 0) ||
+          comparePaperCodes(a.paperCode, b.paperCode)
+        );
       }
       return comparePaperCodes(a.paperCode, b.paperCode);
     });
 
+  const pageCount = Math.max(1, Math.ceil(filteredStudies.length / 50));
+  const page = Math.max(1, Math.min(pageCount, Number.parseInt(textParam(sp.page), 10) || 1));
+  const pageStudies = filteredStudies.slice((page - 1) * 50, page * 50);
   const visibleFields = isStarterMode ? fields.filter((f) => f.isStarter) : fields;
-  const selectedStudy = selectedStudyId ? studies.find((s) => s.id === selectedStudyId) ?? null : null;
+  const selectedStudy = selectedStudyId ? (studies.find((s) => s.id === selectedStudyId) ?? null) : null;
 
   const baseStudiesUrl = `${ctx.basePath}/reviews/${review.id}/studies`;
   const buildHref = (overrides: {
@@ -216,12 +213,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
     }
   }
 
-  const csvFormat =
-    activeSheet === "extraction"
-      ? "csv-extraction"
-      : activeSheet === "gaps"
-        ? "csv-gaps"
-        : "csv-inventory";
+  const csvFormat = activeSheet === "extraction" ? "csv-extraction" : activeSheet === "gaps" ? "csv-gaps" : "csv-inventory";
   const csvHref = `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=${csvFormat}&pool=${activePool}${activeSheet === "extraction" && isStarterMode ? "&starter=1" : ""}`;
 
   const readingOptions = Object.entries(READING_STATUS_LABELS).map(([value, label]) => ({ value, label }));
@@ -405,6 +397,12 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
           </Card>
         )}
 
+        {pageCount > 1 && (
+          <nav aria-label="Study pages" className="flex gap-4 text-sm">
+            {page > 1 && <Link href={buildHref({}) + "&page=" + (page - 1)}>Previous page</Link>}Page {page} of {pageCount}
+            {page < pageCount && <Link href={buildHref({}) + "&page=" + (page + 1)}>Next page</Link>}
+          </nav>
+        )}
         {/* Progressive 4-Pass Reading & Extraction Drawer (inline when ?study= selected) */}
         {selectedStudy && (
           <div className="space-y-4">
@@ -438,6 +436,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                 .filter((v) => v.studyId === selectedStudy.id)
                 .map((v) => ({
                   fieldId: v.fieldId,
+                  revision: v.revision,
                   status: v.status,
                   value: v.value,
                   unit: v.unit,
@@ -446,6 +445,35 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                   isPilot: v.isPilot,
                 }))}
             />
+            <Measurements
+              tenantSlug={slug}
+              reviewId={review.id}
+              userId={ctx.user.id}
+              studyId={selectedStudy.id}
+              canContribute={canContribute}
+            />
+
+            <div className="flex flex-wrap items-center gap-4 text-sm">
+              <Link
+                href={`${ctx.basePath}/groups/${group.id}/library?q=${encodeURIComponent(selectedStudy.citationKey)}`}
+                className="text-indigo-700 underline"
+              >
+                Open shared reference metadata in the group library
+              </Link>
+              {canManage && (
+                <ActionForm action={removeStudy}>
+                  <input type="hidden" name="tenantSlug" value={slug} />
+                  <input type="hidden" name="reviewId" value={review.id} />
+                  <input type="hidden" name="studyId" value={selectedStudy.id} />
+                  <ConfirmButton
+                    variant="danger"
+                    message={`Remove ${selectedStudy.paperCode} and its PDF, votes, appraisals and ${values.filter((v) => v.studyId === selectedStudy.id).length} extraction cells? The shared reference stays in the library.`}
+                  >
+                    Remove study from review
+                  </ConfirmButton>
+                </ActionForm>
+              )}
+            </div>
             <CommentThread ctx={ctx} target={{ reviewStudyId: selectedStudy.id }} />
           </div>
         )}
@@ -465,9 +493,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
             />
             {fields.length > 0 && (
               <div className="border-t border-slate-200 pt-3">
-                <h3 className="mb-2 text-xs font-semibold tracking-wide text-slate-500 uppercase">
-                  Active columns
-                </h3>
+                <h3 className="mb-2 text-xs font-semibold tracking-wide text-slate-500 uppercase">Active columns</h3>
                 <ul className="flex flex-wrap gap-2">
                   {fields.map((f) => (
                     <li
@@ -476,9 +502,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                     >
                       <span className="font-medium">{f.label}</span>
                       <span className="text-[10px] text-slate-500">P{f.readingPass}</span>
-                      {f.isStarter && (
-                        <span className="rounded bg-emerald-100 px-1 text-[10px] text-emerald-800">S</span>
-                      )}
+                      {f.isStarter && <span className="rounded bg-emerald-100 px-1 text-[10px] text-emerald-800">S</span>}
                       {(!review.protocolLockedAt || canManage) && (
                         <ActionForm action={deleteExtractionField} success="Field removed">
                           <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
@@ -531,7 +555,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 bg-surface">
-                  {filteredStudies.map((s) => (
+                  {pageStudies.map((s) => (
                     <tr key={s.id} className={selectedStudyId === s.id ? "bg-indigo-50/40" : "hover:bg-slate-50/60"}>
                       <td className="px-3 py-2.5 whitespace-nowrap">
                         <div className="flex items-center gap-1.5">
@@ -552,14 +576,15 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                       </td>
                       <td className="max-w-xs px-3 py-2.5">
                         <div className="font-medium text-slate-900">{s.title}</div>
-                        <div className="mt-0.5 text-slate-500">
-                          {[s.authors, s.venue].filter(Boolean).join(" · ")}
-                        </div>
+                        <div className="mt-0.5 text-slate-500">{[s.authors, s.venue].filter(Boolean).join(" · ")}</div>
                         {s.rqIds.length > 0 && (
                           <div className="mt-1 flex flex-wrap gap-1">
                             {s.rqIds.map((qid) =>
                               rqById.has(qid) ? (
-                                <span key={qid} className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                                <span
+                                  key={qid}
+                                  className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700"
+                                >
                                   {rqById.get(qid)}
                                 </span>
                               ) : null,
@@ -610,7 +635,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                             ariaLabel={`Reading status for ${s.paperCode}`}
                           />
                         ) : (
-                          READING_STATUS_LABELS[s.readingStatus] ?? s.readingStatus
+                          (READING_STATUS_LABELS[s.readingStatus] ?? s.readingStatus)
                         )}
                       </td>
                       <td className="px-3 py-2.5 whitespace-nowrap">
@@ -699,7 +724,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 bg-surface">
-                    {filteredStudies.map((s) => (
+                    {pageStudies.map((s) => (
                       <tr key={s.id} className={selectedStudyId === s.id ? "bg-indigo-50/40" : "hover:bg-slate-50/60"}>
                         <td
                           className={cn(
@@ -727,6 +752,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                                   cell
                                     ? {
                                         fieldId: cell.fieldId,
+                                        revision: cell.revision,
                                         status: cell.status,
                                         value: cell.value,
                                         unit: cell.unit,
@@ -782,7 +808,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 bg-surface">
-                  {filteredStudies.map((s) => (
+                  {pageStudies.map((s) => (
                     <tr key={s.id} className={selectedStudyId === s.id ? "bg-indigo-50/40" : "hover:bg-slate-50/60"}>
                       <td className="px-3 py-2.5 align-top whitespace-nowrap">
                         <code className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700">

@@ -1,3 +1,4 @@
+import { unzipSync, strFromU8 } from "fflate";
 // =============================================================
 // SYSTEMATIC LITERATURE REVIEWS (Phase 4) — E2E tests
 // Covers quality appraisal rubric/chart, interactive taxonomy
@@ -7,11 +8,12 @@
 // Promote to Paper Submission, and cross-tenant isolation.
 // =============================================================
 
-import { expect, login, resetDb, tApi, tPath, test } from "./helpers";
+import { expect, lockTestProtocol, login, resetDb, tApi, tPath, test } from "./helpers";
 
 test.describe("Systematic literature reviews (Phase 4)", () => {
   test.beforeEach(async () => {
     await resetDb();
+    await lockTestProtocol("review-uav-vio");
   });
 
   test("manages quality appraisal, nested taxonomy, comparability view & synthesis charts", async ({ page }) => {
@@ -87,7 +89,15 @@ test.describe("Systematic literature reviews (Phase 4)", () => {
     await page.getByRole("button", { name: "Add target venue" }).click();
     await expect(page.getByText('Added "Drones" to target venues')).toBeVisible();
 
-    await page.locator("#ms-conclusion").fill("Real-UAV energy evaluation requires standardized reporting & 100% transparency.");
+    await page.getByText("Edit Drones", { exact: true }).click();
+    const editor = page.locator("details").filter({ has: page.getByText("Edit Drones", { exact: true }) });
+    await editor.getByLabel("Venue name (inherits if linked)").fill("Drones Journal");
+    await editor.getByRole("button", { name: "Save target venue" }).click();
+    await expect(page.getByText("Edit Drones Journal", { exact: true })).toBeVisible();
+    await page.locator("#ms-funding").fill("No funding received.");
+    await page
+      .locator("#ms-conclusion")
+      .fill("Real-UAV energy evaluation requires standardized reporting & 100% transparency.");
     await page.getByRole("button", { name: "Save manuscript draft" }).click();
     await expect(page.getByText("Manuscript draft saved")).toBeVisible();
 
@@ -119,6 +129,16 @@ test.describe("Systematic literature reviews (Phase 4)", () => {
     expect(vos).toContain("Author Keywords");
     expect(vos).toContain("Feature-based VIO");
 
+    const zip = await page.request.get(tApi("/reviews/review-uav-vio/export?format=bundle"));
+    expect(zip.ok()).toBe(true);
+    const files = unzipSync(await zip.body());
+    expect(strFromU8(files["manuscript.tex"])).toContain("No funding received.");
+    expect(strFromU8(unzipSync(files["manuscript.docx"])["word/document.xml"])).toContain("No funding received.");
+    expect(strFromU8(unzipSync(files["evidence.xlsx"])["xl/workbook.xml"])).toContain("Extraction");
+    expect(strFromU8(files["PRISMA.csv"])).toContain("Reported");
+    const snapshot = await page.request.get(tApi("/reviews/review-uav-vio/export?format=json"));
+    expect((await snapshot.json()).review.manuscriptDraft.funding).toBe("No funding received.");
+    await expect(page.getByText("Version history (1)")).toBeVisible();
     // Promote to Paper Submission
     await page.getByRole("button", { name: "Promote to paper submission" }).click();
     await expect(page.getByText(/Promoted to paper submission \(1 included reference copied\)/)).toBeVisible();

@@ -14,10 +14,10 @@ import {
   type ReferenceType,
 } from "./bibtex";
 
-export const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
-export const MAX_IMPORT_ENTRIES = 1000;
+export const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
+export const MAX_IMPORT_ENTRIES = 2000;
 
-export type ImportFormat = "bibtex" | "ris" | "csv";
+export type ImportFormat = "bibtex" | "ris" | "csv" | "nbib" | "wos";
 export type ImportedRecord = ParsedReference & { abstract: string | null };
 
 const RIS_TYPE_MAP: Record<string, ReferenceType> = {
@@ -73,11 +73,9 @@ function mapTypeString(raw: string | null | undefined): ReferenceType {
 
 // ---------------- RIS PARSER ----------------
 
-export function parseRis(
-  text: string,
-): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
+export function parseRis(text: string): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
   if (Buffer.byteLength(text, "utf8") > MAX_IMPORT_BYTES) {
-    return { ok: false, error: "The file is bigger than 2 MB." };
+    return { ok: false, error: "The file is bigger than 4 MB." };
   }
   const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
@@ -96,7 +94,11 @@ export function parseRis(
       }
       return null;
     };
-    const all = (tags: string[]) => tags.flatMap((t) => current!.get(t) ?? []).map((v) => v.trim()).filter(Boolean);
+    const all = (tags: string[]) =>
+      tags
+        .flatMap((t) => current!.get(t) ?? [])
+        .map((v) => v.trim())
+        .filter(Boolean);
 
     const tyRaw = (first(["TY"]) ?? "GEN").toUpperCase();
     const entryType = RIS_TYPE_MAP[tyRaw] ?? "misc";
@@ -226,11 +228,9 @@ function parseCsvRows(input: string): { ok: true; rows: string[][] } | { ok: fal
   return { ok: true, rows };
 }
 
-export function parseBibliographicCsv(
-  text: string,
-): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
+export function parseBibliographicCsv(text: string): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
   if (Buffer.byteLength(text, "utf8") > MAX_IMPORT_BYTES) {
-    return { ok: false, error: "The file is bigger than 2 MB." };
+    return { ok: false, error: "The file is bigger than 4 MB." };
   }
   const parsed = parseCsvRows(text);
   if (!parsed.ok) return parsed;
@@ -241,21 +241,31 @@ export function parseBibliographicCsv(
   const headers = parsed.rows[0].map((h) => h.trim().toLowerCase().replace(/\s+/g, " "));
   const colIndex = (...candidates: string[]) => headers.findIndex((h) => candidates.includes(h));
 
-  const titleIdx = colIndex("title", "document title", "article title");
+  const titleIdx = colIndex("title", "document title", "article title", "ti");
   if (titleIdx === -1) {
     return { ok: false, error: "CSV must contain a Title, Document Title, or Article Title column." };
   }
-  const authorsIdx = colIndex("authors", "author", "author full names", "author(s)");
-  const yearIdx = colIndex("year", "publication year", "pub year");
-  const venueIdx = colIndex("source title", "publication title", "journal", "venue", "booktitle", "conference");
-  const doiIdx = colIndex("doi");
+  const authorsIdx = colIndex("authors", "author", "author full names", "author(s)", "au", "af");
+  const yearIdx = colIndex("year", "publication year", "pub year", "py", "year published");
+  const venueIdx = colIndex(
+    "source title",
+    "publication title",
+    "journal",
+    "venue",
+    "booktitle",
+    "conference",
+    "so",
+    "source",
+    "journal/book",
+  );
+  const doiIdx = colIndex("doi", "di");
   const urlIdx = colIndex("link", "url", "pdf link");
-  const abstractIdx = colIndex("abstract", "summary");
-  const volumeIdx = colIndex("volume", "vol");
+  const abstractIdx = colIndex("abstract", "summary", "ab");
+  const volumeIdx = colIndex("volume", "vol", "vl");
   const pagesIdx = colIndex("pages", "page");
-  const pageStartIdx = colIndex("page start", "start page");
-  const pageEndIdx = colIndex("page end", "end page");
-  const typeIdx = colIndex("document type", "type", "entry type", "item type");
+  const pageStartIdx = colIndex("bp", "page start", "start page");
+  const pageEndIdx = colIndex("ep", "page end", "end page");
+  const typeIdx = colIndex("document type", "type", "entry type", "item type", "dt");
 
   const get = (r: string[], idx: number) => (idx >= 0 ? (r[idx] ?? "").trim() : "");
   const entries: ImportedRecord[] = [];
@@ -263,7 +273,7 @@ export function parseBibliographicCsv(
   for (const r of parsed.rows.slice(1)) {
     const title = get(r, titleIdx).replace(/\s+/g, " ").slice(0, 500);
     if (!title) continue;
-    const rawAuthors = get(r, authorsIdx);
+    const rawAuthors = get(r, authorsIdx).replace(/([A-Z]\.),\s+(?=[A-Z])/g, "$1 and ");
     const authors = rawAuthors
       ? rawAuthors
           .replace(/\s*;\s*/g, " and ")
@@ -313,6 +323,51 @@ export function parseImportText(
   format: ImportFormat,
   text: string,
 ): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
+  if (Buffer.byteLength(text, "utf8") > MAX_IMPORT_BYTES) return { ok: false, error: "Import exceeds 4 MB." };
+  if (format === "wos") {
+    const csv = text
+      .trim()
+      .split(/\r?\n/)
+      .map((line) =>
+        line
+          .split("\t")
+          .map((v) => '"' + v.replaceAll('"', '""') + '"')
+          .join(","),
+      )
+      .join("\n");
+    return parseBibliographicCsv(csv);
+  }
+  if (format === "nbib") {
+    const records = text
+      .replace(/\r/g, "")
+      .replace(/\n {6}/g, " ")
+      .trim()
+      .split(/\n\s*\n|\n(?=PMID\s*-)/);
+    const ris = records
+      .map((record) => {
+        const tags: Record<string, string[]> = Object.create(null);
+        for (const line of record.split("\n")) {
+          const field = /^([A-Z0-9]+)\s*-\s*(.+)$/.exec(line);
+          if (field) (tags[field[1]] ??= []).push(field[2]);
+        }
+        const doi = [...(tags.AID ?? []), ...(tags.LID ?? [])].find((v) => v.startsWith("10."))?.split(" ")[0];
+        if (!tags.TI) return "";
+        return [
+          "TY  - JOUR",
+          "TI  - " + tags.TI[0],
+          ...(tags.FAU ?? tags.AU ?? []).map((a) => "AU  - " + a),
+          "AB  - " + (tags.AB?.[0] ?? ""),
+          "DO  - " + (doi ?? ""),
+          "PY  - " + (tags.DP?.[0] ?? ""),
+          "JO  - " + (tags.JT?.[0] ?? tags.TA?.[0] ?? ""),
+          "VL  - " + (tags.VI?.[0] ?? ""),
+          "SP  - " + (tags.PG?.[0] ?? ""),
+          "ER  - ",
+        ].join("\n");
+      })
+      .join("\n");
+    return parseRis(ris);
+  }
   if (format === "ris") return parseRis(text);
   if (format === "csv") return parseBibliographicCsv(text);
   const parsed = parseBibtex(text);
@@ -385,8 +440,16 @@ export function normalizeTitleForDedup(title: string): string {
 
 export function planStudyDeduplication(
   entries: ImportedRecord[],
-  existing: { doi: string | null; title: string; year: number | null }[],
+  existing: { doi: string | null; title: string; year: number | null; authors?: string | null; id?: string }[],
+  overrides = new Set<number>(),
 ) {
+  const authorKey = (a?: string | null) => {
+    const first = a?.split(/ and |;/)[0]?.trim() ?? "";
+    return normalizeTitleForDedup(first.includes(",") ? first.split(",")[0] : (first.split(/\s+/).at(-1) ?? ""));
+  };
+  const candidates = new Map<string, typeof existing>();
+  const byDoi = new Map<string, (typeof existing)[number]>();
+  const byTitle = new Map<string, typeof existing>();
   const seenDois = new Set<string>();
   const seenTitleYear = new Set<string>();
   const seenTitlesNoYear = new Set<string>();
@@ -394,16 +457,26 @@ export function planStudyDeduplication(
 
   for (const e of existing) {
     const d = normalizeDoi(e.doi)?.toLowerCase();
-    if (d) seenDois.add(d);
+    if (d) {
+      seenDois.add(d);
+      byDoi.set(d, e);
+    }
+    const key = authorKey(e.authors);
+    if (key) {
+      if (!candidates.has(key)) candidates.set(key, []);
+      candidates.get(key)!.push(e);
+    }
     const t = normalizeTitleForDedup(e.title);
     if (t) {
+      if (!byTitle.has(t)) byTitle.set(t, []);
+      byTitle.get(t)!.push(e);
       seenTitlesAny.add(t);
       if (e.year) seenTitleYear.add(`${t}::${e.year}`);
       else seenTitlesNoYear.add(t);
     }
   }
 
-  const items = entries.map((entry) => {
+  const items = entries.map((entry, index) => {
     const doi = normalizeDoi(entry.doi)?.toLowerCase() ?? null;
     const normTitle = normalizeTitleForDedup(entry.title);
     let duplicateReason: string | null = null;
@@ -416,6 +489,23 @@ export function planStudyDeduplication(
       duplicateReason = "Duplicate title";
     }
 
+    let matched =
+      doi && byDoi.has(doi)
+        ? byDoi.get(doi)
+        : byTitle.get(normTitle)?.find((e) => !entry.year || !e.year || e.year === entry.year);
+    if (!duplicateReason && entry.year && normTitle.length >= 32) {
+      const terms = new Set(normTitle.split(" "));
+      if (terms.size >= 6)
+        matched = candidates.get(authorKey(entry.authors))?.find((e) => {
+          if (!e.year || Math.abs(e.year - entry.year!) > 1) return false;
+          const other = new Set(normalizeTitleForDedup(e.title).split(" "));
+          let overlap = 0;
+          for (const term of terms) if (other.has(term)) overlap++;
+          return overlap / (terms.size + other.size - overlap) >= 0.9;
+        });
+      if (matched) duplicateReason = "Possible duplicate";
+    }
+    if (matched && overrides.has(index) && duplicateReason !== "Duplicate DOI") duplicateReason = null;
     if (!duplicateReason) {
       if (doi) seenDois.add(doi);
       if (normTitle) {
@@ -424,7 +514,7 @@ export function planStudyDeduplication(
         else seenTitlesNoYear.add(normTitle);
       }
     }
-    return { entry, duplicateReason };
+    return { entry, duplicateReason, matched };
   });
 
   const fresh = items.filter((i) => !i.duplicateReason).map((i) => i.entry);

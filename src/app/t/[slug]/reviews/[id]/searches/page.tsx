@@ -7,13 +7,7 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { and, asc, desc, eq, notInArray } from "drizzle-orm";
 import { db } from "@/db";
-import {
-  libraryReferences,
-  projects,
-  reviewSearches,
-  reviewStudies,
-  users,
-} from "@/db/schema";
+import { libraryReferences, projects, reviewSearches, reviewStudies, users } from "@/db/schema";
 import { fullDateTime } from "@/lib/dates";
 import { DISCOVERY_METHOD_LABELS } from "@/lib/prisma";
 import { getTenantReviewAccess } from "@/lib/reviews";
@@ -26,6 +20,8 @@ import { Card, EmptyState, FilterLinks, cn, formatDate } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
 import {
   deleteReviewSearch,
+  changePool,
+  editSearch,
   promoteExploratoryToFormal,
   removeStudy,
   updateStudyCategories,
@@ -48,6 +44,15 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
   const [searches, studies, [linkedProject], [approver], [locker]] = await Promise.all([
     db
       .select({
+        automationRemoved: reviewSearches.automationRemoved,
+        otherRemoved: reviewSearches.otherRemoved,
+        sourceType: reviewSearches.sourceType,
+        concepts: reviewSearches.concepts,
+        platform: reviewSearches.platform,
+        pressNote: reviewSearches.pressNote,
+        coverageFrom: reviewSearches.coverageFrom,
+        coverageTo: reviewSearches.coverageTo,
+        parentSearchId: reviewSearches.parentSearchId,
         id: reviewSearches.id,
         phase: reviewSearches.phase,
         databaseName: reviewSearches.databaseName,
@@ -62,12 +67,13 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
       .from(reviewSearches)
       .leftJoin(users, eq(reviewSearches.createdById, users.id))
       .where(and(eq(reviewSearches.tenantId, ctx.tenant.id), eq(reviewSearches.reviewId, review.id)))
-      .orderBy(desc(reviewSearches.searchedAt)),
+      .orderBy(asc(reviewSearches.position), desc(reviewSearches.searchedAt)),
     db
       .select({
         id: reviewStudies.id,
         referenceId: reviewStudies.referenceId,
         paperCode: reviewStudies.paperCode,
+        reportGroup: reviewStudies.reportGroup,
         pool: reviewStudies.pool,
         discoveryMethod: reviewStudies.discoveryMethod,
         isReview: reviewStudies.isReview,
@@ -113,21 +119,31 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
         linkedRefIds.length ? notInArray(libraryReferences.id, linkedRefIds) : undefined,
       ),
     )
-    .orderBy(asc(libraryReferences.citationKey))
-    .limit(500);
-
+    .orderBy(asc(libraryReferences.citationKey));
   const formalSearches = searches.filter((s) => s.phase === "formal");
   const totalRetrieved = formalSearches.reduce((sum, s) => sum + s.recordsRetrieved, 0);
   const totalDuplicates = formalSearches.reduce((sum, s) => sum + s.duplicatesRemoved, 0);
   const formalStudiesCount = studies.filter((s) => s.pool === "formal").length;
   const exploratoryCount = studies.length - formalStudiesCount;
 
-  const visibleStudies = studies.filter((s) => {
+  const query = textParam(searchParams.query).trim();
+  const filteredStudies = studies.filter((s) => {
+    if (
+      query &&
+      ![s.title, s.paperCode, s.authors, s.doi, s.venue, s.year].join(" ").toLowerCase().includes(query.toLowerCase())
+    )
+      return false;
     if (poolFilter === "formal") return s.pool === "formal";
     if (poolFilter === "exploratory") return s.pool === "exploratory";
     return true;
   });
 
+  filteredStudies.sort((a, b) => a.paperCode.localeCompare(b.paperCode, "en", { numeric: true }));
+  const pages = Math.max(1, Math.ceil(filteredStudies.length / 50));
+  const page = Math.max(1, Math.min(pages, Math.floor(Number(searchParams.page)) || 1));
+  const visibleStudies = filteredStudies.slice((page - 1) * 50, page * 50);
+  const pageHref = (n: number) =>
+    `?pool=${encodeURIComponent(poolFilter)}&query=${encodeURIComponent(query)}&page=${n}#study-pool`;
   const today = new Date().toISOString().slice(0, 10);
 
   return (
@@ -145,12 +161,12 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
       <div className="space-y-6">
         {!review.protocolLockedAt && (
           <div className="rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-            <strong>Methodological reminder:</strong> Your review protocol is not locked yet. For a formal PRISMA 2020
-            systematic review, finalize and lock your RQs and eligibility criteria on the{" "}
+            <strong>Exploratory work only.</strong> You can collect studies now. For a formal PRISMA 2020 systematic review,
+            finalize and lock your RQs and eligibility criteria on the{" "}
             <Link href={`${ctx.basePath}/reviews/${review.id}/protocol`} className="font-medium underline">
               Protocol
             </Link>{" "}
-            tab before running formal database searches.
+            tab before logging formal searches or promoting studies to screening.
           </div>
         )}
 
@@ -178,7 +194,17 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
         </div>
 
         {/* ---------- Boolean query builder + log search ---------- */}
-        {canContribute && <SearchLogSection tenantSlug={ctx.tenant.slug} reviewId={review.id} today={today} />}
+        {canContribute && (
+          <SearchLogSection
+            tenantSlug={ctx.tenant.slug}
+            reviewId={review.id}
+            today={today}
+            locked={!!review.protocolLockedAt}
+            initial={Object.entries(review.frameworkData)
+              .filter(([, v]) => typeof v === "string" && v.trim())
+              .map(([concept, v]) => ({ concept, synonyms: String(v) }))}
+          />
+        )}
 
         {/* ---------- Search log history ---------- */}
         <Card>
@@ -198,9 +224,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                         <span
                           className={cn(
                             "rounded-full px-2 py-0.5 text-xs font-medium",
-                            s.phase === "formal"
-                              ? "bg-indigo-50 text-indigo-700"
-                              : "bg-slate-100 text-slate-600",
+                            s.phase === "formal" ? "bg-indigo-50 text-indigo-700" : "bg-slate-100 text-slate-600",
                           )}
                         >
                           {s.phase}
@@ -212,6 +236,99 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                       <pre className="mt-1.5 whitespace-pre-wrap rounded bg-slate-50 px-2 py-1 font-mono text-xs text-slate-700">
                         {s.queryString}
                       </pre>
+                      <div className="text-xs text-slate-600">
+                        {s.platform && <p>Interface · {s.platform}</p>}
+                        {(s.coverageFrom || s.coverageTo) && (
+                          <p>
+                            Coverage · {s.coverageFrom || "Earliest"} – {s.coverageTo || "Latest"}
+                          </p>
+                        )}
+                        {s.pressNote && <p>PRESS · {s.pressNote}</p>}
+                        {s.parentSearchId && (
+                          <p>
+                            Update of{" "}
+                            {searches.find((row) => row.id === s.parentSearchId)?.databaseName ?? "previous search"}
+                          </p>
+                        )}
+                        {s.concepts.map((c, i) => (
+                          <p key={i}>
+                            {c.concept} · {c.synonyms.join(", ")}
+                          </p>
+                        ))}
+                      </div>
+                      {canContribute && (
+                        <details className="mt-2 text-xs">
+                          <summary className="cursor-pointer font-medium text-indigo-700">Edit or repeat search</summary>
+                          <ActionForm action={editSearch} className="mt-2 grid gap-2 sm:grid-cols-2">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="searchId" value={s.id} />
+                            <input type="hidden" name="phase" value={s.phase} />
+                            <input type="hidden" name="conceptsJson" value={JSON.stringify(s.concepts)} />
+                            {(
+                              [
+                                ["databaseName", "Database", "text"],
+                                ["platform", "Platform", "text"],
+                                ["automationRemoved", "Removed by automation", "number"],
+                                ["otherRemoved", "Other pre-screen removals", "number"],
+                                ["coverageFrom", "Coverage starts", "date"],
+                                ["coverageTo", "Coverage ends", "date"],
+                                ["recordsRetrieved", "Retrieved", "number"],
+                                ["duplicatesRemoved", "Duplicates", "number"],
+                                ["filtersNote", "Filters", "text"],
+                                ["pilotCheckNote", "Pilot check", "text"],
+                                ["pressNote", "PRESS peer review", "text"],
+                              ] as const
+                            ).map(([field, label, type]) => (
+                              <label key={field}>
+                                {label}
+                                <input
+                                  className="block w-full rounded border bg-surface p-2"
+                                  name={field}
+                                  type={type}
+                                  min={type === "number" ? 0 : undefined}
+                                  defaultValue={s[field] ?? ""}
+                                />
+                              </label>
+                            ))}
+                            <label>
+                              Source type
+                              <select
+                                name="sourceType"
+                                className="block rounded border bg-surface p-2"
+                                defaultValue={s.sourceType ?? "database"}
+                              >
+                                <option value="database">Database</option>
+                                <option value="register">Register</option>
+                              </select>
+                            </label>
+                            <label>
+                              Date searched
+                              <input
+                                className="block w-full rounded border bg-surface p-2"
+                                name="searchedAt"
+                                type="date"
+                                defaultValue={s.searchedAt.toISOString().slice(0, 10)}
+                              />
+                            </label>
+                            <label className="sm:col-span-2">
+                              Query
+                              <textarea
+                                className="block w-full rounded border bg-surface p-2"
+                                name="queryString"
+                                required
+                                defaultValue={s.queryString}
+                              />
+                            </label>
+                            <button className="rounded border p-2" name="intent" value="edit">
+                              Save search changes
+                            </button>
+                            <button className="rounded border p-2" name="intent" value="repeat">
+                              Log as a new run
+                            </button>
+                          </ActionForm>
+                        </details>
+                      )}
                       {(s.filtersNote || s.pilotCheckNote) && (
                         <p className="mt-1 text-xs text-slate-500">
                           {s.filtersNote && <>Filters: {s.filtersNote}</>}
@@ -250,6 +367,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
         {/* ---------- Batch Import ---------- */}
         {canContribute && (
           <BatchImportCard
+            locked={!!review.protocolLockedAt}
             tenantSlug={ctx.tenant.slug}
             reviewId={review.id}
             searches={searches.map((s) => ({ id: s.id, databaseName: s.databaseName, phase: s.phase }))}
@@ -259,6 +377,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
         {/* ---------- OpenAlex Citation Snowballing (Phase 5) ---------- */}
         {canContribute && (
           <OpenAlexDiscoveryPanel
+            locked={!!review.protocolLockedAt}
             tenantSlug={ctx.tenant.slug}
             reviewId={review.id}
             seedStudies={studies
@@ -283,6 +402,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
               </Link>
             </div>
             <AddFromLibraryForm
+              locked={!!review.protocolLockedAt}
               tenantSlug={ctx.tenant.slug}
               reviewId={review.id}
               availableRefs={availableRefs}
@@ -294,7 +414,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
         <Card>
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="font-semibold text-slate-900">Study pool ({visibleStudies.length})</h2>
+              <h2 className="font-semibold text-slate-900">Study pool ({filteredStudies.length})</h2>
               <p className="text-xs text-slate-500">
                 Categories can overlap (e.g. a foundational paper can also be primary research, §9).
               </p>
@@ -302,15 +422,67 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
             <FilterLinks
               label="Filter by pool"
               items={[
-                { href: `${ctx.basePath}/reviews/${review.id}/searches`, label: `All (${studies.length})`, active: !poolFilter },
-                { href: `${ctx.basePath}/reviews/${review.id}/searches?pool=formal`, label: `Formal (${formalStudiesCount})`, active: poolFilter === "formal" },
-                { href: `${ctx.basePath}/reviews/${review.id}/searches?pool=exploratory`, label: `Exploratory (${exploratoryCount})`, active: poolFilter === "exploratory" },
+                {
+                  href: `${ctx.basePath}/reviews/${review.id}/searches`,
+                  label: `All (${studies.length})`,
+                  active: !poolFilter,
+                },
+                {
+                  href: `${ctx.basePath}/reviews/${review.id}/searches?pool=formal`,
+                  label: `Formal (${formalStudiesCount})`,
+                  active: poolFilter === "formal",
+                },
+                {
+                  href: `${ctx.basePath}/reviews/${review.id}/searches?pool=exploratory`,
+                  label: `Exploratory (${exploratoryCount})`,
+                  active: poolFilter === "exploratory",
+                },
               ]}
             />
           </div>
 
+          <form id="study-pool" className="my-3 flex flex-wrap items-center gap-2 text-sm">
+            <input type="hidden" name="pool" value={poolFilter} />
+            <input
+              type="search"
+              name="query"
+              aria-label="Find studies in pool"
+              placeholder="Code, title, author, DOI or year"
+              defaultValue={query}
+              className="min-w-0 flex-1 rounded border bg-surface p-2"
+            />
+            <button className="rounded border p-2">Search pool</button>
+            {query && (
+              <Link className="underline" href={`?pool=${encodeURIComponent(poolFilter)}#study-pool`}>
+                Clear search
+              </Link>
+            )}
+            {page > 1 && <Link href={pageHref(page - 1)}>Previous page</Link>}
+            {pages > 1 && (
+              <span>
+                Page {page} of {pages}
+              </span>
+            )}
+            {page < pages && <Link href={pageHref(page + 1)}>Next page</Link>}
+          </form>
+          {access.canManage && visibleStudies.length > 0 && (
+            <ActionForm id="change-pool" action={changePool} className="flex flex-wrap items-center gap-3 text-xs">
+              <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+              <input type="hidden" name="reviewId" value={review.id} />
+              <select aria-label="Target pool" name="targetPool" className="rounded border bg-surface p-2">
+                <option value="exploratory">Exploratory</option>
+                <option value="formal">Formal</option>
+              </select>
+              <SubmitButton variant="secondary">Move selected studies</SubmitButton>
+              <span>Only unscreened studies can move.</span>
+            </ActionForm>
+          )}
           {visibleStudies.length === 0 ? (
-            <EmptyState>No studies in this pool yet. Import a .ris/.bib/.csv batch or add from the group library.</EmptyState>
+            <EmptyState>
+              {query
+                ? "No studies match this search."
+                : "No studies in this pool yet. Import a batch or add from the group library."}
+            </EmptyState>
           ) : (
             <ul className="divide-y divide-slate-100" aria-label="Study pool">
               {visibleStudies.map((s) => (
@@ -318,6 +490,15 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
+                        {access.canManage && (
+                          <input
+                            form="change-pool"
+                            type="checkbox"
+                            name="poolStudy"
+                            aria-label={`Move ${s.paperCode}`}
+                            value={s.id}
+                          />
+                        )}
                         <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
                           {s.paperCode}
                         </code>
@@ -325,9 +506,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                         <span
                           className={cn(
                             "rounded-full px-2 py-0.5 text-xs font-medium",
-                            s.pool === "formal"
-                              ? "bg-indigo-50 text-indigo-700"
-                              : "bg-amber-50 text-amber-800",
+                            s.pool === "formal" ? "bg-indigo-50 text-indigo-700" : "bg-amber-50 text-amber-800",
                           )}
                         >
                           {s.pool}
@@ -353,16 +532,41 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                           <input type="hidden" name="reviewId" value={review.id} />
                           <input type="hidden" name="studyId" value={s.id} />
                           <label className="flex items-center gap-1">
-                            <input type="checkbox" name="isPrimary" defaultChecked={s.isPrimary} className="size-3.5 accent-indigo-600" />
+                            <input
+                              type="checkbox"
+                              name="isPrimary"
+                              defaultChecked={s.isPrimary}
+                              className="size-3.5 accent-indigo-600"
+                            />
                             Primary
                           </label>
                           <label className="flex items-center gap-1">
-                            <input type="checkbox" name="isReview" defaultChecked={s.isReview} className="size-3.5 accent-indigo-600" />
+                            <input
+                              type="checkbox"
+                              name="isReview"
+                              defaultChecked={s.isReview}
+                              className="size-3.5 accent-indigo-600"
+                            />
                             Review
                           </label>
                           <label className="flex items-center gap-1">
-                            <input type="checkbox" name="isFoundational" defaultChecked={s.isFoundational} className="size-3.5 accent-indigo-600" />
+                            <input
+                              type="checkbox"
+                              name="isFoundational"
+                              defaultChecked={s.isFoundational}
+                              className="size-3.5 accent-indigo-600"
+                            />
                             Foundational
+                          </label>
+                          <label>
+                            Study group ID{" "}
+                            <input
+                              className="rounded border bg-surface p-1"
+                              name="reportGroup"
+                              maxLength={80}
+                              defaultValue={s.reportGroup ?? ""}
+                              placeholder="Shared by related reports"
+                            />
                           </label>
                           <SubmitButton variant="ghost" className="px-2 py-0.5 text-xs text-indigo-600">
                             Save tags
@@ -373,7 +577,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
 
                     {canContribute && (
                       <div className="flex flex-wrap items-center gap-2">
-                        {s.pool === "exploratory" && (
+                        {review.protocolLockedAt && s.pool === "exploratory" && (
                           <ActionForm
                             action={promoteExploratoryToFormal}
                             success={`${s.paperCode} moved to formal pool (pending screening)`}

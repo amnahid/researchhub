@@ -7,13 +7,7 @@
 import { notFound, redirect } from "next/navigation";
 import { asc, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import {
-  projects,
-  reviewCriteria,
-  reviewProtocolChanges,
-  reviewQuestions,
-  users,
-} from "@/db/schema";
+import { projects, reviewCriteria, reviewProtocolChanges, reviewQuestions, users } from "@/db/schema";
 import { requireTenantAccess } from "@/lib/tenant";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { fullDateTime } from "@/lib/dates";
@@ -41,11 +35,7 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
   const canEditProtocol = isLocked ? canManage : canContribute;
 
   const [rqs, criteria, changes, [linkedProject], [approver], [locker]] = await Promise.all([
-    db
-      .select()
-      .from(reviewQuestions)
-      .where(eq(reviewQuestions.reviewId, review.id))
-      .orderBy(asc(reviewQuestions.position)),
+    db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)).orderBy(asc(reviewQuestions.position)),
     db
       .select()
       .from(reviewCriteria)
@@ -185,6 +175,64 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
         </div>
 
         {/* ---------- Protocol details form ---------- */}
+        <Card>
+          <h2 className="font-semibold">Protocol record</h2>
+          <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2">
+            {Object.entries({
+              ...review.frameworkData,
+              registration: [review.registryName, review.registryId, review.registryUrl].filter(Boolean).join(" · "),
+              searchStrategy: review.searchStrategyNotes,
+              qualityPlan: review.qualityPlan,
+              synthesisPlan: review.synthesisPlan,
+            })
+              .filter(([, value]) => value)
+              .map(([key, value]) => (
+                <div key={key}>
+                  <dt className="font-medium capitalize">{key.replace(/[A-Z]/g, (m) => " " + m.toLowerCase())}</dt>
+                  <dd className="whitespace-pre-wrap break-words text-slate-600">{value}</dd>
+                </div>
+              ))}
+          </dl>
+          {review.protocolSnapshot ? (
+            <details className="mt-4">
+              <summary className="cursor-pointer font-medium text-indigo-700">Original protocol v1.0</summary>
+              <dl data-testid="protocol-baseline" className="mt-3 grid gap-3 rounded bg-slate-50 p-4 text-sm sm:grid-cols-2">
+                {Object.entries(review.protocolSnapshot).map(([key, value]) => (
+                  <div key={key} className="break-words">
+                    <dt className="font-semibold capitalize">{key.replace(/[A-Z]/g, (m) => " " + m.toLowerCase())}</dt>
+                    <dd className="whitespace-pre-wrap">
+                      {Array.isArray(value) ? (
+                        <ul className="list-inside list-disc">
+                          {value.map((item, i) => (
+                            <li key={i}>
+                              {typeof item === "string"
+                                ? item
+                                : [item.code, item.question ?? item.description, item.domain, item.applicability]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : value && typeof value === "object" ? (
+                        Object.entries(value)
+                          .filter(([, term]) => term)
+                          .map(([field, term]) => (
+                            <p key={field} className="capitalize">
+                              {field} · <span className="normal-case">{String(term)}</span>
+                            </p>
+                          ))
+                      ) : (
+                        String(value || "—")
+                      )}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+          ) : (
+            isLocked && <p className="mt-2 text-xs">This protocol was locked before snapshots were available.</p>
+          )}
+        </Card>
         <Card className="print:hidden">
           <h2 className="mb-4 font-semibold text-slate-900">Protocol details &amp; registry</h2>
           {canEditProtocol ? (
@@ -217,9 +265,15 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
                       <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
                         {ch.section}
                       </span>
-                      <span className="font-medium text-slate-900">{ch.whatChanged}</span>
+                      <span className="font-medium text-slate-900">
+                        <span className="whitespace-pre-wrap">{ch.whatChanged}</span>
+                      </span>
                     </div>
-                    <time dateTime={ch.createdAt.toISOString()} title={fullDateTime(ch.createdAt)} className="text-xs text-slate-500">
+                    <time
+                      dateTime={ch.createdAt.toISOString()}
+                      title={fullDateTime(ch.createdAt)}
+                      className="text-xs text-slate-500"
+                    >
                       {formatDate(ch.createdAt)}
                     </time>
                   </div>
@@ -249,7 +303,7 @@ function CriteriaCard({
 }: {
   title: string;
   kind: "inclusion" | "exclusion";
-  items: { id: string; code: string; description: string }[];
+  items: { id: string; code: string; description: string; domain: string | null; applicability: string | null }[];
   tenantSlug: string;
   reviewId: string;
   isLocked: boolean;
@@ -278,6 +332,7 @@ function CriteriaCard({
                   {c.code}
                 </span>
                 <span className="text-slate-800">{c.description}</span>
+                <p className="mt-1 text-xs text-slate-500">{[c.domain, c.applicability].filter(Boolean).join(" · ")}</p>
               </div>
               {canEdit && (
                 <ActionForm action={deleteCriterion} className="flex flex-wrap items-center gap-2 print:hidden">

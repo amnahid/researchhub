@@ -5,15 +5,9 @@
 
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, getTableColumns, count } from "drizzle-orm";
 import { db } from "@/db";
-import {
-  REVIEW_PHASES,
-  projects,
-  reviewChecklists,
-  reviewQuestions,
-  users,
-} from "@/db/schema";
+import { REVIEW_PHASES, projects, reviewChecklists, reviewStudies, reviewQuestions, users } from "@/db/schema";
 import { requireTenantAccess } from "@/lib/tenant";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { FORMAL_POST_LOCK_PHASES, REVIEW_PHASE_META } from "@/lib/review-templates";
@@ -29,6 +23,7 @@ import {
   deleteResearchQuestion,
   revokeTopicApproval,
   toggleChecklistItem,
+  saveChecklistNote,
   updateReviewPhase,
 } from "./actions";
 import { ReviewHeader } from "./review-header";
@@ -54,8 +49,9 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
       .where(eq(reviewQuestions.reviewId, review.id))
       .orderBy(asc(reviewQuestions.position), asc(reviewQuestions.createdAt)),
     db
-      .select()
+      .select({ ...getTableColumns(reviewChecklists), author: users.name })
       .from(reviewChecklists)
+      .leftJoin(users, eq(reviewChecklists.updatedById, users.id))
       .where(eq(reviewChecklists.reviewId, review.id))
       .orderBy(asc(reviewChecklists.position)),
     review.projectId
@@ -69,6 +65,10 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
       : Promise.resolve([]),
   ]);
 
+  const [impact] = await db
+    .select({ n: count(), pdf: count(reviewStudies.pdfFilePath) })
+    .from(reviewStudies)
+    .where(eq(reviewStudies.reviewId, review.id));
   const prelimItems = checklistItems.filter((i) => i.kind === "preliminary");
   const topicItems = checklistItems.filter((i) => i.kind === "topic_selection");
   const prelimDone = prelimItems.filter((i) => i.done).length;
@@ -141,6 +141,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
                       Review phase
                     </label>
                     <select
+                      key={review.phase}
                       id="phase-select"
                       name="phase"
                       defaultValue={review.phase}
@@ -166,9 +167,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
                 </>
               ) : (
                 <span className="text-xs text-slate-500">
-                  {review.topicApprovedAt
-                    ? "Topic approved by supervisor."
-                    : "Waiting for supervisor topic approval."}
+                  {review.topicApprovedAt ? "Topic approved by supervisor." : "Waiting for supervisor topic approval."}
                 </span>
               )}
               {linkedProject && (
@@ -196,8 +195,14 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
             <ScopeFrameworkForm tenantSlug={ctx.tenant.slug} review={review} areas={ctx.tenant.researchAreas} />
           ) : (
             <div className="space-y-2 text-sm text-slate-700">
-              <p><strong>Topic:</strong> {review.topic}</p>
-              {review.objective && <p><strong>Objective:</strong> {review.objective}</p>}
+              <p>
+                <strong>Topic:</strong> {review.topic}
+              </p>
+              {review.objective && (
+                <p>
+                  <strong>Objective:</strong> {review.objective}
+                </p>
+              )}
               {isLocked && (
                 <p className="text-xs text-slate-500">
                   Protocol is locked — only review managers can submit formal scope amendments.
@@ -303,7 +308,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
               <input type="hidden" name="reviewId" value={review.id} />
               <ConfirmButton
                 variant="danger"
-                message={`Delete "${review.title}"? This can't be undone.`}
+                message={`Delete "${review.title}"? This removes ${impact.n} studies, ${impact.pdf} PDFs and ${rqs.length} questions. This can't be undone.`}
               >
                 Delete review
               </ConfirmButton>
@@ -328,7 +333,7 @@ function ChecklistCard({
   description: string;
   tenantSlug: string;
   reviewId: string;
-  items: { id: string; label: string; done: boolean }[];
+  items: { id: string; label: string; done: boolean; note: string | null; author: string | null; updatedAt: Date | null }[];
   done: number;
   canContribute: boolean;
 }) {
@@ -374,6 +379,30 @@ function ChecklistCard({
                 </span>
                 <span className="shrink-0 text-xs text-slate-500">{item.done ? "✓ Done" : "Open"}</span>
               </div>
+            )}
+            {item.author && (
+              <p className="mt-1 text-xs text-slate-500">
+                Updated by {item.author} · {item.updatedAt?.toISOString().slice(0, 10)}
+              </p>
+            )}
+            {item.note && <p className="mt-1 whitespace-pre-wrap text-sm">{item.note}</p>}
+            {canContribute && (
+              <details className="mt-1 text-xs">
+                <summary className="cursor-pointer text-indigo-700">{item.note ? "Edit note" : "Add note"}</summary>
+                <ActionForm action={saveChecklistNote} className="mt-2 flex flex-wrap gap-2">
+                  <input type="hidden" name="tenantSlug" value={tenantSlug} />
+                  <input type="hidden" name="reviewId" value={reviewId} />
+                  <input type="hidden" name="itemId" value={item.id} />
+                  <textarea
+                    name="note"
+                    aria-label="Checklist note"
+                    maxLength={1000}
+                    defaultValue={item.note ?? ""}
+                    className="min-w-0 flex-1 rounded border bg-surface p-2"
+                  />
+                  <SubmitButton variant="secondary">Save note</SubmitButton>
+                </ActionForm>
+              </details>
             )}
           </li>
         ))}

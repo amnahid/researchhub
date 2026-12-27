@@ -12,13 +12,7 @@ import {
 import type { LiteratureReview, ReviewFrameworkData, ReviewTopicEvaluation } from "@/db/schema";
 import { addResearchQuestion, saveScopeAndFramework, saveTopicAssessment } from "./actions";
 
-export function TopicAssessmentForm({
-  tenantSlug,
-  review,
-}: {
-  tenantSlug: string;
-  review: LiteratureReview;
-}) {
+export function TopicAssessmentForm({ tenantSlug, review }: { tenantSlug: string; review: LiteratureReview }) {
   const [state, formAction, pending] = useActionState(saveTopicAssessment, undefined);
   useResultToast(state, { inlineErrors: true });
   const evalData: ReviewTopicEvaluation = review.topicEvaluation ?? {};
@@ -96,8 +90,8 @@ export function TopicAssessmentForm({
       <Card>
         <h2 className="font-semibold text-slate-900">Three exploratory tests &amp; debate signals (§2)</h2>
         <p className="mt-1 text-xs text-slate-500">
-          The Grandma test checks clarity (not novelty). The Newspaper test checks real-world context (not an academic
-          gap). Citation searching investigates actual scholarly debate.
+          The Grandma test checks clarity (not novelty). The Newspaper test checks real-world context (not an academic gap).
+          Citation searching investigates actual scholarly debate.
         </p>
 
         <div className="mt-4 space-y-4">
@@ -197,8 +191,7 @@ export function ScopeFrameworkForm({
   const v = state?.values;
   const [framework, setFramework] = useState(v?.frameworkType ?? review.frameworkType);
   const selectedContributions = new Set(review.contributionTypes ?? []);
-  const areaOptions =
-    review.researchArea && !areas.includes(review.researchArea) ? [...areas, review.researchArea] : areas;
+  const areaOptions = review.researchArea && !areas.includes(review.researchArea) ? [...areas, review.researchArea] : areas;
 
   return (
     <form action={formAction} className="space-y-4">
@@ -266,43 +259,41 @@ export function ScopeFrameworkForm({
         </div>
 
         <div className="mt-4 grid gap-4 md:grid-cols-2">
-          {framework === "picoc" && (
-            <>
-              <TextAreaField label="P — Population" name="population" rows={2} defaultValue={v?.population ?? fw.population ?? ""} />
-              <TextAreaField label="I — Intervention" name="intervention" rows={2} defaultValue={v?.intervention ?? fw.intervention ?? ""} />
-              <TextAreaField label="C — Comparison" name="comparison" rows={2} defaultValue={v?.comparison ?? fw.comparison ?? ""} />
-              <TextAreaField label="O — Outcome" name="outcome" rows={2} defaultValue={v?.outcome ?? fw.outcome ?? ""} />
-              <TextAreaField label="C — Context" name="context" rows={2} defaultValue={v?.context ?? fw.context ?? ""} className="md:col-span-2" />
-            </>
-          )}
-          {framework === "pcc" && (
-            <>
-              <TextAreaField label="P — Population" name="population" rows={2} defaultValue={v?.population ?? fw.population ?? ""} />
-              <TextAreaField label="C — Concept" name="concept" rows={2} defaultValue={v?.concept ?? fw.concept ?? ""} />
-              <TextAreaField label="C — Context" name="context" rows={2} defaultValue={v?.context ?? fw.context ?? ""} className="md:col-span-2" />
-            </>
-          )}
-          {framework === "custom" && (
-            <TextAreaField
-              label="Custom scope dimensions"
-              name="customNotes"
-              rows={3}
-              defaultValue={v?.customNotes ?? fw.customNotes ?? ""}
-              className="md:col-span-2"
-            />
-          )}
-          <Field
-            label="Study design extension (optional)"
-            name="studyDesign"
-            placeholder="e.g. Simulation, hardware implementation, real-world flight"
-            defaultValue={v?.studyDesign ?? fw.studyDesign ?? ""}
-          />
-          <Field
-            label="Time period extension (optional)"
-            name="timePeriod"
-            placeholder="e.g. 2018–2026"
-            defaultValue={v?.timePeriod ?? fw.timePeriod ?? ""}
-          />
+          {(
+            [
+              ["population", framework === "spider" ? "S — Sample" : "P — Population", framework !== "custom"],
+              [
+                "intervention",
+                framework === "peco" ? "E — Exposure" : "I — Intervention",
+                ["picoc", "pico", "peco"].includes(framework),
+              ],
+              ["comparison", "C — Comparison", ["picoc", "pico", "peco"].includes(framework)],
+              ["outcome", framework === "spider" ? "E — Evaluation" : "O — Outcome", !["custom", "pcc"].includes(framework)],
+              [
+                "concept",
+                framework === "spider" ? "PI — Phenomenon of interest" : "C — Concept",
+                ["spider", "pcc"].includes(framework),
+              ],
+              ["context", "C — Context", ["picoc", "pcc"].includes(framework)],
+              [
+                "customNotes",
+                framework === "spider" ? "R — Research type" : "Custom scope dimensions",
+                ["spider", "custom"].includes(framework),
+              ],
+              ["studyDesign", framework === "spider" ? "D — Design" : "Study design extension (optional)", true],
+              ["timePeriod", "Time period extension (optional)", true],
+            ] as const
+          ).map(([name, label, visible]) => (
+            <div key={name} hidden={!visible && !state?.errors?.[name]}>
+              <TextAreaField
+                name={name}
+                label={label}
+                rows={2}
+                defaultValue={v?.[name] ?? fw[name] ?? ""}
+                errors={state?.errors?.[name]}
+              />
+            </div>
+          ))}
         </div>
       </div>
 
@@ -345,6 +336,7 @@ export function ScopeFrameworkForm({
         <TextAreaField
           label="Amendment rationale (required — protocol is locked)"
           name="changeRationale"
+          defaultValue={state?.values?.changeRationale ?? ""}
           required
           rows={2}
           placeholder="Explain why scope or framework is changing after the protocol lock."
@@ -401,6 +393,7 @@ export function AddResearchQuestionForm({
         <Field
           label="Amendment rationale (required — protocol is locked)"
           name="changeRationale"
+          defaultValue={state?.values?.changeRationale ?? ""}
           required
           placeholder="Why is this RQ being added post-lock?"
           errors={state?.errors?.changeRationale}

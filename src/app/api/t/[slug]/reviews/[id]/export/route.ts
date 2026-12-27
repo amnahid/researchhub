@@ -13,10 +13,18 @@
 // Strictly tenant- and group-permission-checked + rate-limited.
 // =============================================================
 
-import { and, asc, eq } from "drizzle-orm";
+import { archive, workbook, wordDocument, type Workbook } from "@/lib/review-office";
+import { PRISMA_2020_ITEMS } from "@/lib/prisma";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   libraryReferences,
+  reviewAnswers,
+  reviewOutcomes,
+  reviewChecklists,
+  reviewTargetVenues,
+  reviewProtocolChanges,
+  reviewManuscriptVersions,
   reviewCriteria,
   reviewExistingReviews,
   reviewExtractionFields,
@@ -59,10 +67,7 @@ import { toRisFile } from "@/lib/ris";
 import { logSecurityEvent } from "@/lib/security-log";
 import { getTenantApiAccess } from "@/lib/tenant";
 
-export async function GET(
-  req: Request,
-  routeCtx: RouteContext<"/api/t/[slug]/reviews/[id]/export">,
-) {
+export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/reviews/[id]/export">) {
   const { slug, id } = await routeCtx.params;
   const apiAccess = await getTenantApiAccess(slug);
   if (!apiAccess.ok) return apiAccess.response;
@@ -88,9 +93,13 @@ export async function GET(
   const format = params.get("format") ?? "prisma-svg";
   const poolParam = params.get("pool") ?? "included";
 
+  const prefix =
+    access.review.title.replace(/[^a-z0-9]+/gi, "-").slice(0, 52) +
+    "-" +
+    access.review.id.slice(0, 8).replace(/[^a-z0-9]/gi, "");
   const headers = (contentType: string, filename: string) => ({
     "Content-Type": contentType,
-    "Content-Disposition": `attachment; filename="${filename}"`,
+    "Content-Disposition": `attachment; filename="${prefix}-${filename}"`,
     "Cache-Control": "private, no-store",
     "X-Content-Type-Options": "nosniff",
   });
@@ -100,6 +109,9 @@ export async function GET(
       db
         .select({
           phase: reviewSearches.phase,
+          sourceType: reviewSearches.sourceType,
+          automationRemoved: reviewSearches.automationRemoved,
+          otherRemoved: reviewSearches.otherRemoved,
           recordsRetrieved: reviewSearches.recordsRetrieved,
           duplicatesRemoved: reviewSearches.duplicatesRemoved,
         })
@@ -110,6 +122,7 @@ export async function GET(
           pool: reviewStudies.pool,
           discoveryMethod: reviewStudies.discoveryMethod,
           screeningStage: reviewStudies.screeningStage,
+          reportGroup: reviewStudies.reportGroup,
           finalDecision: reviewStudies.finalDecision,
           fullTextStatus: reviewStudies.fullTextStatus,
           exclusionCriterionId: reviewStudies.exclusionCriterionId,
@@ -167,9 +180,16 @@ export async function GET(
           url: libraryReferences.url,
         })
         .from(reviewStudies)
-        .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+        .innerJoin(
+          libraryReferences,
+          and(
+            eq(reviewStudies.referenceId, libraryReferences.id),
+            eq(libraryReferences.groupId, access.review.groupId),
+            eq(libraryReferences.tenantId, ctx.tenant.id),
+          ),
+        )
         .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, access.review.id)))
-        .orderBy(asc(reviewStudies.paperCode)),
+        .orderBy(sql`length(${reviewStudies.paperCode})`, asc(reviewStudies.paperCode)),
       db
         .select({ id: reviewCriteria.id, code: reviewCriteria.code, description: reviewCriteria.description })
         .from(reviewCriteria)
@@ -214,10 +234,7 @@ export async function GET(
           s.isReview ? "Review" : null,
           s.isFoundational ? "Foundational" : null,
         ].filter(Boolean);
-        const exclusion = [
-          s.exclusionCriterionId ? ecById.get(s.exclusionCriterionId) : null,
-          s.exclusionReason,
-        ]
+        const exclusion = [s.exclusionCriterionId ? ecById.get(s.exclusionCriterionId) : null, s.exclusionReason]
           .filter(Boolean)
           .join(" — ");
         return [
@@ -235,7 +252,10 @@ export async function GET(
           `${s.passCompleted}/4`,
           s.finalDecision,
           exclusion,
-          s.rqIds.map((qid) => rqById.get(qid)).filter(Boolean).join("; "),
+          s.rqIds
+            .map((qid) => rqById.get(qid))
+            .filter(Boolean)
+            .join("; "),
         ];
       });
       return new Response(toCsv(header, csvRows), {
@@ -249,20 +269,14 @@ export async function GET(
           .select()
           .from(reviewExtractionFields)
           .where(
-            and(
-              eq(reviewExtractionFields.tenantId, ctx.tenant.id),
-              eq(reviewExtractionFields.reviewId, access.review.id),
-            ),
+            and(eq(reviewExtractionFields.tenantId, ctx.tenant.id), eq(reviewExtractionFields.reviewId, access.review.id)),
           )
           .orderBy(asc(reviewExtractionFields.position)),
         db
           .select()
           .from(reviewExtractionValues)
           .where(
-            and(
-              eq(reviewExtractionValues.tenantId, ctx.tenant.id),
-              eq(reviewExtractionValues.reviewId, access.review.id),
-            ),
+            and(eq(reviewExtractionValues.tenantId, ctx.tenant.id), eq(reviewExtractionValues.reviewId, access.review.id)),
           ),
       ]);
       const visibleFields = starterOnly ? fields.filter((f) => f.isStarter) : fields;
@@ -315,12 +329,7 @@ export async function GET(
     const existingRows = await db
       .select()
       .from(reviewExistingReviews)
-      .where(
-        and(
-          eq(reviewExistingReviews.tenantId, ctx.tenant.id),
-          eq(reviewExistingReviews.reviewId, access.review.id),
-        ),
-      )
+      .where(and(eq(reviewExistingReviews.tenantId, ctx.tenant.id), eq(reviewExistingReviews.reviewId, access.review.id)))
       .orderBy(asc(reviewExistingReviews.createdAt));
     const dimensions =
       access.review.existingReviewDimensions.length > 0
@@ -369,6 +378,17 @@ export async function GET(
   }
 
   if (
+    [
+      "docx",
+      "xlsx",
+      "bundle",
+      "json",
+      "csv-quality",
+      "csv-prisma",
+      "csv-exclusions",
+      "csv-verified-gaps",
+      "csv-values",
+    ].includes(format) ||
     format === "quality-svg" ||
     format === "synthesis-svg" ||
     format === "markdown" ||
@@ -379,10 +399,14 @@ export async function GET(
       db
         .select({
           id: reviewStudies.id,
+          volume: libraryReferences.volume,
+          pages: libraryReferences.pages,
+          url: libraryReferences.url,
           paperCode: reviewStudies.paperCode,
           pool: reviewStudies.pool,
           discoveryMethod: reviewStudies.discoveryMethod,
           screeningStage: reviewStudies.screeningStage,
+          reportGroup: reviewStudies.reportGroup,
           finalDecision: reviewStudies.finalDecision,
           fullTextStatus: reviewStudies.fullTextStatus,
           exclusionCriterionId: reviewStudies.exclusionCriterionId,
@@ -397,9 +421,16 @@ export async function GET(
           doi: libraryReferences.doi,
         })
         .from(reviewStudies)
-        .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+        .innerJoin(
+          libraryReferences,
+          and(
+            eq(reviewStudies.referenceId, libraryReferences.id),
+            eq(libraryReferences.groupId, access.review.groupId),
+            eq(libraryReferences.tenantId, ctx.tenant.id),
+          ),
+        )
         .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, access.review.id)))
-        .orderBy(asc(reviewStudies.paperCode)),
+        .orderBy(sql`length(${reviewStudies.paperCode})`, asc(reviewStudies.paperCode)),
       db
         .select({ id: reviewQualityCriteria.id, code: reviewQualityCriteria.code, question: reviewQualityCriteria.question })
         .from(reviewQualityCriteria)
@@ -410,16 +441,14 @@ export async function GET(
           studyId: reviewQualityAssessments.studyId,
           criterionId: reviewQualityAssessments.criterionId,
           judgment: reviewQualityAssessments.judgment,
+          note: reviewQualityAssessments.note,
         })
         .from(reviewQualityAssessments)
         .where(
-          and(
-            eq(reviewQualityAssessments.tenantId, ctx.tenant.id),
-            eq(reviewQualityAssessments.reviewId, access.review.id),
-          ),
+          and(eq(reviewQualityAssessments.tenantId, ctx.tenant.id), eq(reviewQualityAssessments.reviewId, access.review.id)),
         ),
       db
-        .select({ id: reviewTaxonomyNodes.id, name: reviewTaxonomyNodes.name })
+        .select({ id: reviewTaxonomyNodes.id, name: reviewTaxonomyNodes.name, parentId: reviewTaxonomyNodes.parentId })
         .from(reviewTaxonomyNodes)
         .where(and(eq(reviewTaxonomyNodes.tenantId, ctx.tenant.id), eq(reviewTaxonomyNodes.reviewId, access.review.id)))
         .orderBy(asc(reviewTaxonomyNodes.position)),
@@ -431,10 +460,7 @@ export async function GET(
         .select({ id: reviewExtractionFields.id, label: reviewExtractionFields.label })
         .from(reviewExtractionFields)
         .where(
-          and(
-            eq(reviewExtractionFields.tenantId, ctx.tenant.id),
-            eq(reviewExtractionFields.reviewId, access.review.id),
-          ),
+          and(eq(reviewExtractionFields.tenantId, ctx.tenant.id), eq(reviewExtractionFields.reviewId, access.review.id)),
         )
         .orderBy(asc(reviewExtractionFields.position)),
       db
@@ -442,13 +468,15 @@ export async function GET(
           studyId: reviewExtractionValues.studyId,
           fieldId: reviewExtractionValues.fieldId,
           status: reviewExtractionValues.status,
+          value: reviewExtractionValues.value,
+          unit: reviewExtractionValues.unit,
+          condition: reviewExtractionValues.conditionNote,
+          source: reviewExtractionValues.sourceLocation,
+          pilot: reviewExtractionValues.isPilot,
         })
         .from(reviewExtractionValues)
         .where(
-          and(
-            eq(reviewExtractionValues.tenantId, ctx.tenant.id),
-            eq(reviewExtractionValues.reviewId, access.review.id),
-          ),
+          and(eq(reviewExtractionValues.tenantId, ctx.tenant.id), eq(reviewExtractionValues.reviewId, access.review.id)),
         ),
     ]);
 
@@ -463,7 +491,21 @@ export async function GET(
       });
     }
 
-    const chartsData = computeSynthesisCharts(targetStudies, taxNodes, taxLinks, extFields, extValues);
+    const nodesById = new Map(taxNodes.map((node) => [node.id, node]));
+    const paths = taxNodes.map((node) => {
+      const names = [node.name];
+      const visited = new Set([node.id]);
+      let parent = node.parentId;
+      while (parent && !visited.has(parent)) {
+        visited.add(parent);
+        const ancestor = nodesById.get(parent);
+        if (!ancestor) break;
+        names.unshift(ancestor.name);
+        parent = ancestor.parentId;
+      }
+      return { ...node, name: names.join(" / ") };
+    });
+    const chartsData = computeSynthesisCharts(targetStudies, paths, taxLinks, extFields, extValues);
     if (format === "synthesis-svg") {
       return new Response(renderSynthesisSvg(chartsData), {
         headers: headers("image/svg+xml; charset=utf-8", "review-synthesis-charts.svg"),
@@ -471,7 +513,7 @@ export async function GET(
     }
 
     if (format === "vosviewer-csv") {
-      const nodeNameById = new Map(taxNodes.map((n) => [n.id, n.name]));
+      const nodeNameById = new Map(paths.map((n) => [n.id, n.name]));
       const namesByStudy = new Map<string, string[]>();
       for (const link of taxLinks) {
         const name = nodeNameById.get(link.nodeId);
@@ -488,18 +530,26 @@ export async function GET(
     // markdown or latex
     const [rqs, criteria, searches, gaps, gapLinks] = await Promise.all([
       db
-        .select({ code: reviewQuestions.code, question: reviewQuestions.question })
+        .select({ id: reviewQuestions.id, code: reviewQuestions.code, question: reviewQuestions.question })
         .from(reviewQuestions)
         .where(eq(reviewQuestions.reviewId, access.review.id))
         .orderBy(asc(reviewQuestions.position)),
       db
-        .select({ id: reviewCriteria.id, kind: reviewCriteria.kind, code: reviewCriteria.code, description: reviewCriteria.description })
+        .select({
+          id: reviewCriteria.id,
+          kind: reviewCriteria.kind,
+          code: reviewCriteria.code,
+          description: reviewCriteria.description,
+        })
         .from(reviewCriteria)
         .where(eq(reviewCriteria.reviewId, access.review.id))
         .orderBy(asc(reviewCriteria.position)),
       db
         .select({
           phase: reviewSearches.phase,
+          sourceType: reviewSearches.sourceType,
+          automationRemoved: reviewSearches.automationRemoved,
+          otherRemoved: reviewSearches.otherRemoved,
           databaseName: reviewSearches.databaseName,
           queryString: reviewSearches.queryString,
           recordsRetrieved: reviewSearches.recordsRetrieved,
@@ -567,14 +617,190 @@ export async function GET(
       })),
     };
 
-    if (format === "markdown") {
-      return new Response(renderReviewMarkdown(bundle), {
-        headers: headers("text/markdown; charset=utf-8", "review-manuscript.md"),
-      });
+    const rid = access.review.id;
+    const [items, existing, answers, outcomes] = await Promise.all([
+      db.select().from(reviewChecklists).where(eq(reviewChecklists.reviewId, rid)),
+      db.select().from(reviewExistingReviews).where(eq(reviewExistingReviews.reviewId, rid)),
+      db.select().from(reviewAnswers).where(eq(reviewAnswers.reviewId, rid)),
+      db.select().from(reviewOutcomes).where(eq(reviewOutcomes.reviewId, rid)),
+    ]);
+    const code = new Map(studies.map((s) => [s.id, s.paperCode]));
+    const fields = new Map(extFields.map((f) => [f.id, f.label]));
+    const questions = new Map(rqs.map((q) => [q.id, q.code]));
+    const judgments = new Map(qAssessments.map((row) => [row.studyId + ":" + row.criterionId, row]));
+    const selected = new Set(targetIds);
+    const tables = {
+      "Search log": [
+        ["Source", "Query", "Retrieved", "Duplicates"],
+        ...bundle.searches.map((s) => [s.databaseName, s.queryString, s.recordsRetrieved, s.duplicatesRemoved]),
+      ],
+      "Existing reviews": [
+        ["Title", "Authors", "Databases", "Eligibility"],
+        ...existing.map((r) => [r.title, r.authorsYear, r.databasesSearched, r.criteriaSummary]),
+      ],
+      Quality: [
+        ["Study", "Criterion", "Judgment", "Note"],
+        ...targetStudies.flatMap((study) =>
+          qCriteria.map((c) => {
+            const record = judgments.get(study.id + ":" + c.id);
+            return [study.paperCode, c.code, record?.judgment ?? "Unassessed", record?.note];
+          }),
+        ),
+      ],
+      "Verified gaps": [
+        ["Gap", "Formulation", "Supporting", "Challenging"],
+        ...bundle.gaps
+          .filter((g) => g.status === "verified")
+          .map((g) => [g.title, g.cautiousFormulation, g.supportsCount, g.challengesCount]),
+      ],
+      Answers: [
+        ["RQ", "Synthesis", "Certainty", "Rationale", "Studies"],
+        ...answers.map((r) => [
+          questions.get(r.questionId),
+          r.answer,
+          r.certainty,
+          r.rationale,
+          r.studyIds.map((id) => code.get(id)).join(", "),
+        ]),
+      ],
+      Outcomes: [
+        ["Study", "Metric", "Value", "Unit", "Conditions", "Quote", "Page"],
+        ...outcomes
+          .filter((o) => selected.has(o.studyId))
+          .map((o) => [code.get(o.studyId), o.metric, o.value, o.unit, o.conditionNote, o.quote, o.page]),
+      ],
+      Extraction: [
+        ["Study", "Field", "Status", "Value", "Unit", "Condition", "Source", "Pilot"],
+        ...extValues
+          .filter((v) => selected.has(v.studyId))
+          .map((v) => [
+            code.get(v.studyId),
+            fields.get(v.fieldId),
+            v.status,
+            v.value,
+            v.unit,
+            v.condition,
+            v.source,
+            v.pilot ? "Yes" : "No",
+          ]),
+      ],
+      Exclusions: [
+        ["Study", "Title", "DOI", "Criterion", "Reason"],
+        ...studies
+          .filter((s) => s.finalDecision === "excluded_ft")
+          .map((s) => [
+            s.paperCode,
+            s.title,
+            s.doi,
+            criteriaById.get(s.exclusionCriterionId ?? "")?.code,
+            s.exclusionReason,
+          ]),
+      ],
+      PRISMA: [
+        ["Section", "Item", "Reported", "Location"],
+        ...PRISMA_2020_ITEMS.map((i) => {
+          const saved = items.find((row) => row.kind === "prisma_2020" && row.itemKey === i.key);
+          return [i.section, i.label, saved?.done ? "Yes" : "No", saved?.note];
+        }),
+      ],
+    } satisfies Workbook;
+    const sheets: Workbook = {
+      Inventory: [
+        ["Study", "Title", "Authors", "Year", "Venue", "DOI", "Pool", "Decision"],
+        ...studies.map((s) => [s.paperCode, s.title, s.authors, s.year, s.venue, s.doi, s.pool, s.finalDecision]),
+      ],
+      ...tables,
+    };
+    const csv = (rows: unknown[][]) => toCsv(rows[0].map(String), rows.slice(1));
+    const name: Record<string, string> = {
+      "csv-quality": "Quality",
+      "csv-prisma": "PRISMA",
+      "csv-verified-gaps": "Verified gaps",
+      "csv-values": "Extraction",
+      "csv-exclusions": "Exclusions",
+    };
+    if (Object.hasOwn(name, format))
+      return new Response(csv(sheets[name[format]]), { headers: headers("text/csv; charset=utf-8", format + ".csv") });
+    const binary = (data: Uint8Array, type: string, file: string) =>
+      new Response(new Uint8Array(data), { headers: headers(type, file) });
+    if (format === "xlsx")
+      return binary(workbook(sheets), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "evidence.xlsx");
+    if (format === "json") {
+      // Intentionally omit individual ballots, private observations and file storage paths.
+      const [venues, changes, history, records, logs, definitions, fullGaps, links, qualityCriteria] = await Promise.all([
+        db.select().from(reviewTargetVenues).where(eq(reviewTargetVenues.reviewId, rid)),
+        db.select().from(reviewProtocolChanges).where(eq(reviewProtocolChanges.reviewId, rid)),
+        db.select().from(reviewManuscriptVersions).where(eq(reviewManuscriptVersions.reviewId, rid)),
+        db
+          .select()
+          .from(reviewStudies)
+          .where(and(eq(reviewStudies.reviewId, rid), eq(reviewStudies.tenantId, ctx.tenant.id))),
+        db.select().from(reviewSearches).where(eq(reviewSearches.reviewId, rid)),
+        db.select().from(reviewExtractionFields).where(eq(reviewExtractionFields.reviewId, rid)),
+        db.select().from(reviewGaps).where(eq(reviewGaps.reviewId, rid)),
+        db.select().from(reviewGapLinks).where(eq(reviewGapLinks.reviewId, rid)),
+        db.select().from(reviewQualityCriteria).where(eq(reviewQualityCriteria.reviewId, rid)),
+      ]);
+      return new Response(
+        JSON.stringify(
+          {
+            schema: 1,
+            review: access.review,
+            rqs,
+            criteria,
+            logs,
+            studies,
+            records: records.map((r) => ({ ...r, pdfFilePath: undefined })),
+            items,
+            existing,
+            answers,
+            outcomes,
+            venues,
+            changes,
+            history,
+            definitions,
+            extValues,
+            fullGaps,
+            links,
+            qualityCriteria,
+            qAssessments,
+            taxNodes,
+            taxLinks,
+          },
+          null,
+          2,
+        ),
+        { headers: headers("application/json", "review.json") },
+      );
     }
-    return new Response(renderReviewLatex(bundle), {
-      headers: headers("application/x-tex; charset=utf-8", "review-manuscript.tex"),
-    });
+    const publication = { ...bundle, tables };
+    const md = renderReviewMarkdown(publication);
+    if (format === "markdown")
+      return new Response(md, { headers: headers("text/markdown; charset=utf-8", "review-manuscript.md") });
+    if (format === "docx")
+      return binary(
+        wordDocument(md),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "manuscript.docx",
+      );
+    const latex = renderReviewLatex(publication, params.get("publisher"), prefix + "-review-studies");
+    if (format === "bundle")
+      return binary(
+        archive({
+          "manuscript.md": md,
+          "manuscript.tex": latex,
+          "manuscript.docx": wordDocument(md),
+          [prefix + "-review-studies.bib"]: toBibtexFile(targetStudies),
+          "evidence.xlsx": workbook(sheets),
+          "prisma.svg": renderPrismaSvg(prisma),
+          "quality.svg": renderQualitySvg(qualitySummary),
+          "synthesis.svg": renderSynthesisSvg(chartsData),
+          ...Object.fromEntries(Object.entries(sheets).map(([name, rows]) => [name + ".csv", csv(rows)])),
+        }),
+        "application/zip",
+        "submission.zip",
+      );
+    return new Response(latex, { headers: headers("application/x-tex; charset=utf-8", "review-manuscript.tex") });
   }
 
   if (format !== "bib" && format !== "ris") {
@@ -604,9 +830,16 @@ export async function GET(
       url: libraryReferences.url,
     })
     .from(reviewStudies)
-    .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+    .innerJoin(
+      libraryReferences,
+      and(
+        eq(reviewStudies.referenceId, libraryReferences.id),
+        eq(libraryReferences.groupId, access.review.groupId),
+        eq(libraryReferences.tenantId, ctx.tenant.id),
+      ),
+    )
     .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, access.review.id)))
-    .orderBy(asc(reviewStudies.paperCode));
+    .orderBy(sql`length(${reviewStudies.paperCode})`, asc(reviewStudies.paperCode));
 
   const filtered = rows.filter((r) => {
     if (poolParam === "all") return true;

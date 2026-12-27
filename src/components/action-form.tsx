@@ -16,13 +16,14 @@ import type { FormState } from "@/lib/form-state";
 import { useToast } from "./toast";
 
 type Props = {
+  id?: string;
   action: (formData: FormData) => Promise<FormState | void>;
   success?: string;
   className?: string;
   children: ReactNode;
 };
 
-export function ActionForm({ action, success, className, children }: Props) {
+export function ActionForm({ id, action, success, className, children }: Props) {
   const toast = useToast();
   // The toast is shown straight from here (not from an effect after the
   // re-render): the action often removes this very form, e.g. "Log out" on
@@ -38,7 +39,7 @@ export function ActionForm({ action, success, className, children }: Props) {
     return { success: text };
   }, undefined);
   return (
-    <form action={formAction} className={className}>
+    <form id={id} action={formAction} className={className}>
       {children}
     </form>
   );

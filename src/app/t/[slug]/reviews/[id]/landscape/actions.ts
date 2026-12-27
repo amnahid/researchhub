@@ -20,6 +20,7 @@ import {
   literatureReviews,
   reviewExistingReviews,
   reviewGapLinks,
+  reviewStudies,
   reviewGaps,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
@@ -68,14 +69,43 @@ export async function updateExistingReviewMatrixConfig(_prev: FormState, formDat
     return { message: "Add at least one comparison dimension column." };
   }
 
-  const proposedCoverageNote = String(formData.get("proposedCoverageNote") ?? "").trim().slice(0, 100);
+  const current = review.existingReviewDimensions.length
+    ? review.existingReviewDimensions
+    : DEFAULT_EXISTING_REVIEW_DIMENSIONS;
+  const removed = current.filter((d) => !dims.includes(d));
+  const added = dims.filter((d) => !current.includes(d));
+  if (removed.length && (added.length !== 1 || removed.length !== 1))
+    return { message: "Rename one dimension at a time to preserve existing matrix entries." };
+  const proposedCoverageNote = String(formData.get("proposedCoverageNote") ?? "")
+    .trim()
+    .slice(0, 100);
   const proposedCells: Record<string, string> = {};
   for (const dim of dims) {
-    const rawVal = String(formData.get(`proposed__${dim}`) ?? "Yes").trim().slice(0, 60);
+    const rawVal = String(
+      formData.get(`proposed__${dim}`) ??
+        (removed.length && dim === added[0] ? formData.get(`proposed__${removed[0]}`) : null) ??
+        "Yes",
+    )
+      .trim()
+      .slice(0, 60);
     proposedCells[dim] = rawVal || "Yes";
   }
 
   await db.transaction(async (tx) => {
+    if (removed.length) {
+      const rows = await tx.select().from(reviewExistingReviews).where(eq(reviewExistingReviews.reviewId, review.id));
+      for (const r of rows) {
+        const cells = { ...r.matrixCells };
+        if (Object.hasOwn(cells, removed[0])) {
+          const value = cells[removed[0]];
+          delete cells[removed[0]];
+          await tx
+            .update(reviewExistingReviews)
+            .set({ matrixCells: { ...cells, [added[0]]: value } })
+            .where(eq(reviewExistingReviews.id, r.id));
+        }
+      }
+    }
     await tx
       .update(literatureReviews)
       .set({
@@ -157,12 +187,12 @@ export async function saveExistingReview(_prev: FormState, formData: FormData): 
   }
 
   const dimensions =
-    review.existingReviewDimensions.length > 0
-      ? review.existingReviewDimensions
-      : DEFAULT_EXISTING_REVIEW_DIMENSIONS;
+    review.existingReviewDimensions.length > 0 ? review.existingReviewDimensions : DEFAULT_EXISTING_REVIEW_DIMENSIONS;
   const matrixCells: Record<string, string> = {};
   dimensions.forEach((dim, idx) => {
-    const val = String(formData.get(`dim__${idx}`) ?? "").trim().slice(0, 80);
+    const val = String(formData.get(`dim__${idx}`) ?? "")
+      .trim()
+      .slice(0, 80);
     if (val) matrixCells[dim] = val;
   });
 
@@ -290,7 +320,7 @@ export async function createResearchGap(_prev: FormState, formData: FormData): P
     };
   }
   const d = parsed.data;
-
+  if (d.status === "verified") return { message: "First link two supporting studies to verify this gap." };
   await db.transaction(async (tx) => {
     await tx.insert(reviewGaps).values({
       tenantId: ctx.tenant.id,
@@ -332,16 +362,27 @@ export async function updateResearchGapStatus(formData: FormData): Promise<FormS
   const statusParsed = z.enum(GAP_STATUSES).safeParse(String(formData.get("status") ?? ""));
   if (!statusParsed.success) return { message: "Choose a valid gap status." };
 
+  if (statusParsed.data === "verified") {
+    const links = await db
+      .select()
+      .from(reviewGapLinks)
+      .innerJoin(reviewStudies, eq(reviewStudies.id, reviewGapLinks.studyId))
+      .where(
+        and(
+          eq(reviewGapLinks.reviewId, review.id),
+          eq(reviewGapLinks.gapId, gapId),
+          eq(reviewGapLinks.stance, "supports"),
+          eq(reviewStudies.reviewId, review.id),
+          eq(reviewStudies.pool, "formal"),
+          eq(reviewStudies.finalDecision, "included"),
+        ),
+      );
+    if (links.length < 2) return { message: "Verification requires at least two included supporting studies." };
+  }
   await db
     .update(reviewGaps)
     .set({ status: statusParsed.data, updatedAt: new Date() })
-    .where(
-      and(
-        eq(reviewGaps.id, gapId),
-        eq(reviewGaps.tenantId, ctx.tenant.id),
-        eq(reviewGaps.reviewId, review.id),
-      ),
-    );
+    .where(and(eq(reviewGaps.id, gapId), eq(reviewGaps.tenantId, ctx.tenant.id), eq(reviewGaps.reviewId, review.id)));
   await db
     .update(literatureReviews)
     .set({ updatedAt: new Date() })
@@ -358,13 +399,7 @@ export async function deleteResearchGap(formData: FormData): Promise<FormState> 
 
   const [deleted] = await db
     .delete(reviewGaps)
-    .where(
-      and(
-        eq(reviewGaps.id, gapId),
-        eq(reviewGaps.tenantId, ctx.tenant.id),
-        eq(reviewGaps.reviewId, review.id),
-      ),
-    )
+    .where(and(eq(reviewGaps.id, gapId), eq(reviewGaps.tenantId, ctx.tenant.id), eq(reviewGaps.reviewId, review.id)))
     .returning({ title: reviewGaps.title });
   if (!deleted) return { message: "Research gap not found." };
 
@@ -401,18 +436,14 @@ export async function addGapStudyLink(_prev: FormState, formData: FormData): Pro
     db
       .select({ id: reviewGaps.id })
       .from(reviewGaps)
-      .where(
-        and(
-          eq(reviewGaps.id, d.gapId),
-          eq(reviewGaps.tenantId, ctx.tenant.id),
-          eq(reviewGaps.reviewId, review.id),
-        ),
-      ),
+      .where(and(eq(reviewGaps.id, d.gapId), eq(reviewGaps.tenantId, ctx.tenant.id), eq(reviewGaps.reviewId, review.id))),
     validateReviewStudyLink(ctx.tenant.id, review.id, d.studyId),
   ]);
   if (!gap) return { message: "Research gap not found." };
   if (!validStudy) return { message: "Selected study does not belong to this review." };
-
+  const [study] = await db.select().from(reviewStudies).where(eq(reviewStudies.id, d.studyId));
+  if (study?.pool !== "formal" || study.finalDecision.startsWith("excluded") || study.finalDecision === "background_only")
+    return { message: "Use a formal study that has not been excluded." };
   await db.transaction(async (tx) => {
     await tx
       .insert(reviewGapLinks)
@@ -450,20 +481,47 @@ export async function removeGapStudyLink(formData: FormData): Promise<FormState>
   const [deleted] = await db
     .delete(reviewGapLinks)
     .where(
-      and(
-        eq(reviewGapLinks.id, linkId),
-        eq(reviewGapLinks.tenantId, ctx.tenant.id),
-        eq(reviewGapLinks.reviewId, review.id),
-      ),
+      and(eq(reviewGapLinks.id, linkId), eq(reviewGapLinks.tenantId, ctx.tenant.id), eq(reviewGapLinks.reviewId, review.id)),
     )
     .returning({ gapId: reviewGapLinks.gapId });
   if (!deleted) return { message: "Evidence link not found." };
 
   await db
     .update(reviewGaps)
-    .set({ updatedAt: new Date() })
+    .set({ status: "candidate", updatedAt: new Date() })
     .where(and(eq(reviewGaps.id, deleted.gapId), eq(reviewGaps.tenantId, ctx.tenant.id)));
 
   refreshLandscape(ctx.basePath, review.id);
   return { success: "Evidence link removed" };
+}
+
+export async function promoteNote(fd: FormData): Promise<FormState> {
+  const {
+    ctx,
+    access: { review },
+  } = await loadReview(fd);
+  const [st] = await db
+    .select()
+    .from(reviewStudies)
+    .where(
+      and(
+        eq(reviewStudies.reviewId, review.id),
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+        eq(reviewStudies.id, String(fd.get("studyId"))),
+      ),
+    );
+  const note = st?.potentialGap || st?.debateEvidence;
+  if (!note) return { message: "No source note found." };
+  await db
+    .insert(reviewGaps)
+    .values({
+      reviewId: review.id,
+      tenantId: ctx.tenant.id,
+      createdById: ctx.user.id,
+      title: st.paperCode + " · " + note.slice(0, 140),
+      cautiousFormulation: note,
+      debateSignal: st.debateEvidence,
+    });
+  refreshLandscape(ctx.basePath, review.id);
+  return { success: "Candidate created from " + st.paperCode };
 }

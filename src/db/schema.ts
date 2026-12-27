@@ -68,7 +68,7 @@ export const REVIEW_PHASES = [
   "completed",
 ] as const;
 export const REVIEW_TITLE_STYLES = ["descriptive", "question", "comparative"] as const;
-export const REVIEW_FRAMEWORKS = ["picoc", "pcc", "custom"] as const;
+export const REVIEW_FRAMEWORKS = ["picoc", "pcc", "pico", "peco", "spider", "custom"] as const;
 export const REVIEW_SCREENING_MODES = ["single", "dual_blind"] as const;
 export const REVIEW_CRITERION_KINDS = ["inclusion", "exclusion"] as const;
 export const REVIEW_CHECKLIST_KINDS = [
@@ -159,6 +159,16 @@ export const TARGET_VENUE_STATUSES = [
 ] as const;
 
 export type ReviewManuscriptDraft = {
+  relatedWork?: string;
+  threatsInternal?: string;
+  threatsExternal?: string;
+  threatsConstruct?: string;
+  threatsConclusion?: string;
+  registration?: string;
+  amendments?: string;
+  funding?: string;
+  conflicts?: string;
+  availability?: string;
   abstract?: string;
   introduction?: string;
   methodology?: string;
@@ -1119,6 +1129,10 @@ export const literatureReviews = sqliteTable(
   "literature_reviews",
   {
     id: id(),
+    archivedAt: integer("archived_at", {mode:"timestamp"}),
+    manuscriptVersion: integer("manuscript_version").notNull().default(0),
+    registryId: text("registry_id"),
+    protocolSnapshot: text("protocol_snapshot", {mode:"json"}).$type<Record<string,unknown>>(),
     tenantId: text("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
@@ -1199,6 +1213,8 @@ export const reviewCriteria = sqliteTable(
   "review_criteria",
   {
     id: id(),
+    domain: text("domain"),
+    applicability: text("applicability"),
     reviewId: text("review_id")
       .notNull()
       .references(() => literatureReviews.id, { onDelete: "cascade" }),
@@ -1255,6 +1271,15 @@ export const reviewSearches = sqliteTable(
   "review_searches",
   {
     id: id(),
+    position: integer("position").notNull().default(0),
+    platform: text("platform"),
+    sourceType: text("source_type"),
+    automationRemoved: integer("automation_removed").notNull().default(0),
+    otherRemoved: integer("other_removed").notNull().default(0),
+    coverageFrom: text("coverage_from"),
+    coverageTo: text("coverage_to"),
+    pressNote: text("press_note"),
+    parentSearchId: text("parent_search_id"),
     tenantId: text("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
@@ -1282,6 +1307,11 @@ export const reviewStudies = sqliteTable(
   "review_studies",
   {
     id: id(),
+    reportGroup: text("report_group"),
+    resolutionNote: text("resolution_note"),
+    resolvedById: text("resolved_by_id").references(()=>users.id, {onDelete:"set null"}),
+    assignedReviewerId: text("assigned_reviewer_id").references(()=>users.id, {onDelete:"set null"}),
+    resolvedAt: integer("resolved_at",{mode:"timestamp"}),
     tenantId: text("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
@@ -1371,6 +1401,7 @@ export const reviewExtractionFields = sqliteTable(
   "review_extraction_fields",
   {
     id: id(),
+    instructions: text("instructions"),
     tenantId: text("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
@@ -1398,6 +1429,7 @@ export const reviewExtractionValues = sqliteTable(
   "review_extraction_values",
   {
     id: id(),
+    revision: integer("revision").notNull().default(1),
     tenantId: text("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
@@ -1433,6 +1465,7 @@ export const reviewExistingReviews = sqliteTable(
   "review_existing_reviews",
   {
     id: id(),
+    position: integer("position").notNull().default(0),
     tenantId: text("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
@@ -1465,6 +1498,7 @@ export const reviewGaps = sqliteTable(
   "review_gaps",
   {
     id: id(),
+    position: integer("position").notNull().default(0),
     tenantId: text("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
@@ -1492,6 +1526,7 @@ export const reviewGapLinks = sqliteTable(
   "review_gap_links",
   {
     id: id(),
+    position: integer("position").notNull().default(0),
     tenantId: text("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
@@ -1614,6 +1649,7 @@ export const reviewTargetVenues = sqliteTable(
   "review_target_venues",
   {
     id: id(),
+    position: integer("position").notNull().default(0),
     tenantId: text("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
@@ -2056,3 +2092,53 @@ export type ReviewQualityAssessment = typeof reviewQualityAssessments.$inferSele
 export type ReviewTaxonomyNode = typeof reviewTaxonomyNodes.$inferSelect;
 export type ReviewStudyTaxonomy = typeof reviewStudyTaxonomy.$inferSelect;
 export type ReviewTargetVenue = typeof reviewTargetVenues.$inferSelect;
+
+// Reviewer-specific observations are separate from the shared consensus tables.
+export const reviewObservations = sqliteTable("review_observations", {
+  id: id(),
+  reviewId: text("review_id").notNull().references(() => literatureReviews.id, { onDelete: "cascade" }),
+  studyId: text("study_id").notNull().references(() => reviewStudies.id, { onDelete: "cascade" }),
+  reviewerId: text("reviewer_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  fieldId: text("field_id").references(() => reviewExtractionFields.id, { onDelete: "cascade" }),
+  criterionId: text("criterion_id").references(() => reviewQualityCriteria.id, { onDelete: "cascade" }),
+  value: text("value").notNull(),
+  note: text("note").notNull(),
+  createdAt: createdAt(),
+}, t => [
+  uniqueIndex("observation_extraction").on(t.studyId,t.fieldId,t.reviewerId),
+  uniqueIndex("observation_quality").on(t.studyId,t.criterionId,t.reviewerId),
+  index("observation_review").on(t.reviewId),
+]);
+
+export const reviewOutcomes = sqliteTable("review_outcomes", {
+  id: id(),
+  reviewId: text("review_id").notNull().references(() => literatureReviews.id, { onDelete: "cascade" }),
+  studyId: text("study_id").notNull().references(() => reviewStudies.id, { onDelete: "cascade" }),
+  metric: text("metric").notNull(),
+  value: text("value").notNull(),
+  unit: text("unit").notNull(),
+  conditionNote: text("condition_note").notNull(),
+  quote: text("quote").notNull(),
+  page: text("page").notNull(),
+  revision: integer("revision").notNull().default(1),
+}, t => [index("outcome_review").on(t.reviewId)]);
+
+export const reviewAnswers = sqliteTable("review_answers", {
+  id: id(),
+  reviewId: text("review_id").notNull().references(() => literatureReviews.id, { onDelete: "cascade" }),
+  questionId: text("question_id").notNull().references(() => reviewQuestions.id, { onDelete: "cascade" }),
+  answer: text("answer").notNull(),
+  studyIds: text("study_ids",{mode:"json"}).$type<string[]>().notNull(),
+  certainty: text("certainty").notNull(),
+  rationale: text("rationale").notNull(),
+  revision: integer("revision").notNull().default(1),
+}, t => [uniqueIndex("answer_question").on(t.questionId)]);
+
+export const reviewManuscriptVersions = sqliteTable("review_manuscript_versions", {
+  id: id(),
+  reviewId:text("review_id").notNull().references(()=>literatureReviews.id,{onDelete:"cascade"}),
+  version:integer("version").notNull(),
+  draft:text("draft",{mode:"json"}).$type<ReviewManuscriptDraft>().notNull(),
+  createdById:text("created_by_id").references(()=>users.id,{onDelete:"set null"}),
+  createdAt:createdAt(),
+},t=>[uniqueIndex("review_manuscript_versions_unique").on(t.reviewId,t.version)]);

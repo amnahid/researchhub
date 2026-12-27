@@ -101,6 +101,9 @@ export const TITLE_STYLE_LABELS: Record<ReviewTitleStyle, { label: string; hint:
 };
 
 export const FRAMEWORK_LABELS: Record<ReviewFramework, { label: string; summary: string }> = {
+  pico: {label:"PICO",summary:"Population, intervention, comparison and outcome"},
+  peco: {label:"PECO",summary:"Population, exposure, comparison and outcome"},
+  spider: {label:"SPIDER",summary:"Sample, phenomenon of interest, design, evaluation and research type"},
   picoc: {
     label: "PICOC",
     summary: "Population, Intervention, Comparison, Outcome, Context (best for comparative reviews)",

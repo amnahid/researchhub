@@ -10,6 +10,7 @@ import { db } from "@/db";
 import {
   libraryReferences,
   projects,
+  submissions,
   reviewExistingReviews,
   reviewGapLinks,
   reviewGaps,
@@ -26,21 +27,13 @@ import {
 } from "@/lib/extraction-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
+import { promoteNote } from "./actions";
+import { ConfirmButton } from "@/components/confirm-button";
 import { ActionForm } from "@/components/action-form";
 import { Button, Card, EmptyState, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
-import {
-  deleteExistingReview,
-  deleteResearchGap,
-  removeGapStudyLink,
-  updateResearchGapStatus,
-} from "./actions";
-import {
-  AddExistingReviewForm,
-  AddResearchGapForm,
-  LinkStudyToGapForm,
-  MatrixConfigForm,
-} from "./landscape-workbench";
+import { deleteExistingReview, deleteResearchGap, removeGapStudyLink, updateResearchGapStatus } from "./actions";
+import { AddExistingReviewForm, AddResearchGapForm, LinkStudyToGapForm, MatrixConfigForm } from "./landscape-workbench";
 
 export const metadata = { title: "Landscape & Gaps" };
 
@@ -53,15 +46,23 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
 
   const { review, group, canContribute } = access;
   const dimensions =
-    review.existingReviewDimensions.length > 0
-      ? review.existingReviewDimensions
-      : DEFAULT_EXISTING_REVIEW_DIMENSIONS;
+    review.existingReviewDimensions.length > 0 ? review.existingReviewDimensions : DEFAULT_EXISTING_REVIEW_DIMENSIONS;
 
+  const [submission] = review.submissionId
+    ? await db
+        .select({ id: submissions.id, title: submissions.title })
+        .from(submissions)
+        .where(and(eq(submissions.tenantId, ctx.tenant.id), eq(submissions.id, review.submissionId)))
+    : [];
   const [studies, existingReviews, gaps, gapLinks, [linkedProject], [approver], [locker]] = await Promise.all([
     db
       .select({
         id: reviewStudies.id,
         paperCode: reviewStudies.paperCode,
+        pool: reviewStudies.pool,
+        finalDecision: reviewStudies.finalDecision,
+        potentialGap: reviewStudies.potentialGap,
+        debateEvidence: reviewStudies.debateEvidence,
         title: libraryReferences.title,
       })
       .from(reviewStudies)
@@ -72,17 +73,17 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
       .select()
       .from(reviewExistingReviews)
       .where(and(eq(reviewExistingReviews.tenantId, ctx.tenant.id), eq(reviewExistingReviews.reviewId, review.id)))
-      .orderBy(asc(reviewExistingReviews.createdAt)),
+      .orderBy(asc(reviewExistingReviews.position), asc(reviewExistingReviews.createdAt)),
     db
       .select()
       .from(reviewGaps)
       .where(and(eq(reviewGaps.tenantId, ctx.tenant.id), eq(reviewGaps.reviewId, review.id)))
-      .orderBy(asc(reviewGaps.createdAt)),
+      .orderBy(asc(reviewGaps.position), asc(reviewGaps.createdAt)),
     db
       .select()
       .from(reviewGapLinks)
       .where(and(eq(reviewGapLinks.tenantId, ctx.tenant.id), eq(reviewGapLinks.reviewId, review.id)))
-      .orderBy(asc(reviewGapLinks.createdAt)),
+      .orderBy(asc(reviewGapLinks.position), asc(reviewGapLinks.createdAt)),
     review.projectId
       ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
       : Promise.resolve([]),
@@ -103,6 +104,7 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
         review={review}
         group={group}
         linkedProject={linkedProject ?? null}
+        linkedSubmission={submission ?? null}
         approverName={approver?.name ?? null}
         lockerName={locker?.name ?? null}
         activeTab="landscape"
@@ -149,9 +151,7 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
             >
               PROSPERO
             </a>{" "}
-            <span className="text-slate-500">
-              (health/social-care focused — not comprehensive for engineering/CS)
-            </span>
+            <span className="text-slate-500">(health/social-care focused — not comprehensive for engineering/CS)</span>
             {review.registryName && (
               <span className="ml-2 rounded-full bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700">
                 Registered: {review.registryName}
@@ -185,8 +185,7 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                 )}
                 {existingReviews.map((er) => {
                   const covRange = [er.coverageStartYear, er.coverageEndYear].filter(Boolean).join("–");
-                  const pubGap =
-                    er.publicationYear && er.coverageEndYear && er.publicationYear - er.coverageEndYear >= 2;
+                  const pubGap = er.publicationYear && er.coverageEndYear && er.publicationYear - er.coverageEndYear >= 2;
                   const meta = OVERLAP_DECISION_META[er.overlapDecision];
                   const linked = er.studyId ? studyById.get(er.studyId) : undefined;
                   return (
@@ -197,6 +196,8 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                         <div className="mt-1 flex flex-wrap items-center gap-1.5">
                           <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
                             {EXISTING_REVIEW_TYPE_LABELS[er.reviewType]}
+                            {er.databasesSearched && <span className="block">Sources · {er.databasesSearched}</span>}
+                            {er.criteriaSummary && <span className="block">Criteria · {er.criteriaSummary}</span>}
                           </span>
                           {linked && (
                             <code className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
@@ -204,13 +205,9 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                             </code>
                           )}
                         </div>
-                        {er.limitations && (
-                          <div className="mt-1 text-[11px] text-slate-500">Limits: {er.limitations}</div>
-                        )}
+                        {er.limitations && <div className="mt-1 text-[11px] text-slate-500">Limits: {er.limitations}</div>}
                       </td>
-                      <td className="px-3 py-2.5 align-top whitespace-nowrap text-slate-700">
-                        {er.publicationYear ?? "—"}
-                      </td>
+                      <td className="px-3 py-2.5 align-top whitespace-nowrap text-slate-700">{er.publicationYear ?? "—"}</td>
                       <td className="px-3 py-2.5 align-top whitespace-nowrap">
                         <div className="font-medium text-slate-800">{covRange || "NR"}</div>
                         {pubGap && (
@@ -252,14 +249,15 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                             <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                             <input type="hidden" name="reviewId" value={review.id} />
                             <input type="hidden" name="existingReviewId" value={er.id} />
-                            <Button
+                            <ConfirmButton
+                              message="Remove this item and its dependent evidence? This cannot be undone."
                               type="submit"
                               variant="ghost"
                               aria-label={`Delete existing review ${er.authorsYear}`}
                               className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
                             >
                               Delete
-                            </Button>
+                            </ConfirmButton>
                           </ActionForm>
                         )}
                       </td>
@@ -277,9 +275,7 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                     <div className="mt-1">{review.title}</div>
                   </td>
                   <td className="px-3 py-3 align-top text-indigo-700">—</td>
-                  <td className="px-3 py-3 align-top whitespace-nowrap">
-                    {review.proposedCoverageNote || "To be defined"}
-                  </td>
+                  <td className="px-3 py-3 align-top whitespace-nowrap">{review.proposedCoverageNote || "To be defined"}</td>
                   {dimensions.map((dim) => (
                     <td key={dim} className="px-3 py-3 align-top">
                       <span className="inline-flex rounded bg-indigo-100 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-900">
@@ -334,10 +330,28 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
           </div>
 
           <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-            <strong>Principle #3:</strong> A limitation in one paper is not automatically a research gap. Candidate gaps
-            with fewer than 2 supporting studies are automatically flagged for further corroboration.
+            <strong>Principle #3:</strong> A limitation in one paper is not automatically a research gap. Candidate gaps with
+            fewer than 2 supporting studies are automatically flagged for further corroboration.
           </div>
 
+          <details className="text-sm">
+            <summary>Review candidate gaps from reading notes</summary>
+            {studies
+              .filter((st) => st.potentialGap || st.debateEvidence)
+              .map((st) => (
+                <div key={st.id} className="my-3">
+                  <strong>{st.paperCode}</strong> {st.potentialGap} {st.debateEvidence}
+                  {canContribute && (
+                    <ActionForm action={promoteNote}>
+                      <input type="hidden" name="tenantSlug" value={slug} />
+                      <input type="hidden" name="reviewId" value={review.id} />
+                      <input type="hidden" name="studyId" value={st.id} />
+                      <Button type="submit">Create candidate from {st.paperCode}</Button>
+                    </ActionForm>
+                  )}
+                </div>
+              ))}
+          </details>
           {gaps.length === 0 ? (
             <EmptyState>No candidate research gaps logged yet. Add one below.</EmptyState>
           ) : (
@@ -359,9 +373,7 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                           <span
                             className={cn(
                               "rounded-full px-2.5 py-0.5 text-[11px] font-semibold",
-                              stats.needsCorroboration
-                                ? "bg-amber-100 text-amber-900"
-                                : "bg-emerald-100 text-emerald-900",
+                              stats.needsCorroboration ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-900",
                             )}
                           >
                             {stats.needsCorroboration
@@ -394,7 +406,11 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
 
                       {canContribute ? (
                         <div className="flex items-center gap-2">
-                          <ActionForm action={updateResearchGapStatus} success="Status updated" className="flex items-center gap-1.5">
+                          <ActionForm
+                            action={updateResearchGapStatus}
+                            success="Status updated"
+                            className="flex items-center gap-1.5"
+                          >
                             <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                             <input type="hidden" name="reviewId" value={review.id} />
                             <input type="hidden" name="gapId" value={gap.id} />
@@ -418,14 +434,15 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                             <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                             <input type="hidden" name="reviewId" value={review.id} />
                             <input type="hidden" name="gapId" value={gap.id} />
-                            <Button
+                            <ConfirmButton
+                              message="Remove this item and its dependent evidence? This cannot be undone."
                               type="submit"
                               variant="ghost"
                               aria-label={`Delete gap ${gap.title}`}
                               className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
                             >
                               Delete
-                            </Button>
+                            </ConfirmButton>
                           </ActionForm>
                         </div>
                       ) : (
@@ -440,7 +457,10 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                         {links.map((link) => {
                           const st = studyById.get(link.studyId);
                           return (
-                            <li key={link.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                            <li
+                              key={link.id}
+                              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                            >
                               <div className="min-w-0 flex-1">
                                 <span
                                   className={cn(
@@ -463,14 +483,15 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                                   <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                                   <input type="hidden" name="reviewId" value={review.id} />
                                   <input type="hidden" name="linkId" value={link.id} />
-                                  <Button
+                                  <ConfirmButton
+                                    message="Remove this item and its dependent evidence? This cannot be undone."
                                     type="submit"
                                     variant="ghost"
                                     aria-label={`Remove evidence link ${st?.paperCode ?? ""}`}
                                     className="px-2 py-0.5 text-xs text-slate-500 hover:text-rose-600"
                                   >
                                     Remove
-                                  </Button>
+                                  </ConfirmButton>
                                 </ActionForm>
                               )}
                             </li>
@@ -484,7 +505,12 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                         tenantSlug={ctx.tenant.slug}
                         reviewId={review.id}
                         gapId={gap.id}
-                        studies={studies}
+                        studies={studies.filter(
+                          (st) =>
+                            st.pool === "formal" &&
+                            !st.finalDecision.startsWith("excluded") &&
+                            st.finalDecision !== "background_only",
+                        )}
                       />
                     )}
                   </Card>

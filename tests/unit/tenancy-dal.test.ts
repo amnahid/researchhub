@@ -1140,7 +1140,28 @@ describe("7. SLR Phase 2 parsers, deduplication, PRISMA 2020, Cohen's kappa & cr
       { a: "exclude", b: "exclude" },
     ]);
     assert.equal(kappa.kappa, 1);
-    assert.equal(prismaMod.prismaChecklistRows("r1").length, 27);
+    const checklist = prismaMod.prismaChecklistRows("r1");
+    assert.equal(checklist.length, 42);
+    assert.equal(new Set(checklist.map(i=>i.itemKey)).size, 42);
+  });
+
+  it("preserves wrapped MEDLINE abstracts, WoS fields and human overrides for near matches", async () => {
+    const {parseImportText,planStudyDeduplication} = await import("../../src/lib/ris");
+    const medline = parseImportText("nbib", [
+      "PMID- 123", "TI  - A systematic review of autonomous navigation methods for aerial robots", "FAU - Walker, Jane",
+      "DP  - 2024 Jan", "AB  - First line", "      and second line", "AID - 10.1000/example [doi]"
+    ].join("\n"));
+    assert.ok(medline.ok);
+    assert.equal(medline.entries[0].abstract,"First line and second line");
+    assert.equal(medline.entries[0].doi,"10.1000/example");
+    const wos = parseImportText("wos","TI\tAU\tPY\tDI\nArticle on navigation\tWalker, Jane\t2025\t10.1000/navigation");
+    assert.ok(wos.ok);
+    assert.equal(wos.entries[0].year,2025);
+    assert.equal(wos.entries[0].doi,"10.1000/navigation");
+    const original = {...medline.entries[0],doi:null,year:2023,title:medline.entries[0].title+" today"};
+    assert.equal(planStudyDeduplication(medline.entries,[original]).duplicateCount,1);
+    assert.equal(planStudyDeduplication(medline.entries,[original],new Set([0])).fresh.length,1);
+    assert.equal(planStudyDeduplication(medline.entries,[{...original,year:2019}]).fresh.length,1);
   });
 
   it("enforces cross-tenant/group library ref checks, paper code sequencing, and live fingerprint updates", async () => {

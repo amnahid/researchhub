@@ -7,7 +7,7 @@
 // and cross-tenant isolation.
 // =============================================================
 
-import { expect, login, resetDb, tApi, tPath, test } from "./helpers";
+import { dbQuery, lockTestProtocol, expect, login, resetDb, tApi, tPath, test } from "./helpers";
 
 test.describe("Systematic literature reviews (Phase 3)", () => {
   test.beforeEach(async () => {
@@ -25,6 +25,7 @@ test.describe("Systematic literature reviews (Phase 3)", () => {
     await page.getByRole("button", { name: "Create review" }).click();
     await expect(page).toHaveURL(/\/t\/default\/reviews\/[a-f0-9-]+$/);
     const reviewId = page.url().split("/").pop()!;
+    await lockTestProtocol(reviewId);
 
     // Import 2 studies
     await page.goto(tPath(`/reviews/${reviewId}/searches`));
@@ -68,7 +69,10 @@ test.describe("Systematic literature reviews (Phase 3)", () => {
     await page.getByLabel("Show all passes").check();
 
     // Localization Accuracy -> Extracted with unit, condition, source, pilot
-    const accCard = page.locator("div.rounded-md.border.border-slate-200").filter({ hasText: "Localization Accuracy" }).first();
+    const accCard = page
+      .locator("div.rounded-md.border.border-slate-200")
+      .filter({ hasText: "Localization Accuracy" })
+      .first();
     await accCard.locator("select[name^='status__']").selectOption("extracted");
     await accCard.locator("input[name^='value__']").fill("0.12");
     await accCard.locator("input[name^='unit__']").fill("m RMSE");
@@ -169,6 +173,8 @@ test.describe("Systematic literature reviews (Phase 3)", () => {
     page,
   }) => {
     await login(page, "arif@lab.test");
+    // Make the three studies eligible for formal gap verification.
+    await dbQuery("update review_studies set final_decision='included' where review_id='review-uav-vio' and pool='formal'");
     await page.goto(tPath("/reviews/review-uav-vio/landscape"));
 
     // Verify pinned Proposed Review row & seeded Principle #3 warning on Gap 2
@@ -198,11 +204,16 @@ test.describe("Systematic literature reviews (Phase 3)", () => {
     await page.getByRole("button", { name: "Add research gap" }).click();
     await expect(page.getByText("Research gap added")).toBeVisible();
 
-    const newGapCard = page.locator("div.rounded-lg").filter({ hasText: "Lack of outdoor rain robustness benchmarks" }).first();
+    const newGapCard = page
+      .locator("div.rounded-lg")
+      .filter({ hasText: "Lack of outdoor rain robustness benchmarks" })
+      .first();
     await newGapCard.locator("select[name='studyId']").selectOption({ index: 1 });
     await newGapCard.locator("select[name='stance']").selectOption("supports");
     await newGapCard.getByRole("button", { name: "Link study" }).click();
-    await expect(newGapCard.getByText(/Single-paper limitation — needs corroboration \(1 supporting · 0 challenging\)/)).toBeVisible();
+    await expect(
+      newGapCard.getByText(/Single-paper limitation — needs corroboration \(1 supporting · 0 challenging\)/),
+    ).toBeVisible();
 
     await newGapCard.locator("select[name='studyId']").selectOption({ index: 2 });
     await newGapCard.locator("select[name='stance']").selectOption("supports");
@@ -224,9 +235,52 @@ test.describe("Systematic literature reviews (Phase 3)", () => {
     // Cross-tenant isolation check
     await page.context().clearCookies();
     await login(page, "bio-admin@bio.test");
-    expect((await page.request.get(tApi("/reviews/review-uav-vio/export?format=csv-extraction", "bio-lab"))).status()).toBe(404);
+    expect((await page.request.get(tApi("/reviews/review-uav-vio/export?format=csv-extraction", "bio-lab"))).status()).toBe(
+      404,
+    );
     expect((await page.request.get(tApi("/reviews/review-uav-vio/export?format=csv-gaps", "default"))).status()).toBe(403);
     await page.goto(tPath("/reviews/review-uav-vio/studies", "bio-lab"));
     await expect(page.getByText(/doesn't exist/i)).toBeVisible();
   });
+});
+
+test("linked observations, paired appraisal, descriptive statistics and RQ certainty", async ({ page }) => {
+  await resetDb();
+  await login(page, "arif@lab.test");
+  await lockTestProtocol("review-uav-vio");
+  const base = tPath("/reviews/review-uav-vio");
+  await page.goto(base + "/studies?sheet=extraction&pool=included");
+  await page.getByRole("link", { name: "Extract", exact: true }).first().click();
+  await expect(page).toHaveURL(/study=/);
+  const reader = page.url();
+  await page.getByText(/Repeated outcomes and excerpts/).click();
+  await page.getByLabel("Outcome or metric", { exact: true }).fill("Latency");
+  await page.getByLabel("Measurement", { exact: true }).fill("17");
+  await page.getByLabel("Measurement unit", { exact: true }).fill("ms");
+  await page.getByLabel("Dataset / hardware / time point").fill("Trial A");
+  await page.getByRole("button", { name: "Add measurement" }).click();
+  await expect(page.getByText("Repeated outcomes and excerpts (1)")).toBeVisible();
+  await page.getByText("Independent extraction and appraisal").click();
+  await page.getByLabel("Independent judgment").selectOption("yes");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Submit independent quality" }).click();
+  await expect(page.getByText(/Waiting for a second reviewer/)).toBeVisible();
+  await page.context().clearCookies();
+  await login(page, "kamal@lab.test");
+  await page.goto(reader);
+  await page.getByText("Independent extraction and appraisal").click();
+  await page.getByLabel("Independent judgment").selectOption("no");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Submit independent quality" }).click();
+  await expect(page.getByText(/· Discrepancy/)).toBeVisible();
+  await page.goto(base + "/synthesis?view=compare");
+  await expect(page.getByText(/Latency · ms · Trial A/)).toBeVisible();
+  await page.goto(base + "/synthesis?view=answers");
+  const answer = page.locator("form").filter({ has: page.getByLabel("Answer RQ1", { exact: true }) });
+  await answer.getByRole("checkbox", { name: "P001" }).check();
+  await answer.getByLabel("Answer RQ1").fill("Observed in one study");
+  await answer.getByLabel("Certainty").selectOption("GRADE · Low");
+  await answer.getByPlaceholder("Reasons for certainty and limitations").fill("Indirectness");
+  await answer.getByRole("button", { name: "Save answer" }).click();
+  await expect(page.getByText("Observed in one study [P001]")).toBeVisible();
 });

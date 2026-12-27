@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useActionState, useEffect, useRef, useState } from "react";
+import { startTransition, useActionState, useEffect, useRef, useState } from "react";
 import { normalizeDoi } from "@/lib/bibtex";
 import {
   DISCOVERY_METHOD_LABELS,
@@ -30,6 +30,7 @@ import {
 } from "./actions";
 
 export type FieldRow = {
+  instructions?: string | null;
   id: string;
   key: string;
   label: string;
@@ -43,6 +44,7 @@ export type FieldRow = {
 };
 
 export type ExtractionValueRow = {
+  revision: number;
   fieldId: string;
   status: ExtractionValueStatus;
   value: string | null;
@@ -347,15 +349,12 @@ export function StudyFourPassReader({
     },
     undefined,
   );
-  const [delPdfState, delPdfAction, delPdfPending] = useActionState(
-    async (_prev: unknown, fd: FormData) => {
-      const res = await deleteStudyPdf(fd);
-      if (res?.message) toast.error(res.message);
-      else if (res?.success) toast.success(res.success);
-      return res;
-    },
-    undefined,
-  );
+  const [delPdfState, delPdfAction, delPdfPending] = useActionState(async (_prev: unknown, fd: FormData) => {
+    const res = await deleteStudyPdf(fd);
+    if (res?.message) toast.error(res.message);
+    else if (res?.success) toast.success(res.success);
+    return res;
+  }, undefined);
   const [activePass, setActivePass] = useState<1 | 2 | 3 | 4>(
     (Math.min(4, Math.max(1, study.passCompleted + 1)) as 1 | 2 | 3 | 4) || 1,
   );
@@ -377,6 +376,9 @@ export function StudyFourPassReader({
     undefined,
   );
 
+  // Keep the versions seen when this reader opened. Background revalidation must
+  // never advance a draft's baseline behind its author's back.
+  const [revisions, setRevisions] = useState(() => new Map(values.map((v) => [v.fieldId, v.revision])));
   const [isExtractionDirty, setIsExtractionDirty] = useState(false);
 
   const [extState, extAction, extPending] = useActionState(
@@ -385,6 +387,11 @@ export function StudyFourPassReader({
       if (res?.message) toast.error(res.message);
       else if (res?.success) {
         toast.success(res.success);
+        setRevisions((current) => {
+          const next = new Map(current);
+          for (const id of fd.getAll("fieldIds").map(String)) next.set(id, (current.get(id) ?? 0) + 1);
+          return next;
+        });
         setIsExtractionDirty(false);
       }
       return res;
@@ -392,6 +399,24 @@ export function StudyFourPassReader({
     undefined,
   );
 
+  const [autosave, setAutosave] = useState(false);
+  const [edits, setEdits] = useState(0);
+  useEffect(() => {
+    if (
+      !autosave ||
+      (!isMetaDirty && !isExtractionDirty) ||
+      extPending ||
+      metaPending ||
+      extState?.message ||
+      metaState?.message
+    )
+      return;
+    const timer = setTimeout(() => {
+      if (isExtractionDirty) extFormRef.current?.requestSubmit();
+      if (isMetaDirty) metaFormRef.current?.requestSubmit();
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [autosave, edits, isExtractionDirty, isMetaDirty, extPending, metaPending, extState, metaState]);
   const isDirty = isExtractionDirty || isMetaDirty;
 
   // Warn on browser reload/tab close when unsaved edits exist
@@ -474,12 +499,8 @@ export function StudyFourPassReader({
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <code className="rounded bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">
-              {study.paperCode}
-            </code>
-            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
-              {study.pool}
-            </span>
+            <code className="rounded bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">{study.paperCode}</code>
+            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">{study.pool}</span>
             <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
               Pass {study.passCompleted}/4
             </span>
@@ -507,9 +528,7 @@ export function StudyFourPassReader({
             )}
           </p>
           {study.abstract && (
-            <p className="mt-2 rounded bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-700">
-              {study.abstract}
-            </p>
+            <p className="mt-2 rounded bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-700">{study.abstract}</p>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -588,9 +607,7 @@ export function StudyFourPassReader({
                   onClick={() => setActivePass(p)}
                   className={cn(
                     "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-                    activePass === p
-                      ? "bg-indigo-600 text-white"
-                      : "bg-slate-100 text-slate-700 hover:bg-slate-200",
+                    activePass === p ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200",
                   )}
                 >
                   <span>{READING_PASS_META[p].title}</span>
@@ -636,7 +653,12 @@ export function StudyFourPassReader({
                       <input type="hidden" name="tenantSlug" value={tenantSlug} />
                       <input type="hidden" name="reviewId" value={reviewId} />
                       <input type="hidden" name="studyId" value={study.id} />
-                      <Button type="submit" variant="ghost" disabled={delPdfPending} className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50">
+                      <Button
+                        type="submit"
+                        variant="ghost"
+                        disabled={delPdfPending}
+                        className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
+                      >
                         Remove PDF
                       </Button>
                     </form>
@@ -674,15 +696,30 @@ export function StudyFourPassReader({
               {extractionTemplate === "uav_vio"
                 ? "Do not infer energy consumption from CPU utilization. "
                 : "Never infer unreported metrics from proxy variables. "}
-              Record exact reported values with units, experimental conditions, and source location (page/table/figure), or mark <strong>NR</strong> / <strong>NA</strong>.
+              Record exact reported values with units, experimental conditions, and source location (page/table/figure), or
+              mark <strong>NR</strong> / <strong>NA</strong>.
             </div>
           )}
 
+          {canContribute && (
+            <label className="inline-flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={autosave} onChange={(e) => setAutosave(e.target.checked)} />
+              Autosave extraction and notes after 3 seconds of inactivity
+            </label>
+          )}
           {/* Form 1: Technical extraction values (Sheet 2) */}
           <form
             ref={extFormRef}
-            action={extAction}
-            onChange={() => setIsExtractionDirty(true)}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (extPending) return;
+              const data = new FormData(e.currentTarget);
+              startTransition(() => extAction(data));
+            }}
+            onChange={() => {
+              setIsExtractionDirty(true);
+              setEdits((n) => n + 1);
+            }}
             className="mt-5 space-y-3 rounded-md border border-slate-200 bg-surface p-4"
           >
             <input type="hidden" name="tenantSlug" value={tenantSlug} />
@@ -691,10 +728,12 @@ export function StudyFourPassReader({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  Technical data extraction ({showAllFields ? `All ${activeFieldScope.length} fields` : `Pass ${activePass}`})
+                  Technical data extraction ({showAllFields ? `All ${activeFieldScope.length} fields` : `Pass ${activePass}`}
+                  )
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Type directly into any field to auto-mark Extracted, or click NR / NA. Press <kbd className="rounded bg-slate-100 px-1">Ctrl/Cmd+S</kbd> to save.
+                  Type directly into any field to auto-mark Extracted, or click NR / NA. Press{" "}
+                  <kbd className="rounded bg-slate-100 px-1">Ctrl/Cmd+S</kbd> to save.
                 </p>
               </div>
               {fields.length > 0 && (
@@ -730,7 +769,7 @@ export function StudyFourPassReader({
                 template or add custom fields.
               </p>
             ) : (
-              <fieldset disabled={!canContribute} className="space-y-4">
+              <fieldset disabled={!canContribute || extPending} className="space-y-4">
                 {shownFields.length === 0 && (
                   <p className="rounded bg-slate-50 p-3 text-xs text-slate-600">
                     {activePass === 4
@@ -763,6 +802,8 @@ export function StudyFourPassReader({
                       className={cn("rounded-md border border-slate-200 bg-slate-50/50 p-3", !isVisible && "hidden")}
                     >
                       <input type="hidden" name="fieldIds" value={field.id} />
+                      <input type="hidden" name={"revision__" + field.id} value={revisions.get(field.id) ?? 0} />
+                      {field.instructions && <p className="text-xs">{field.instructions}</p>}
                       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-sm font-medium text-slate-900">{field.label}</span>
@@ -1002,241 +1043,258 @@ export function StudyFourPassReader({
           {/* Form 2: Reading progress, provenance & Sheet 3 gap notes */}
           <form
             ref={metaFormRef}
-            action={metaAction}
-            onChange={() => setIsMetaDirty(true)}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (metaPending) return;
+              const data = new FormData(e.currentTarget);
+              startTransition(() => metaAction(data));
+            }}
+            onChange={() => {
+              setIsMetaDirty(true);
+              setEdits((n) => n + 1);
+            }}
             className="mt-5 space-y-4 rounded-md border border-slate-200 bg-surface p-4"
           >
-        <input type="hidden" name="tenantSlug" value={tenantSlug} />
-        <input type="hidden" name="reviewId" value={reviewId} />
-        <input type="hidden" name="studyId" value={study.id} />
-        <h3 className="text-sm font-semibold text-slate-900">
-          Reading progress, citation provenance &amp; Sheet 3 gap notes
-        </h3>
-        <FormMessage error={metaState?.message} />
-        <fieldset disabled={!canContribute} className="space-y-4">
+            <input type="hidden" name="tenantSlug" value={tenantSlug} />
+            <input type="hidden" name="reviewId" value={reviewId} />
+            <input type="hidden" name="studyId" value={study.id} />
+            <h3 className="text-sm font-semibold text-slate-900">
+              Reading progress, citation provenance &amp; Sheet 3 gap notes
+            </h3>
+            <FormMessage error={metaState?.message} />
+            <fieldset disabled={!canContribute || metaPending} className="space-y-4">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label htmlFor="study-meta-reading-status" className="block text-xs font-medium text-slate-700">
+                    Reading status (§13)
+                  </label>
+                  <select
+                    id="study-meta-reading-status"
+                    name="readingStatus"
+                    defaultValue={study.readingStatus}
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
+                  >
+                    {Object.entries(READING_STATUS_LABELS).map(([val, lbl]) => (
+                      <option key={val} value={val}>
+                        {lbl}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="study-meta-pass" className="block text-xs font-medium text-slate-700">
+                    Passes completed (0–4)
+                  </label>
+                  <select
+                    id="study-meta-pass"
+                    name="passCompleted"
+                    defaultValue={String(study.passCompleted)}
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
+                  >
+                    <option value="0">0 / 4 — Not started</option>
+                    <option value="1">1 / 4 — Abstract &amp; Intro</option>
+                    <option value="2">2 / 4 — Methodology</option>
+                    <option value="3">3 / 4 — Results &amp; Discussion</option>
+                    <option value="4">4 / 4 — Critical Analysis complete</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="study-meta-discovery" className="block text-xs font-medium text-slate-700">
+                    Discovery method
+                  </label>
+                  <select
+                    id="study-meta-discovery"
+                    name="discoveryMethod"
+                    defaultValue={study.discoveryMethod}
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
+                  >
+                    {Object.entries(DISCOVERY_METHOD_LABELS).map(([val, lbl]) => (
+                      <option key={val} value={val}>
+                        {lbl}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="study-meta-seeded" className="block text-xs font-medium text-slate-700">
+                    Seeded from paper (§7 Step 4)
+                  </label>
+                  <select
+                    id="study-meta-seeded"
+                    name="seededFromStudyId"
+                    defaultValue={study.seededFromStudyId ?? ""}
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
+                  >
+                    <option value="">None (direct search)</option>
+                    {otherStudies.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.paperCode} — {o.title.slice(0, 40)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
 
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div>
-            <label htmlFor="study-meta-reading-status" className="block text-xs font-medium text-slate-700">
-              Reading status (§13)
-            </label>
-            <select
-              id="study-meta-reading-status"
-              name="readingStatus"
-              defaultValue={study.readingStatus}
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
-            >
-              {Object.entries(READING_STATUS_LABELS).map(([val, lbl]) => (
-                <option key={val} value={val}>
-                  {lbl}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label htmlFor="study-meta-pass" className="block text-xs font-medium text-slate-700">
-              Passes completed (0–4)
-            </label>
-            <select
-              id="study-meta-pass"
-              name="passCompleted"
-              defaultValue={String(study.passCompleted)}
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
-            >
-              <option value="0">0 / 4 — Not started</option>
-              <option value="1">1 / 4 — Abstract &amp; Intro</option>
-              <option value="2">2 / 4 — Methodology</option>
-              <option value="3">3 / 4 — Results &amp; Discussion</option>
-              <option value="4">4 / 4 — Critical Analysis complete</option>
-            </select>
-          </div>
-          <div>
-            <label htmlFor="study-meta-discovery" className="block text-xs font-medium text-slate-700">
-              Discovery method
-            </label>
-            <select
-              id="study-meta-discovery"
-              name="discoveryMethod"
-              defaultValue={study.discoveryMethod}
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
-            >
-              {Object.entries(DISCOVERY_METHOD_LABELS).map(([val, lbl]) => (
-                <option key={val} value={val}>
-                  {lbl}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label htmlFor="study-meta-seeded" className="block text-xs font-medium text-slate-700">
-              Seeded from paper (§7 Step 4)
-            </label>
-            <select
-              id="study-meta-seeded"
-              name="seededFromStudyId"
-              defaultValue={study.seededFromStudyId ?? ""}
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
-            >
-              <option value="">None (direct search)</option>
-              {otherStudies.map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.paperCode} — {o.title.slice(0, 40)}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        <div className="grid gap-3 sm:grid-cols-3">
-          <div>
-            <label htmlFor="study-meta-relevance" className="block text-xs font-medium text-slate-700">
-              Relevance to review
-            </label>
-            <select
-              id="study-meta-relevance"
-              name="relevance"
-              defaultValue={study.relevance ?? ""}
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
-            >
-              <option value="">Unrated</option>
-              {Object.entries(RELEVANCE_LABELS).map(([val, lbl]) => (
-                <option key={val} value={val}>
-                  {lbl}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="sm:col-span-2">
-            <label htmlFor="study-meta-relevance-reason" className="block text-xs font-medium text-slate-700">
-              Relevance reason
-            </label>
-            <input
-              id="study-meta-relevance-reason"
-              type="text"
-              name="relevanceReason"
-              defaultValue={study.relevanceReason ?? ""}
-              placeholder="Why is this paper High / Medium / Low relevance?"
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
-            />
-          </div>
-        </div>
-
-        {researchQuestions.length > 0 && (
-          <fieldset>
-            <legend className="text-xs font-medium text-slate-700">Relevant research questions (§10)</legend>
-            <div className="mt-1.5 flex flex-wrap gap-3">
-              {researchQuestions.map((rq) => (
-                <label key={rq.id} className="flex items-center gap-1.5 text-xs text-slate-700">
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div>
+                  <label htmlFor="study-meta-relevance" className="block text-xs font-medium text-slate-700">
+                    Relevance to review
+                  </label>
+                  <select
+                    id="study-meta-relevance"
+                    name="relevance"
+                    defaultValue={study.relevance ?? ""}
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
+                  >
+                    <option value="">Unrated</option>
+                    {Object.entries(RELEVANCE_LABELS).map(([val, lbl]) => (
+                      <option key={val} value={val}>
+                        {lbl}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label htmlFor="study-meta-relevance-reason" className="block text-xs font-medium text-slate-700">
+                    Relevance reason
+                  </label>
                   <input
-                    id={`study-meta-rq-${rq.id}`}
-                    type="checkbox"
-                    name="rqIds"
-                    value={rq.id}
-                    defaultChecked={selectedRqs.has(rq.id)}
-                    className="size-3.5 accent-indigo-600"
+                    id="study-meta-relevance-reason"
+                    type="text"
+                    name="relevanceReason"
+                    defaultValue={study.relevanceReason ?? ""}
+                    placeholder="Why is this paper High / Medium / Low relevance?"
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
                   />
-                  <span>{rq.code}</span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
-        )}
+                </div>
+              </div>
 
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div>
-            <label htmlFor="study-meta-limitations" className="block text-xs font-medium text-slate-700">
-              Authors&apos; limitations (Pass 3)
-            </label>
-            <textarea
-              id="study-meta-limitations"
-              name="authorsLimitations"
-              rows={2}
-              defaultValue={study.authorsLimitations ?? ""}
-              placeholder="Weaknesses explicitly acknowledged by the authors"
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-            />
-          </div>
-          <div>
-            <label htmlFor="study-meta-future-work" className="block text-xs font-medium text-slate-700">
-              Future work (Pass 4)
-            </label>
-            <textarea
-              id="study-meta-future-work"
-              name="futureWork"
-              rows={2}
-              defaultValue={study.futureWork ?? ""}
-              placeholder="Open questions suggested by the authors"
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-            />
-          </div>
-          <div>
-            <label htmlFor="study-meta-critical" className="block text-xs font-medium text-slate-700">
-              Your critical observation (Pass 4)
-            </label>
-            <textarea
-              id="study-meta-critical"
-              name="criticalObservation"
-              rows={2}
-              defaultValue={study.criticalObservation ?? ""}
-              placeholder="Independent evidence-based assessment"
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-            />
-          </div>
-          <div>
-            <label htmlFor="study-meta-debate" className="block text-xs font-medium text-slate-700">
-              Evidence of debate (Pass 4)
-            </label>
-            <textarea
-              id="study-meta-debate"
-              name="debateEvidence"
-              rows={2}
-              defaultValue={study.debateEvidence ?? ""}
-              placeholder="Competing findings, methods, or trade-offs"
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-            />
-          </div>
-          <div>
-            <label htmlFor="study-meta-potential-gap" className="block text-xs font-medium text-slate-700">
-              Potential research gap (Pass 4)
-            </label>
-            <textarea
-              id="study-meta-potential-gap"
-              name="potentialGap"
-              rows={2}
-              defaultValue={study.potentialGap ?? ""}
-              placeholder="Candidate unanswered question (verify across ≥2 papers on Landscape & Gaps)"
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-            />
-          </div>
-          <div>
-            <label htmlFor="study-meta-supporting" className="block text-xs font-medium text-slate-700">
-              Supporting / challenging papers note
-            </label>
-            <textarea
-              id="study-meta-supporting"
-              name="supportingPapersNote"
-              rows={2}
-              defaultValue={study.supportingPapersNote ?? ""}
-              placeholder="Other paper IDs supporting or challenging this observation"
-              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-            />
-          </div>
-        </div>
+              <label className="block text-sm">
+                Study abstract
+                <textarea
+                  name="abstract"
+                  rows={4}
+                  maxLength={30000}
+                  defaultValue={study.abstract ?? ""}
+                  className="mt-1 block w-full rounded border border-slate-300 bg-surface p-2"
+                />
+              </label>
+              {researchQuestions.length > 0 && (
+                <fieldset>
+                  <legend className="text-xs font-medium text-slate-700">Relevant research questions (§10)</legend>
+                  <div className="mt-1.5 flex flex-wrap gap-3">
+                    {researchQuestions.map((rq) => (
+                      <label key={rq.id} className="flex items-center gap-1.5 text-xs text-slate-700">
+                        <input
+                          id={`study-meta-rq-${rq.id}`}
+                          type="checkbox"
+                          name="rqIds"
+                          value={rq.id}
+                          defaultChecked={selectedRqs.has(rq.id)}
+                          className="size-3.5 accent-indigo-600"
+                        />
+                        <span>{rq.code}</span>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+              )}
 
-        {canContribute && (
-          <div className="flex items-center justify-end gap-3">
-            {isMetaDirty && (
-              <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">
-                Unsaved reading notes
-              </span>
-            )}
-            <Button type="submit" disabled={metaPending}>
-              {metaPending ? "Saving..." : "Save reading & gap notes"}
-            </Button>
-          </div>
-        )}
-        </fieldset>
-      </form>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="study-meta-limitations" className="block text-xs font-medium text-slate-700">
+                    Authors&apos; limitations (Pass 3)
+                  </label>
+                  <textarea
+                    id="study-meta-limitations"
+                    name="authorsLimitations"
+                    rows={2}
+                    defaultValue={study.authorsLimitations ?? ""}
+                    placeholder="Weaknesses explicitly acknowledged by the authors"
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="study-meta-future-work" className="block text-xs font-medium text-slate-700">
+                    Future work (Pass 4)
+                  </label>
+                  <textarea
+                    id="study-meta-future-work"
+                    name="futureWork"
+                    rows={2}
+                    defaultValue={study.futureWork ?? ""}
+                    placeholder="Open questions suggested by the authors"
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="study-meta-critical" className="block text-xs font-medium text-slate-700">
+                    Your critical observation (Pass 4)
+                  </label>
+                  <textarea
+                    id="study-meta-critical"
+                    name="criticalObservation"
+                    rows={2}
+                    defaultValue={study.criticalObservation ?? ""}
+                    placeholder="Independent evidence-based assessment"
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="study-meta-debate" className="block text-xs font-medium text-slate-700">
+                    Evidence of debate (Pass 4)
+                  </label>
+                  <textarea
+                    id="study-meta-debate"
+                    name="debateEvidence"
+                    rows={2}
+                    defaultValue={study.debateEvidence ?? ""}
+                    placeholder="Competing findings, methods, or trade-offs"
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="study-meta-potential-gap" className="block text-xs font-medium text-slate-700">
+                    Potential research gap (Pass 4)
+                  </label>
+                  <textarea
+                    id="study-meta-potential-gap"
+                    name="potentialGap"
+                    rows={2}
+                    defaultValue={study.potentialGap ?? ""}
+                    placeholder="Candidate unanswered question (verify across ≥2 papers on Landscape & Gaps)"
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="study-meta-supporting" className="block text-xs font-medium text-slate-700">
+                    Supporting / challenging papers note
+                  </label>
+                  <textarea
+                    id="study-meta-supporting"
+                    name="supportingPapersNote"
+                    rows={2}
+                    defaultValue={study.supportingPapersNote ?? ""}
+                    placeholder="Other paper IDs supporting or challenging this observation"
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                  />
+                </div>
+              </div>
+
+              {canContribute && (
+                <div className="flex items-center justify-end gap-3">
+                  {isMetaDirty && (
+                    <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">
+                      Unsaved reading notes
+                    </span>
+                  )}
+                  <Button type="submit" disabled={metaPending}>
+                    {metaPending ? "Saving..." : "Save reading & gap notes"}
+                  </Button>
+                </div>
+              )}
+            </fieldset>
+          </form>
         </div>
       </div>
     </Card>
