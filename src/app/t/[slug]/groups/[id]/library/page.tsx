@@ -69,6 +69,7 @@ export default async function GroupLibraryPage(props: PageProps<"/t/[slug]/group
         }
       />
       <div className="mb-4 flex flex-wrap gap-2">
+        <Link href={`${ctx.basePath}/groups/${group.id}/library/zotero`} className="self-center px-2 text-sm font-medium text-indigo-700 underline">Zotero group PDFs</Link>
         <Dialog trigger="Add by hand" title="Add a reference">
           <ReferenceForm tenantSlug={ctx.tenant.slug} groupId={group.id} />
         </Dialog>

@@ -26,6 +26,7 @@ export const LIMITS = {
   invite: { max: 30, windowMs: HOUR, env: "RATE_LIMIT_INVITE", what: "invites" },
   comment: { max: 30, windowMs: 10 * MINUTE, env: "RATE_LIMIT_COMMENT", what: "comments" },
   upload: { max: 20, windowMs: HOUR, env: "RATE_LIMIT_UPLOAD", what: "uploads" },
+  zotero: { max: 600, windowMs: MINUTE, env: "RATE_LIMIT_ZOTERO", what: "Zotero storage operations" },
   search: { max: 60, windowMs: MINUTE, env: "RATE_LIMIT_SEARCH", what: "searches" },
   live: { max: 240, windowMs: MINUTE, env: "RATE_LIMIT_LIVE", what: "live update checks" },
   settings: { max: 60, windowMs: HOUR, env: "RATE_LIMIT_SETTINGS", what: "settings changes" },

@@ -60,6 +60,8 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
         }
       />
 
+      {memberships.length>0 && !user.gate && <Link className="mb-4 inline-block text-sm font-medium text-indigo-700 underline" href="/account/zotero">Zotero storage &amp; Google Drive</Link>}
+
       {user.mustChangePassword && (
         <div role="alert" className="mb-6 rounded-md bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200 ring-inset">
           An admin reset your password. Please choose a new password below before you continue.

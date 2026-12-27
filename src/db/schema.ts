@@ -2142,3 +2142,26 @@ export const reviewManuscriptVersions = sqliteTable("review_manuscript_versions"
   createdById:text("created_by_id").references(()=>users.id,{onDelete:"set null"}),
   createdAt:createdAt(),
 },t=>[uniqueIndex("review_manuscript_versions_unique").on(t.reviewId,t.version)]);
+
+// One revocable connector credential per owner and scope. Personal backups never inherit group access.
+export const zoteroKeys = sqliteTable("zotero_keys", {
+  id: id(),
+  owner: text("owner").notNull().references(()=>users.id,{onDelete:"cascade"}),
+  scope: text("scope").notNull(),
+  digest:text("digest").notNull().unique(),
+  sessionVersion:integer("session_version").notNull(),
+  createdAt:createdAt(),
+  expires:integer("expires",{mode:"timestamp"}).notNull()
+}, t=>[uniqueIndex("zotero_owner_scope").on(t.owner,t.scope)]);
+
+export const zoteroFiles = sqliteTable("zotero_files", {
+  id:id(),
+  owner:text("owner").notNull().references(()=>users.id,{onDelete:"cascade"}),
+  groupId:text("group_id").references(()=>researchGroups.id,{onDelete:"cascade"}),
+  name:text("name").notNull(),
+  size:integer("size").notNull(),
+  digest:text("digest").notNull(),
+  parts:text("parts",{mode:"json"}).$type<string[]>().notNull().default([]),
+  received:integer("received").notNull().default(0),
+  createdAt:createdAt(),
+},t=>[index("zotero_owner_files").on(t.owner,t.groupId,t.createdAt),index("zotero_group_files").on(t.groupId)]);
