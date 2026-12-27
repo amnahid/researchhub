@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useActionState, useState } from "react";
+import { useRouter } from "next/navigation";
+import { useActionState, useEffect, useRef, useState } from "react";
 import { normalizeDoi } from "@/lib/bibtex";
 import {
   DISCOVERY_METHOD_LABELS,
@@ -15,8 +16,10 @@ import {
   type ExtractionValueStatus,
   type StudyRelevanceLevel,
 } from "@/lib/extraction-templates";
+import { isProseExtractionField } from "@/lib/slr-ux";
 import { useToast } from "@/components/toast";
 import { Button, Card, FormMessage, cn } from "@/components/ui";
+import { StudyPdfPreview } from "../study-pdf-preview";
 import {
   addExtractionField,
   applyExtractionTemplate,
@@ -304,6 +307,10 @@ export function StudyFourPassReader({
   canManage,
   canContribute = true,
   closeHref,
+  prevStudy,
+  nextStudy,
+  initialStarterOnly = false,
+  extractionTemplate = null,
   study,
   otherStudies,
   researchQuestions,
@@ -316,13 +323,21 @@ export function StudyFourPassReader({
   canManage: boolean;
   canContribute?: boolean;
   closeHref: string;
+  prevStudy?: { id: string; paperCode: string; href: string } | null;
+  nextStudy?: { id: string; paperCode: string; href: string } | null;
+  initialStarterOnly?: boolean;
+  extractionTemplate?: string | null;
   study: StudyDetail;
   otherStudies: StudyOption[];
   researchQuestions: { id: string; code: string; question: string }[];
   fields: FieldRow[];
   values: ExtractionValueRow[];
 }) {
+  const router = useRouter();
   const toast = useToast();
+  const extFormRef = useRef<HTMLFormElement | null>(null);
+  const metaFormRef = useRef<HTMLFormElement | null>(null);
+
   const [pdfState, pdfAction, pdfPending] = useActionState(
     async (prev: Parameters<typeof uploadStudyPdf>[0], fd: FormData) => {
       const res = await uploadStudyPdf(prev, fd);
@@ -345,12 +360,18 @@ export function StudyFourPassReader({
     (Math.min(4, Math.max(1, study.passCompleted + 1)) as 1 | 2 | 3 | 4) || 1,
   );
   const [showAllFields, setShowAllFields] = useState(false);
+  const [starterOnly, setStarterOnly] = useState(initialStarterOnly);
+  const [splitPdf, setSplitPdf] = useState(false);
+  const [isMetaDirty, setIsMetaDirty] = useState(false);
 
   const [metaState, metaAction, metaPending] = useActionState(
     async (prev: Parameters<typeof updateStudyReadingAndGaps>[0], fd: FormData) => {
       const res = await updateStudyReadingAndGaps(prev, fd);
       if (res?.message) toast.error(res.message);
-      else if (res?.success) toast.success(res.success);
+      else if (res?.success) {
+        toast.success(res.success);
+        setIsMetaDirty(false);
+      }
       return res;
     },
     undefined,
@@ -371,6 +392,48 @@ export function StudyFourPassReader({
     undefined,
   );
 
+  const isDirty = isExtractionDirty || isMetaDirty;
+
+  // Warn on browser reload/tab close when unsaved edits exist
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [isDirty]);
+
+  // Cmd/Ctrl+S saves active dirty form(s)
+  useEffect(() => {
+    if (!canContribute) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (isExtractionDirty && extFormRef.current) {
+          extFormRef.current.requestSubmit();
+        }
+        if (isMetaDirty && metaFormRef.current) {
+          metaFormRef.current.requestSubmit();
+        }
+        if (!isExtractionDirty && !isMetaDirty) {
+          if (extFormRef.current && fields.length > 0) extFormRef.current.requestSubmit();
+          else if (metaFormRef.current) metaFormRef.current.requestSubmit();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [canContribute, isExtractionDirty, isMetaDirty, fields.length]);
+
+  const navigateWithGuard = (href: string) => {
+    if (isDirty && !window.confirm("You have unsaved extraction or reading notes. Leave this study anyway?")) {
+      return;
+    }
+    router.push(href);
+  };
+
   const valueByField = new Map(values.map((v) => [v.fieldId, v]));
   const rqCodeById = new Map(researchQuestions.map((r) => [r.id, r.code]));
   const selectedRqs = new Set(study.rqIds);
@@ -384,7 +447,27 @@ export function StudyFourPassReader({
     return out;
   });
 
-  const shownFields = showAllFields ? fields : fields.filter((f) => f.readingPass === activePass);
+  const activeFieldScope = starterOnly ? fields.filter((f) => f.isStarter) : fields;
+  const shownFields = showAllFields ? activeFieldScope : activeFieldScope.filter((f) => f.readingPass === activePass);
+  const hasStarterFields = fields.some((f) => f.isStarter);
+
+  const passStats = (p: 1 | 2 | 3 | 4) => {
+    const inPass = activeFieldScope.filter((f) => f.readingPass === p);
+    const filled = inPass.filter((f) => (statuses[f.id] ?? valueByField.get(f.id)?.status ?? "empty") !== "empty").length;
+    return { total: inPass.length, filled };
+  };
+
+  const setFieldStatus = (fieldId: string, next: ExtractionValueStatus) => {
+    setStatuses((prev) => ({ ...prev, [fieldId]: next }));
+    setIsExtractionDirty(true);
+  };
+
+  const markAutoExtracted = (fieldId: string, hasValue: boolean) => {
+    if (hasValue && (statuses[fieldId] ?? "empty") === "empty") {
+      setStatuses((prev) => ({ ...prev, [fieldId]: "extracted" }));
+    }
+    setIsExtractionDirty(true);
+  };
 
   return (
     <Card className="border-indigo-200 ring-1 ring-indigo-100">
@@ -400,6 +483,11 @@ export function StudyFourPassReader({
             <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
               Pass {study.passCompleted}/4
             </span>
+            {isDirty && (
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900">
+                Unsaved changes
+              </span>
+            )}
           </div>
           <h2 className="mt-1.5 text-lg font-semibold text-slate-900">{study.title}</h2>
           <p className="mt-0.5 text-xs text-slate-600">
@@ -424,367 +512,500 @@ export function StudyFourPassReader({
             </p>
           )}
         </div>
-        <Link
-          href={closeHref}
-          className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-        >
-          Close reader
-        </Link>
-      </div>
-
-      {/* 4-Pass tabs */}
-      <div className="mt-4 flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Progressive reading passes">
-        {([1, 2, 3, 4] as const).map((p) => (
-          <button
-            key={p}
-            type="button"
-            role="tab"
-            aria-selected={activePass === p}
-            onClick={() => setActivePass(p)}
-            className={cn(
-              "rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-              activePass === p
-                ? "bg-indigo-600 text-white"
-                : "bg-slate-100 text-slate-700 hover:bg-slate-200",
-            )}
-          >
-            {READING_PASS_META[p].title}
-          </button>
-        ))}
-      </div>
-
-      <div className="mt-3 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
-        <strong>Focus ({passMeta.sections}):</strong> {passMeta.tip}
-      </div>
-
-      {/* Private Study PDF Upload & Download (Phase 5) */}
-      <div className="mt-4 rounded-md border border-slate-200 bg-slate-50/60 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs font-semibold text-slate-800">Private study PDF</div>
+        <div className="flex flex-wrap items-center gap-1.5">
           {study.pdfFileName && (
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <a
-                href={`/api/t/${tenantSlug}/reviews/${reviewId}/studies/${study.id}/pdf`}
-                download
-                className="rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700 hover:bg-indigo-100"
-              >
-                Download PDF ({study.pdfFileName})
-              </a>
-              {canContribute && (canManage || study.pdfUploadedById === currentUserId) && (
-                <form action={delPdfAction}>
-                  <input type="hidden" name="tenantSlug" value={tenantSlug} />
-                  <input type="hidden" name="reviewId" value={reviewId} />
-                  <input type="hidden" name="studyId" value={study.id} />
-                  <Button type="submit" variant="ghost" disabled={delPdfPending} className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50">
-                    Remove PDF
-                  </Button>
-                </form>
+            <button
+              type="button"
+              onClick={() => setSplitPdf((v) => !v)}
+              className={cn(
+                "rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors",
+                splitPdf
+                  ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                  : "border-slate-300 bg-surface text-slate-700 hover:bg-slate-50",
+              )}
+            >
+              {splitPdf ? "Hide PDF pane" : "Split-screen PDF"}
+            </button>
+          )}
+          {prevStudy && (
+            <button
+              type="button"
+              onClick={() => navigateWithGuard(prevStudy.href)}
+              className="rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              ← {prevStudy.paperCode}
+            </button>
+          )}
+          {nextStudy && (
+            <button
+              type="button"
+              onClick={() => navigateWithGuard(nextStudy.href)}
+              className="rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              {nextStudy.paperCode} →
+            </button>
+          )}
+          <Link
+            href={closeHref}
+            onClick={(e) => {
+              if (isDirty && !window.confirm("You have unsaved changes. Close the reader anyway?")) {
+                e.preventDefault();
+              }
+            }}
+            className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Close reader
+          </Link>
+        </div>
+      </div>
+
+      {/* Main Split-Screen Container (PDF left when active, 4-Pass extraction right) */}
+      <div className={cn("mt-4", splitPdf && study.pdfFileName && "grid gap-5 lg:grid-cols-2 lg:items-start")}>
+        {splitPdf && study.pdfFileName && (
+          <div className="lg:sticky lg:top-4">
+            <StudyPdfPreview
+              tenantSlug={tenantSlug}
+              reviewId={reviewId}
+              studyId={study.id}
+              paperCode={study.paperCode}
+              pdfFileName={study.pdfFileName}
+              heightClass="h-[72vh]"
+            />
+          </div>
+        )}
+
+        <div className="min-w-0">
+          {/* 4-Pass tabs with field-count badges */}
+          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Progressive reading passes">
+            {([1, 2, 3, 4] as const).map((p) => {
+              const st = passStats(p);
+              return (
+                <button
+                  key={p}
+                  type="button"
+                  role="tab"
+                  aria-selected={activePass === p}
+                  onClick={() => setActivePass(p)}
+                  className={cn(
+                    "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                    activePass === p
+                      ? "bg-indigo-600 text-white"
+                      : "bg-slate-100 text-slate-700 hover:bg-slate-200",
+                  )}
+                >
+                  <span>{READING_PASS_META[p].title}</span>
+                  <span
+                    className={cn(
+                      "rounded-full px-1.5 py-0.5 text-[10px]",
+                      activePass === p ? "bg-indigo-500 text-white" : "bg-slate-200/80 text-slate-600",
+                    )}
+                  >
+                    {st.total > 0 ? `${st.filled}/${st.total}` : "notes"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-3 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+            <strong>Focus ({passMeta.sections}):</strong> {passMeta.tip}
+          </div>
+
+          {/* Private Study PDF Upload & Download (Phase 5) */}
+          <div className="mt-4 rounded-md border border-slate-200 bg-slate-50/60 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-slate-800">Private study PDF</div>
+              {study.pdfFileName && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setSplitPdf((v) => !v)}
+                    className="rounded border border-indigo-200 bg-surface px-2 py-0.5 font-medium text-indigo-700 hover:bg-indigo-50"
+                  >
+                    {splitPdf ? "Hide inline preview" : "Preview side-by-side"}
+                  </button>
+                  <a
+                    href={`/api/t/${tenantSlug}/reviews/${reviewId}/studies/${study.id}/pdf`}
+                    download
+                    className="rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700 hover:bg-indigo-100"
+                  >
+                    Download PDF ({study.pdfFileName})
+                  </a>
+                  {canContribute && (canManage || study.pdfUploadedById === currentUserId) && (
+                    <form action={delPdfAction}>
+                      <input type="hidden" name="tenantSlug" value={tenantSlug} />
+                      <input type="hidden" name="reviewId" value={reviewId} />
+                      <input type="hidden" name="studyId" value={study.id} />
+                      <Button type="submit" variant="ghost" disabled={delPdfPending} className="px-2 py-0.5 text-xs text-rose-600 hover:bg-rose-50">
+                        Remove PDF
+                      </Button>
+                    </form>
+                  )}
+                </div>
               )}
             </div>
+            <FormMessage error={pdfState?.message ?? delPdfState?.message} />
+            {canContribute && (!study.pdfFileName || canManage || study.pdfUploadedById === currentUserId) && (
+              <form action={pdfAction} className="mt-2 flex flex-wrap items-center gap-2">
+                <input type="hidden" name="tenantSlug" value={tenantSlug} />
+                <input type="hidden" name="reviewId" value={reviewId} />
+                <input type="hidden" name="studyId" value={study.id} />
+                <label htmlFor={`study-pdf-file-${study.id}`} className="sr-only">
+                  Upload PDF for {study.paperCode}
+                </label>
+                <input
+                  id={`study-pdf-file-${study.id}`}
+                  type="file"
+                  name="file"
+                  accept="application/pdf"
+                  required
+                  className="text-xs text-slate-700 file:mr-2 file:rounded file:border-0 file:bg-slate-200 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 hover:file:bg-slate-300"
+                />
+                <Button type="submit" variant="secondary" disabled={pdfPending} className="px-3 py-1 text-xs">
+                  {pdfPending ? "Uploading..." : study.pdfFileName ? "Replace PDF" : "Upload PDF"}
+                </Button>
+              </form>
+            )}
+          </div>
+
+          {activePass === 3 && (
+            <div className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              <strong>Honesty guardrail (§14 &amp; Principle #9):</strong>{" "}
+              {extractionTemplate === "uav_vio"
+                ? "Do not infer energy consumption from CPU utilization. "
+                : "Never infer unreported metrics from proxy variables. "}
+              Record exact reported values with units, experimental conditions, and source location (page/table/figure), or mark <strong>NR</strong> / <strong>NA</strong>.
+            </div>
           )}
-        </div>
-        <FormMessage error={pdfState?.message ?? delPdfState?.message} />
-        {canContribute && (!study.pdfFileName || canManage || study.pdfUploadedById === currentUserId) && (
-          <form action={pdfAction} className="mt-2 flex flex-wrap items-center gap-2">
+
+          {/* Form 1: Technical extraction values (Sheet 2) */}
+          <form
+            ref={extFormRef}
+            action={extAction}
+            onChange={() => setIsExtractionDirty(true)}
+            className="mt-5 space-y-3 rounded-md border border-slate-200 bg-surface p-4"
+          >
             <input type="hidden" name="tenantSlug" value={tenantSlug} />
             <input type="hidden" name="reviewId" value={reviewId} />
             <input type="hidden" name="studyId" value={study.id} />
-            <label htmlFor={`study-pdf-file-${study.id}`} className="sr-only">
-              Upload PDF for {study.paperCode}
-            </label>
-            <input
-              id={`study-pdf-file-${study.id}`}
-              type="file"
-              name="file"
-              accept="application/pdf"
-              required
-              className="text-xs text-slate-700 file:mr-2 file:rounded file:border-0 file:bg-slate-200 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 hover:file:bg-slate-300"
-            />
-            <Button type="submit" variant="secondary" disabled={pdfPending} className="px-3 py-1 text-xs">
-              {pdfPending ? "Uploading..." : study.pdfFileName ? "Replace PDF" : "Upload PDF"}
-            </Button>
-          </form>
-        )}
-      </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Technical data extraction ({showAllFields ? `All ${activeFieldScope.length} fields` : `Pass ${activePass}`})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Type directly into any field to auto-mark Extracted, or click NR / NA. Press <kbd className="rounded bg-slate-100 px-1">Ctrl/Cmd+S</kbd> to save.
+                </p>
+              </div>
+              {fields.length > 0 && (
+                <div className="flex flex-wrap items-center gap-3 text-xs text-slate-700">
+                  {hasStarterFields && (
+                    <label className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={starterOnly}
+                        onChange={(e) => setStarterOnly(e.target.checked)}
+                        className="size-3.5 accent-emerald-600"
+                      />
+                      Starter fields only
+                    </label>
+                  )}
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={showAllFields}
+                      onChange={(e) => setShowAllFields(e.target.checked)}
+                      className="size-3.5 accent-indigo-600"
+                    />
+                    Show all passes
+                  </label>
+                </div>
+              )}
+            </div>
+            <FormMessage error={extState?.message} />
 
-      {activePass === 3 && (
-        <div className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-          <strong>Honesty guardrail (§14 &amp; Principle #9):</strong> Do not infer energy consumption from CPU
-          utilization. Record exact reported values with units, experimental conditions, and source location (page/table/figure).
-        </div>
-      )}
-
-      {/* Form 1: Technical extraction values (Sheet 2) */}
-      <form
-        action={extAction}
-        onChange={() => setIsExtractionDirty(true)}
-        className="mt-5 space-y-3 rounded-md border border-slate-200 bg-surface p-4"
-      >
-        <input type="hidden" name="tenantSlug" value={tenantSlug} />
-        <input type="hidden" name="reviewId" value={reviewId} />
-        <input type="hidden" name="studyId" value={study.id} />
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">
-              Technical data extraction ({showAllFields ? `All ${fields.length} fields` : `Pass ${activePass}`})
-            </h3>
-            <p className="text-xs text-slate-500">
-              Pilot flag (§24) marks early test extractions so ambiguous fields can be refined. Switching pass tabs preserves unsaved entries.
-            </p>
-          </div>
-          {fields.length > 0 && (
-            <label className="flex items-center gap-1.5 text-xs text-slate-700">
-              <input
-                type="checkbox"
-                checked={showAllFields}
-                onChange={(e) => setShowAllFields(e.target.checked)}
-                className="size-3.5 accent-indigo-600"
-              />
-              Show all passes
-            </label>
-          )}
-        </div>
-        <FormMessage error={extState?.message} />
-
-        {fields.length === 0 ? (
-          <p className="rounded bg-slate-50 p-3 text-xs text-slate-600">
-            No extraction fields configured yet. Open <strong>Sheet 2: Technical Extraction</strong> to apply a domain
-            template or add custom fields.
-          </p>
-        ) : (
-          <fieldset disabled={!canContribute} className="space-y-4">
-            {shownFields.length === 0 && (
+            {fields.length === 0 ? (
               <p className="rounded bg-slate-50 p-3 text-xs text-slate-600">
-                No extraction fields are assigned to Pass {activePass}. Toggle &ldquo;Show all passes&rdquo; or use the
-                reading &amp; gap notes form below.
+                No extraction fields configured yet. Open <strong>Sheet 2: Technical Extraction</strong> to apply a domain
+                template or add custom fields.
               </p>
-            )}
-            {fields.map((field) => {
-              const isVisible = showAllFields || field.readingPass === activePass;
-              const existing = valueByField.get(field.id);
-              const currentStatus = statuses[field.id] ?? existing?.status ?? "empty";
-              const selectedMulti = new Set(
-                (existing?.value ?? "")
-                  .split(";")
-                  .map((s) => s.trim())
-                  .filter(Boolean),
-              );
-              const statusId = `ext-status-${field.id}`;
-              const valId = `ext-val-${field.id}`;
-              const unitId = `ext-unit-${field.id}`;
-              const condId = `ext-cond-${field.id}`;
-              const srcId = `ext-src-${field.id}`;
-              const pilotId = `ext-pilot-${field.id}`;
+            ) : (
+              <fieldset disabled={!canContribute} className="space-y-4">
+                {shownFields.length === 0 && (
+                  <p className="rounded bg-slate-50 p-3 text-xs text-slate-600">
+                    {activePass === 4
+                      ? "Pass 4 focuses on Critical Analysis & Sheet 3 Gap Notes in the section below (toggle “Show all passes” to review Passes 1–3)."
+                      : `No ${starterOnly ? "starter " : ""}extraction fields are assigned to Pass ${activePass}. Toggle “Show all passes” or switch passes above.`}
+                  </p>
+                )}
+                {fields.map((field) => {
+                  const inScope = !starterOnly || field.isStarter;
+                  const isVisible = inScope && (showAllFields || field.readingPass === activePass);
+                  const existing = valueByField.get(field.id);
+                  const currentStatus = statuses[field.id] ?? existing?.status ?? "empty";
+                  const selectedMulti = new Set(
+                    (existing?.value ?? "")
+                      .split(";")
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  );
+                  const isProse = isProseExtractionField(field);
+                  const statusId = `ext-status-${field.id}`;
+                  const valId = `ext-val-${field.id}`;
+                  const unitId = `ext-unit-${field.id}`;
+                  const condId = `ext-cond-${field.id}`;
+                  const srcId = `ext-src-${field.id}`;
+                  const pilotId = `ext-pilot-${field.id}`;
 
-              return (
-                <div
-                  key={field.id}
-                  className={cn("rounded-md border border-slate-200 bg-slate-50/50 p-3", !isVisible && "hidden")}
-                >
-                  <input type="hidden" name="fieldIds" value={field.id} />
-                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-sm font-medium text-slate-900">{field.label}</span>
-                      <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                        Pass {field.readingPass}
-                      </span>
-                      {field.isStarter && (
-                        <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                          Starter
-                        </span>
-                      )}
-                      {field.isComparisonContext && (
-                        <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
-                          Context
-                        </span>
-                      )}
-                      {field.rqId && rqCodeById.has(field.rqId) && (
-                        <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
-                          {rqCodeById.get(field.rqId)}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <label htmlFor={statusId} className="sr-only">
-                        Status for {field.label}
-                      </label>
-                      <select
-                        id={statusId}
-                        name={`status__${field.id}`}
-                        value={currentStatus}
-                        onChange={(e) =>
-                          setStatuses((prev) => ({
-                            ...prev,
-                            [field.id]: e.target.value as ExtractionValueStatus,
-                          }))
-                        }
-                        className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
-                      >
-                        {Object.entries(EXTRACTION_VALUE_STATUS_LABELS).map(([val, lbl]) => (
-                          <option key={val} value={val}>
-                            {lbl}
-                          </option>
-                        ))}
-                      </select>
-                      <label htmlFor={pilotId} className="flex items-center gap-1 text-xs text-slate-600">
-                        <input
-                          id={pilotId}
-                          type="checkbox"
-                          name={`pilot__${field.id}`}
-                          value="1"
-                          defaultChecked={existing?.isPilot ?? false}
-                          className="size-3.5 accent-indigo-600"
-                        />
-                        Pilot
-                      </label>
-                    </div>
-                  </div>
-
-                  {currentStatus === "extracted" && (
-                    <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                      <div className={field.fieldType === "number_unit" ? "sm:col-span-1" : "sm:col-span-2"}>
-                        <label htmlFor={valId} className="block text-[11px] font-medium text-slate-600">
-                          Reported value
-                        </label>
-                        {field.fieldType === "select" ? (
+                  return (
+                    <div
+                      key={field.id}
+                      className={cn("rounded-md border border-slate-200 bg-slate-50/50 p-3", !isVisible && "hidden")}
+                    >
+                      <input type="hidden" name="fieldIds" value={field.id} />
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-medium text-slate-900">{field.label}</span>
+                          <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                            Pass {field.readingPass}
+                          </span>
+                          {field.isStarter && (
+                            <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                              Starter
+                            </span>
+                          )}
+                          {field.isComparisonContext && (
+                            <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                              Context
+                            </span>
+                          )}
+                          {field.rqId && rqCodeById.has(field.rqId) && (
+                            <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                              {rqCodeById.get(field.rqId)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setFieldStatus(field.id, currentStatus === "nr" ? "empty" : "nr")}
+                              className={cn(
+                                "rounded border px-1.5 py-0.5 text-[11px] font-semibold transition-colors",
+                                currentStatus === "nr"
+                                  ? "border-amber-300 bg-amber-100 text-amber-900"
+                                  : "border-slate-200 bg-surface text-slate-600 hover:bg-amber-50",
+                              )}
+                            >
+                              NR
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setFieldStatus(field.id, currentStatus === "na" ? "empty" : "na")}
+                              className={cn(
+                                "rounded border px-1.5 py-0.5 text-[11px] font-semibold transition-colors",
+                                currentStatus === "na"
+                                  ? "border-slate-400 bg-slate-200 text-slate-900"
+                                  : "border-slate-200 bg-surface text-slate-600 hover:bg-slate-100",
+                              )}
+                            >
+                              NA
+                            </button>
+                          </div>
+                          <label htmlFor={statusId} className="sr-only">
+                            Status for {field.label}
+                          </label>
                           <select
-                            id={valId}
-                            name={`value__${field.id}`}
-                            defaultValue={existing?.value ?? ""}
-                            className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                            id={statusId}
+                            name={`status__${field.id}`}
+                            value={currentStatus}
+                            onChange={(e) => setFieldStatus(field.id, e.target.value as ExtractionValueStatus)}
+                            className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
                           >
-                            <option value="">Select...</option>
-                            {field.options.map((opt) => (
-                              <option key={opt} value={opt}>
-                                {opt}
+                            {Object.entries(EXTRACTION_VALUE_STATUS_LABELS).map(([val, lbl]) => (
+                              <option key={val} value={val}>
+                                {lbl}
                               </option>
                             ))}
                           </select>
-                        ) : field.fieldType === "boolean" ? (
-                          <select
-                            id={valId}
-                            name={`value__${field.id}`}
-                            defaultValue={existing?.value ?? ""}
-                            className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                          >
-                            <option value="">Select...</option>
-                            <option value="Yes">Yes</option>
-                            <option value="No">No</option>
-                          </select>
-                        ) : field.fieldType === "multi_select" ? (
-                          <div className="mt-1 flex flex-wrap gap-2">
-                            {field.options.map((opt, idx) => (
-                              <label key={opt} className="flex items-center gap-1 text-xs text-slate-700">
-                                <input
-                                  id={`${valId}-${idx}`}
-                                  type="checkbox"
-                                  name={`value__${field.id}`}
-                                  value={opt}
-                                  defaultChecked={selectedMulti.has(opt)}
-                                  className="size-3.5 accent-indigo-600"
-                                />
-                                {opt}
-                              </label>
-                            ))}
-                          </div>
-                        ) : (
-                          <input
-                            id={valId}
-                            type="text"
-                            name={`value__${field.id}`}
-                            defaultValue={existing?.value ?? ""}
-                            placeholder={field.fieldType === "number_unit" ? "e.g. 0.15" : "Exact reported value"}
-                            className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                          />
-                        )}
+                          <label htmlFor={pilotId} className="flex items-center gap-1 text-xs text-slate-600">
+                            <input
+                              id={pilotId}
+                              type="checkbox"
+                              name={`pilot__${field.id}`}
+                              value="1"
+                              defaultChecked={existing?.isPilot ?? false}
+                              className="size-3.5 accent-indigo-600"
+                            />
+                            Pilot
+                          </label>
+                        </div>
                       </div>
 
-                      {field.fieldType === "number_unit" && (
-                        <div>
-                          <label htmlFor={unitId} className="block text-[11px] font-medium text-slate-600">
-                            Unit
+                      {(currentStatus === "empty" || currentStatus === "extracted") && (
+                        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                          <div className={field.fieldType === "number_unit" ? "sm:col-span-1" : "sm:col-span-2"}>
+                            <label htmlFor={valId} className="block text-[11px] font-medium text-slate-600">
+                              Reported value
+                            </label>
+                            {field.fieldType === "select" ? (
+                              <select
+                                id={valId}
+                                name={`value__${field.id}`}
+                                defaultValue={existing?.value ?? ""}
+                                onChange={(e) => markAutoExtracted(field.id, Boolean(e.target.value))}
+                                className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                              >
+                                <option value="">Select...</option>
+                                {field.options.map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : field.fieldType === "boolean" ? (
+                              <select
+                                id={valId}
+                                name={`value__${field.id}`}
+                                defaultValue={existing?.value ?? ""}
+                                onChange={(e) => markAutoExtracted(field.id, Boolean(e.target.value))}
+                                className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                              >
+                                <option value="">Select...</option>
+                                <option value="Yes">Yes</option>
+                                <option value="No">No</option>
+                              </select>
+                            ) : field.fieldType === "multi_select" ? (
+                              <div className="mt-1 flex flex-wrap gap-2">
+                                {field.options.map((opt, idx) => (
+                                  <label key={opt} className="flex items-center gap-1 text-xs text-slate-700">
+                                    <input
+                                      id={`${valId}-${idx}`}
+                                      type="checkbox"
+                                      name={`value__${field.id}`}
+                                      value={opt}
+                                      defaultChecked={selectedMulti.has(opt)}
+                                      onChange={(e) => markAutoExtracted(field.id, e.target.checked)}
+                                      className="size-3.5 accent-indigo-600"
+                                    />
+                                    {opt}
+                                  </label>
+                                ))}
+                              </div>
+                            ) : isProse ? (
+                              <textarea
+                                id={valId}
+                                rows={2}
+                                name={`value__${field.id}`}
+                                defaultValue={existing?.value ?? ""}
+                                onChange={(e) => markAutoExtracted(field.id, e.target.value.trim().length > 0)}
+                                placeholder="Exact reported finding / method / objective"
+                                className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                              />
+                            ) : (
+                              <input
+                                id={valId}
+                                type="text"
+                                name={`value__${field.id}`}
+                                defaultValue={existing?.value ?? ""}
+                                onChange={(e) => markAutoExtracted(field.id, e.target.value.trim().length > 0)}
+                                placeholder={field.fieldType === "number_unit" ? "e.g. 0.15" : "Exact reported value"}
+                                className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                              />
+                            )}
+                          </div>
+
+                          {field.fieldType === "number_unit" && (
+                            <div>
+                              <label htmlFor={unitId} className="block text-[11px] font-medium text-slate-600">
+                                Unit
+                              </label>
+                              <input
+                                id={unitId}
+                                type="text"
+                                name={`unit__${field.id}`}
+                                defaultValue={existing?.unit ?? ""}
+                                placeholder="e.g. m RMSE, ms, W"
+                                className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                              />
+                            </div>
+                          )}
+
+                          <div>
+                            <label htmlFor={condId} className="block text-[11px] font-medium text-slate-600">
+                              Experimental condition
+                            </label>
+                            <input
+                              id={condId}
+                              type="text"
+                              name={`condition__${field.id}`}
+                              defaultValue={existing?.conditionNote ?? ""}
+                              placeholder="Dataset / hardware / setting"
+                              className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                            />
+                          </div>
+
+                          <div>
+                            <label htmlFor={srcId} className="block text-[11px] font-medium text-slate-600">
+                              Source location
+                            </label>
+                            <input
+                              id={srcId}
+                              type="text"
+                              name={`source__${field.id}`}
+                              defaultValue={existing?.sourceLocation ?? ""}
+                              placeholder="e.g. Table II, p. 1012"
+                              className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {(currentStatus === "nr" || currentStatus === "na") && (
+                        <div className="max-w-sm">
+                          <label htmlFor={srcId} className="block text-[11px] font-medium text-slate-600">
+                            Verification note / section checked (optional)
                           </label>
                           <input
-                            id={unitId}
+                            id={srcId}
                             type="text"
-                            name={`unit__${field.id}`}
-                            defaultValue={existing?.unit ?? ""}
-                            placeholder="e.g. m RMSE, ms, W"
+                            name={`source__${field.id}`}
+                            defaultValue={existing?.sourceLocation ?? ""}
+                            placeholder={
+                              currentStatus === "nr"
+                                ? "e.g. Checked §V & Table III — not reported"
+                                : "e.g. Simulation only — not applicable"
+                            }
                             className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
                           />
                         </div>
                       )}
-
-                      <div>
-                        <label htmlFor={condId} className="block text-[11px] font-medium text-slate-600">
-                          Experimental condition
-                        </label>
-                        <input
-                          id={condId}
-                          type="text"
-                          name={`condition__${field.id}`}
-                          defaultValue={existing?.conditionNote ?? ""}
-                          placeholder="Dataset / hardware / setting"
-                          className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                        />
-                      </div>
-
-                      <div>
-                        <label htmlFor={srcId} className="block text-[11px] font-medium text-slate-600">
-                          Source location
-                        </label>
-                        <input
-                          id={srcId}
-                          type="text"
-                          name={`source__${field.id}`}
-                          defaultValue={existing?.sourceLocation ?? ""}
-                          placeholder="e.g. Table II, p. 1012"
-                          className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                        />
-                      </div>
                     </div>
-                  )}
-
-                  {(currentStatus === "nr" || currentStatus === "na") && (
-                    <div className="max-w-sm">
-                      <label htmlFor={srcId} className="block text-[11px] font-medium text-slate-600">
-                        Verification note / section checked (optional)
-                      </label>
-                      <input
-                        id={srcId}
-                        type="text"
-                        name={`source__${field.id}`}
-                        defaultValue={existing?.sourceLocation ?? ""}
-                        placeholder={
-                          currentStatus === "nr"
-                            ? "e.g. Checked §V & Table III — not reported"
-                            : "e.g. Simulation only — not applicable"
-                        }
-                        className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                      />
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-            {canContribute && (
-              <div className="flex items-center justify-end gap-3">
-                {isExtractionDirty && (
-                  <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">
-                    Unsaved changes
-                  </span>
+                  );
+                })}
+                {canContribute && (
+                  <div className="flex items-center justify-end gap-3">
+                    {isExtractionDirty && (
+                      <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">
+                        Unsaved extraction edits
+                      </span>
+                    )}
+                    <Button type="submit" disabled={extPending}>
+                      {extPending ? "Saving..." : "Save extraction values"}
+                    </Button>
+                  </div>
                 )}
-                <Button type="submit" disabled={extPending}>
-                  {extPending ? "Saving..." : "Save extraction values"}
-                </Button>
-              </div>
+              </fieldset>
             )}
-          </fieldset>
-        )}
-      </form>
+          </form>
 
-      {/* Form 2: Reading progress, provenance & Sheet 3 gap notes */}
-      <form action={metaAction} className="mt-5 space-y-4 rounded-md border border-slate-200 bg-surface p-4">
+          {/* Form 2: Reading progress, provenance & Sheet 3 gap notes */}
+          <form
+            ref={metaFormRef}
+            action={metaAction}
+            onChange={() => setIsMetaDirty(true)}
+            className="mt-5 space-y-4 rounded-md border border-slate-200 bg-surface p-4"
+          >
         <input type="hidden" name="tenantSlug" value={tenantSlug} />
         <input type="hidden" name="reviewId" value={reviewId} />
         <input type="hidden" name="studyId" value={study.id} />
@@ -1003,7 +1224,12 @@ export function StudyFourPassReader({
         </div>
 
         {canContribute && (
-          <div className="flex justify-end">
+          <div className="flex items-center justify-end gap-3">
+            {isMetaDirty && (
+              <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">
+                Unsaved reading notes
+              </span>
+            )}
             <Button type="submit" disabled={metaPending}>
               {metaPending ? "Saving..." : "Save reading & gap notes"}
             </Button>
@@ -1011,6 +1237,8 @@ export function StudyFourPassReader({
         )}
         </fieldset>
       </form>
+        </div>
+      </div>
     </Card>
   );
 }

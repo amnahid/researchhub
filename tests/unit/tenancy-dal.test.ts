@@ -2573,3 +2573,48 @@ describe("14. SLR Phase 1 P0 integrity (RBAC, PRISMA/IRR math, parsers, quality,
     assert.equal(csv.csvCell("\t+cmd"), `"'\t+cmd"`);
   });
 });
+
+describe("15. SLR Phase 2 UX helpers (natural paperCode sort, keyword highlighting, prose detection)", () => {
+  it("sorts paper codes naturally, highlights include/exclude keywords safely, and detects prose extraction fields", async () => {
+    const ux = await import("../../src/lib/slr-ux");
+
+    assert.deepEqual(
+      ["P100", "P2", "P10", "P1", "P20"].sort(ux.comparePaperCodes),
+      ["P1", "P2", "P10", "P20", "P100"],
+    );
+    assert.deepEqual(
+      ["S12", "S2", "S1"].sort(ux.comparePaperCodes),
+      ["S1", "S2", "S12"],
+    );
+
+    const inc = ux.parseHighlightTerms("UAV, visual-inertial, a, UAV, real-time");
+    assert.deepEqual(inc, ["UAV", "visual-inertial", "real-time"]);
+
+    // Longest match wins; exclude wins ties
+    const segs = ux.segmentHighlightedText(
+      "Real-time UAV odometry in simulation only.",
+      ["UAV", "simulation"],
+      ["simulation only"],
+    );
+    assert.deepEqual(segs, [
+      { text: "Real-time ", kind: "plain" },
+      { text: "UAV", kind: "include" },
+      { text: " odometry in ", kind: "plain" },
+      { text: "simulation only", kind: "exclude" },
+      { text: ".", kind: "plain" },
+    ]);
+
+    // Tie: same keyword in include and exclude → exclude wins
+    const tie = ux.segmentHighlightedText("A survey paper", ["survey"], ["survey"]);
+    assert.deepEqual(tie, [
+      { text: "A ", kind: "plain" },
+      { text: "survey", kind: "exclude" },
+      { text: " paper", kind: "plain" },
+    ]);
+
+    assert.equal(ux.isProseExtractionField({ key: "main_findings", label: "Main Findings", fieldType: "text" }), true);
+    assert.equal(ux.isProseExtractionField({ key: "research_objective", label: "Research Objective", fieldType: "text" }), true);
+    assert.equal(ux.isProseExtractionField({ key: "localization_accuracy", label: "Localization Accuracy", fieldType: "number_unit" }), false);
+    assert.equal(ux.isProseExtractionField({ key: "vio_category", label: "VIO Category", fieldType: "select" }), false);
+  });
+});

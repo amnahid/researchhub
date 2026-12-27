@@ -2,9 +2,9 @@
 // 3-SHEET PAPER TRACKER & PROGRESSIVE 4-PASS READING
 // (/t/[slug]/reviews/[id]/studies)
 // Implements Guide Part IV (§12–§17, §24):
-//   • Sheet 1: Paper Inventory (+ citation-chasing lineage)
-//   • Sheet 2: Technical Data Extraction (+ templates, NR/NA, Starter mode)
-//   • Sheet 3: Research Gap Analysis
+//   • Sheet 1: Paper Inventory (+ citation-chasing lineage, inline status/pass)
+//   • Sheet 2: Technical Data Extraction (+ inline cell popover, NR/NA, Starter mode)
+//   • Sheet 3: Research Gap Analysis (+ inline gap notes & relevance)
 // =============================================================
 
 import Link from "next/link";
@@ -24,17 +24,22 @@ import {
   DISCOVERY_METHOD_LABELS,
   READING_STATUS_LABELS,
   RELEVANCE_LABELS,
-  formatExtractionCell,
 } from "@/lib/extraction-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
+import { comparePaperCodes } from "@/lib/slr-ux";
 import { requireTenantAccess } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
 import { CommentThread } from "@/components/comments/comment-thread";
 import { ConfirmButton } from "@/components/confirm-button";
-import { Card, EmptyState, FilterLinks, cn } from "@/components/ui";
+import { Button, Card, EmptyState, FilterLinks, ProgressBar, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
 import { deleteExtractionField } from "./actions";
+import {
+  InlineExtractionCell,
+  InlineGapNoteCell,
+  InlineStudySelect,
+} from "./inline-sheet-editors";
 import {
   AddExtractionFieldForm,
   ExtractionTemplateForm,
@@ -43,6 +48,8 @@ import {
 } from "./studies-workbench";
 
 export const metadata = { title: "Studies & Extraction" };
+
+const RELEVANCE_RANK: Record<string, number> = { high: 3, medium: 2, low: 1 };
 
 export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/reviews/[id]/studies">) {
   const { slug, id } = await props.params;
@@ -60,8 +67,15 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
   const modeParam = textParam(sp.mode);
   const isStarterMode = modeParam === "starter";
   const selectedStudyId = textParam(sp.study);
+  const queryParam = textParam(sp.q).trim();
+  const readingParam = textParam(sp.reading);
+  const relevanceParam = textParam(sp.relevance);
+  const sortParam = textParam(sp.sort);
+  const activeSort = ["code", "year_desc", "year_asc", "pass_desc", "relevance"].includes(sortParam)
+    ? sortParam
+    : "code";
 
-  const [studies, fields, values, rqs, [linkedProject], [approver], [locker]] = await Promise.all([
+  const [rawStudies, fields, values, rqs, [linkedProject], [approver], [locker]] = await Promise.all([
     db
       .select({
         id: reviewStudies.id,
@@ -122,30 +136,85 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
       : Promise.resolve([]),
   ]);
 
+  // Natural paperCode ordering (P2 before P10)
+  const studies = [...rawStudies].sort((a, b) => comparePaperCodes(a.paperCode, b.paperCode));
   const codeById = new Map(studies.map((s) => [s.id, s.paperCode]));
   const valueMap = new Map(values.map((v) => [`${v.studyId}:${v.fieldId}`, v]));
   const rqById = new Map(rqs.map((q) => [q.id, q.code]));
 
-  const filteredStudies = studies.filter((s) => {
-    if (activePool === "included") return s.pool === "formal" && s.finalDecision === "included";
-    if (activePool === "formal") return s.pool === "formal";
-    if (activePool === "exploratory") return s.pool === "exploratory";
-    return true;
-  });
+  const qLower = queryParam.toLowerCase();
+  const filteredStudies = studies
+    .filter((s) => {
+      if (activePool === "included" && !(s.pool === "formal" && s.finalDecision === "included")) return false;
+      if (activePool === "formal" && s.pool !== "formal") return false;
+      if (activePool === "exploratory" && s.pool !== "exploratory") return false;
+      if (readingParam && s.readingStatus !== readingParam) return false;
+      if (relevanceParam === "unrated" && s.relevance !== null) return false;
+      if (relevanceParam && relevanceParam !== "unrated" && s.relevance !== relevanceParam) return false;
+      if (qLower) {
+        const hay = `${s.paperCode} ${s.title} ${s.authors ?? ""} ${s.venue ?? ""} ${s.doi ?? ""}`.toLowerCase();
+        if (!hay.includes(qLower)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (activeSort === "year_desc") return (b.year ?? -1) - (a.year ?? -1) || comparePaperCodes(a.paperCode, b.paperCode);
+      if (activeSort === "year_asc") return (a.year ?? 9999) - (b.year ?? 9999) || comparePaperCodes(a.paperCode, b.paperCode);
+      if (activeSort === "pass_desc") return b.passCompleted - a.passCompleted || comparePaperCodes(a.paperCode, b.paperCode);
+      if (activeSort === "relevance") {
+        return (RELEVANCE_RANK[b.relevance ?? ""] ?? 0) - (RELEVANCE_RANK[a.relevance ?? ""] ?? 0) || comparePaperCodes(a.paperCode, b.paperCode);
+      }
+      return comparePaperCodes(a.paperCode, b.paperCode);
+    });
 
   const visibleFields = isStarterMode ? fields.filter((f) => f.isStarter) : fields;
   const selectedStudy = selectedStudyId ? studies.find((s) => s.id === selectedStudyId) ?? null : null;
 
   const baseStudiesUrl = `${ctx.basePath}/reviews/${review.id}/studies`;
-  const buildHref = (overrides: { sheet?: string; pool?: string; mode?: string; study?: string | null }) => {
+  const buildHref = (overrides: {
+    sheet?: string;
+    pool?: string;
+    mode?: string;
+    study?: string | null;
+    q?: string;
+    reading?: string;
+    relevance?: string;
+    sort?: string;
+  }) => {
     const q = new URLSearchParams();
     q.set("sheet", overrides.sheet ?? activeSheet);
     if ((overrides.pool ?? activePool) !== "all") q.set("pool", overrides.pool ?? activePool);
     if ((overrides.mode ?? (isStarterMode ? "starter" : "full")) === "starter") q.set("mode", "starter");
     const st = overrides.study === undefined ? selectedStudyId : (overrides.study ?? "");
     if (st) q.set("study", st);
+    const searchVal = overrides.q !== undefined ? overrides.q : queryParam;
+    if (searchVal) q.set("q", searchVal);
+    const readVal = overrides.reading !== undefined ? overrides.reading : readingParam;
+    if (readVal) q.set("reading", readVal);
+    const relVal = overrides.relevance !== undefined ? overrides.relevance : relevanceParam;
+    if (relVal) q.set("relevance", relVal);
+    const sortVal = overrides.sort !== undefined ? overrides.sort : activeSort;
+    if (sortVal && sortVal !== "code") q.set("sort", sortVal);
     return `${baseStudiesUrl}?${q.toString()}`;
   };
+
+  // Prev / Next navigation within the currently filtered study order (falling back to all studies)
+  const navList = filteredStudies.some((s) => s.id === selectedStudyId) ? filteredStudies : studies;
+  const selectedIdx = selectedStudy ? navList.findIndex((s) => s.id === selectedStudy.id) : -1;
+  const prevStudyRow = selectedIdx > 0 ? navList[selectedIdx - 1] : null;
+  const nextStudyRow = selectedIdx >= 0 && selectedIdx < navList.length - 1 ? navList[selectedIdx + 1] : null;
+
+  // Extraction completion progress across currently visible studies & fields
+  const totalCells = filteredStudies.length * visibleFields.length;
+  let filledCells = 0;
+  if (totalCells > 0) {
+    for (const s of filteredStudies) {
+      for (const f of visibleFields) {
+        const cell = valueMap.get(`${s.id}:${f.id}`);
+        if (cell && cell.status !== "empty") filledCells += 1;
+      }
+    }
+  }
 
   const csvFormat =
     activeSheet === "extraction"
@@ -154,6 +223,14 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
         ? "csv-gaps"
         : "csv-inventory";
   const csvHref = `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=${csvFormat}&pool=${activePool}${activeSheet === "extraction" && isStarterMode ? "&starter=1" : ""}`;
+
+  const readingOptions = Object.entries(READING_STATUS_LABELS).map(([value, label]) => ({ value, label }));
+  const passOptions = [0, 1, 2, 3, 4].map((n) => ({ value: String(n), label: `${n}/4` }));
+  const relevanceOptions = [
+    { value: "", label: "Unrated" },
+    ...Object.entries(RELEVANCE_LABELS).map(([value, label]) => ({ value, label })),
+  ];
+  const hasActiveFilters = Boolean(queryParam || readingParam || relevanceParam || activeSort !== "code");
 
   return (
     <>
@@ -168,14 +245,26 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
       />
 
       <div className="space-y-5">
-        {/* Toolbar: Sheet selector, Pool filter, Starter toggle, CSV export */}
+        {/* Toolbar: Sheet selector (keeps ?study= open when switching!), CSV export */}
         <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
           <FilterLinks
             label="Tracker sheets"
             items={[
-              { href: buildHref({ sheet: "inventory", study: null }), label: `Sheet 1: Paper Inventory (${filteredStudies.length})`, active: activeSheet === "inventory" },
-              { href: buildHref({ sheet: "extraction", study: null }), label: `Sheet 2: Technical Extraction`, active: activeSheet === "extraction" },
-              { href: buildHref({ sheet: "gaps", study: null }), label: `Sheet 3: Research Gap Analysis`, active: activeSheet === "gaps" },
+              {
+                href: buildHref({ sheet: "inventory" }),
+                label: `Sheet 1: Paper Inventory (${filteredStudies.length})`,
+                active: activeSheet === "inventory",
+              },
+              {
+                href: buildHref({ sheet: "extraction" }),
+                label: `Sheet 2: Technical Extraction`,
+                active: activeSheet === "extraction",
+              },
+              {
+                href: buildHref({ sheet: "gaps" }),
+                label: `Sheet 3: Research Gap Analysis`,
+                active: activeSheet === "gaps",
+              },
             ]}
           />
           <div className="flex flex-wrap items-center gap-2">
@@ -235,6 +324,87 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
           )}
         </div>
 
+        {/* Search, Filter & Sort Bar */}
+        {studies.length > 0 && (
+          <form
+            method="get"
+            action={baseStudiesUrl}
+            className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-surface p-3 text-xs print:hidden"
+          >
+            <input type="hidden" name="sheet" value={activeSheet} />
+            {activePool !== "all" && <input type="hidden" name="pool" value={activePool} />}
+            {isStarterMode && <input type="hidden" name="mode" value="starter" />}
+            {selectedStudyId && <input type="hidden" name="study" value={selectedStudyId} />}
+            <input
+              type="search"
+              name="q"
+              defaultValue={queryParam}
+              placeholder="Search paper ID, title, author, venue, DOI…"
+              aria-label="Search studies"
+              className="min-w-48 flex-1 rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+            />
+            <select
+              name="reading"
+              defaultValue={readingParam}
+              aria-label="Filter by reading status"
+              className="rounded-md border border-slate-300 bg-surface px-2 py-1.5 text-xs text-slate-700"
+            >
+              <option value="">All reading statuses</option>
+              {readingOptions.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            <select
+              name="relevance"
+              defaultValue={relevanceParam}
+              aria-label="Filter by relevance"
+              className="rounded-md border border-slate-300 bg-surface px-2 py-1.5 text-xs text-slate-700"
+            >
+              <option value="">All relevance</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+              <option value="unrated">Unrated</option>
+            </select>
+            <select
+              name="sort"
+              defaultValue={activeSort}
+              aria-label="Sort studies"
+              className="rounded-md border border-slate-300 bg-surface px-2 py-1.5 text-xs text-slate-700"
+            >
+              <option value="code">Sort: Paper ID</option>
+              <option value="year_desc">Sort: Year (newest)</option>
+              <option value="year_asc">Sort: Year (oldest)</option>
+              <option value="pass_desc">Sort: Pass progress</option>
+              <option value="relevance">Sort: Relevance</option>
+            </select>
+            <Button type="submit" variant="secondary" className="px-3 py-1.5 text-xs">
+              Apply
+            </Button>
+            {hasActiveFilters && (
+              <Link
+                href={buildHref({ q: "", reading: "", relevance: "", sort: "code" })}
+                className="text-xs text-slate-500 underline hover:text-slate-900"
+              >
+                Reset
+              </Link>
+            )}
+          </form>
+        )}
+
+        {/* Extraction Completion Progress Bar */}
+        {activeSheet === "extraction" && totalCells > 0 && (
+          <Card className="p-3.5">
+            <ProgressBar
+              done={filledCells}
+              total={totalCells}
+              label={`Extraction completion (${filledCells}/${totalCells} cells filled across ${filteredStudies.length} studies — click any cell to quick-edit)`}
+            />
+          </Card>
+        )}
+
         {/* Progressive 4-Pass Reading & Extraction Drawer (inline when ?study= selected) */}
         {selectedStudy && (
           <div className="space-y-4">
@@ -246,6 +416,18 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
               canManage={canManage}
               canContribute={canContribute}
               closeHref={buildHref({ study: null })}
+              prevStudy={
+                prevStudyRow
+                  ? { id: prevStudyRow.id, paperCode: prevStudyRow.paperCode, href: buildHref({ study: prevStudyRow.id }) }
+                  : null
+              }
+              nextStudy={
+                nextStudyRow
+                  ? { id: nextStudyRow.id, paperCode: nextStudyRow.paperCode, href: buildHref({ study: nextStudyRow.id }) }
+                  : null
+              }
+              initialStarterOnly={isStarterMode}
+              extractionTemplate={review.extractionTemplate}
               study={selectedStudy}
               otherStudies={studies
                 .filter((s) => s.id !== selectedStudy.id)
@@ -417,12 +599,42 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                         )}
                       </td>
                       <td className="px-3 py-2.5 whitespace-nowrap text-slate-700">
-                        {READING_STATUS_LABELS[s.readingStatus] ?? s.readingStatus}
+                        {canContribute ? (
+                          <InlineStudySelect
+                            tenantSlug={ctx.tenant.slug}
+                            reviewId={review.id}
+                            studyId={s.id}
+                            field="readingStatus"
+                            value={s.readingStatus}
+                            options={readingOptions}
+                            ariaLabel={`Reading status for ${s.paperCode}`}
+                          />
+                        ) : (
+                          READING_STATUS_LABELS[s.readingStatus] ?? s.readingStatus
+                        )}
                       </td>
                       <td className="px-3 py-2.5 whitespace-nowrap">
-                        <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
-                          {s.passCompleted}/4
-                        </span>
+                        {canContribute ? (
+                          <div className="flex items-center gap-1.5">
+                            <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
+                              {s.passCompleted}/4
+                            </span>
+                            <InlineStudySelect
+                              tenantSlug={ctx.tenant.slug}
+                              reviewId={review.id}
+                              studyId={s.id}
+                              field="passCompleted"
+                              value={String(s.passCompleted)}
+                              options={passOptions}
+                              ariaLabel={`Pass completed for ${s.paperCode}`}
+                              className="text-[11px]"
+                            />
+                          </div>
+                        ) : (
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
+                            {s.passCompleted}/4
+                          </span>
+                        )}
                       </td>
                       <td className="px-3 py-2.5 whitespace-nowrap capitalize text-slate-600">
                         {s.finalDecision.replace(/_/g, " ")}
@@ -469,7 +681,9 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                 <table className="w-full min-w-[780px] divide-y divide-slate-200 text-left text-xs">
                   <thead className="bg-slate-50 text-slate-600">
                     <tr>
-                      <th className="sticky left-0 z-10 bg-slate-50 px-3 py-2.5 font-semibold">Paper ID</th>
+                      <th className="sticky left-0 z-10 border-r border-slate-200 bg-slate-50 px-3 py-2.5 font-semibold">
+                        Paper ID
+                      </th>
                       <th className="min-w-44 px-3 py-2.5 font-semibold">Title</th>
                       <th className="px-3 py-2.5 font-semibold">Year</th>
                       {visibleFields.map((f) => (
@@ -487,7 +701,12 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                   <tbody className="divide-y divide-slate-100 bg-surface">
                     {filteredStudies.map((s) => (
                       <tr key={s.id} className={selectedStudyId === s.id ? "bg-indigo-50/40" : "hover:bg-slate-50/60"}>
-                        <td className="sticky left-0 z-10 bg-inherit px-3 py-2.5 whitespace-nowrap">
+                        <td
+                          className={cn(
+                            "sticky left-0 z-10 border-r border-slate-100 px-3 py-2.5 whitespace-nowrap",
+                            selectedStudyId === s.id ? "bg-indigo-50" : "bg-surface",
+                          )}
+                        >
                           <code className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700">
                             {s.paperCode}
                           </code>
@@ -496,35 +715,29 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                         <td className="px-3 py-2.5 whitespace-nowrap text-slate-600">{s.year ?? "—"}</td>
                         {visibleFields.map((f) => {
                           const cell = valueMap.get(`${s.id}:${f.id}`);
-                          const text = formatExtractionCell(cell);
                           return (
-                            <td key={f.id} className="max-w-52 px-3 py-2.5 align-top text-slate-700">
-                              {cell?.status === "nr" ? (
-                                <span
-                                  title={cell.sourceLocation ?? "Not Reported"}
-                                  className="inline-flex rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800"
-                                >
-                                  NR
-                                </span>
-                              ) : cell?.status === "na" ? (
-                                <span
-                                  title={cell.sourceLocation ?? "Not Applicable"}
-                                  className="inline-flex rounded bg-slate-200 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700"
-                                >
-                                  NA
-                                </span>
-                              ) : text ? (
-                                <div className="space-y-0.5">
-                                  <div className="break-words">{text}</div>
-                                  {cell?.isPilot && (
-                                    <span className="inline-flex rounded bg-indigo-50 px-1 py-0.5 text-[10px] font-medium text-indigo-700">
-                                      Pilot
-                                    </span>
-                                  )}
-                                </div>
-                              ) : (
-                                <span className="text-slate-300">—</span>
-                              )}
+                            <td key={f.id} className="max-w-52 px-2.5 py-2 align-top text-slate-700">
+                              <InlineExtractionCell
+                                tenantSlug={ctx.tenant.slug}
+                                reviewId={review.id}
+                                studyId={s.id}
+                                paperCode={s.paperCode}
+                                field={f}
+                                cell={
+                                  cell
+                                    ? {
+                                        fieldId: cell.fieldId,
+                                        status: cell.status,
+                                        value: cell.value,
+                                        unit: cell.unit,
+                                        conditionNote: cell.conditionNote,
+                                        sourceLocation: cell.sourceLocation,
+                                        isPilot: cell.isPilot,
+                                      }
+                                    : undefined
+                                }
+                                canContribute={canContribute}
+                              />
                             </td>
                           );
                         })}
@@ -577,14 +790,95 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                         </code>
                       </td>
                       <td className="px-3 py-2.5 align-top font-medium text-slate-900">{s.title}</td>
-                      <td className="px-3 py-2.5 align-top text-slate-700">{s.authorsLimitations || <span className="text-slate-300">—</span>}</td>
-                      <td className="px-3 py-2.5 align-top text-slate-700">{s.futureWork || <span className="text-slate-300">—</span>}</td>
-                      <td className="px-3 py-2.5 align-top text-slate-700">{s.criticalObservation || <span className="text-slate-300">—</span>}</td>
-                      <td className="px-3 py-2.5 align-top text-slate-700">{s.debateEvidence || <span className="text-slate-300">—</span>}</td>
-                      <td className="px-3 py-2.5 align-top text-slate-700">{s.potentialGap || <span className="text-slate-300">—</span>}</td>
-                      <td className="px-3 py-2.5 align-top text-slate-700">{s.supportingPapersNote || <span className="text-slate-300">—</span>}</td>
+                      <td className="px-2.5 py-2 align-top text-slate-700">
+                        <InlineGapNoteCell
+                          tenantSlug={ctx.tenant.slug}
+                          reviewId={review.id}
+                          studyId={s.id}
+                          paperCode={s.paperCode}
+                          field="authorsLimitations"
+                          label="Authors' limitations"
+                          value={s.authorsLimitations}
+                          canContribute={canContribute}
+                        />
+                      </td>
+                      <td className="px-2.5 py-2 align-top text-slate-700">
+                        <InlineGapNoteCell
+                          tenantSlug={ctx.tenant.slug}
+                          reviewId={review.id}
+                          studyId={s.id}
+                          paperCode={s.paperCode}
+                          field="futureWork"
+                          label="Future work"
+                          value={s.futureWork}
+                          canContribute={canContribute}
+                        />
+                      </td>
+                      <td className="px-2.5 py-2 align-top text-slate-700">
+                        <InlineGapNoteCell
+                          tenantSlug={ctx.tenant.slug}
+                          reviewId={review.id}
+                          studyId={s.id}
+                          paperCode={s.paperCode}
+                          field="criticalObservation"
+                          label="Critical observation"
+                          value={s.criticalObservation}
+                          canContribute={canContribute}
+                        />
+                      </td>
+                      <td className="px-2.5 py-2 align-top text-slate-700">
+                        <InlineGapNoteCell
+                          tenantSlug={ctx.tenant.slug}
+                          reviewId={review.id}
+                          studyId={s.id}
+                          paperCode={s.paperCode}
+                          field="debateEvidence"
+                          label="Debate evidence"
+                          value={s.debateEvidence}
+                          canContribute={canContribute}
+                        />
+                      </td>
+                      <td className="px-2.5 py-2 align-top text-slate-700">
+                        <InlineGapNoteCell
+                          tenantSlug={ctx.tenant.slug}
+                          reviewId={review.id}
+                          studyId={s.id}
+                          paperCode={s.paperCode}
+                          field="potentialGap"
+                          label="Potential gap"
+                          value={s.potentialGap}
+                          canContribute={canContribute}
+                        />
+                      </td>
+                      <td className="px-2.5 py-2 align-top text-slate-700">
+                        <InlineGapNoteCell
+                          tenantSlug={ctx.tenant.slug}
+                          reviewId={review.id}
+                          studyId={s.id}
+                          paperCode={s.paperCode}
+                          field="supportingPapersNote"
+                          label="Supporting papers"
+                          value={s.supportingPapersNote}
+                          canContribute={canContribute}
+                        />
+                      </td>
                       <td className="px-3 py-2.5 align-top whitespace-nowrap">
-                        {s.relevance ? (
+                        {canContribute ? (
+                          <div>
+                            <InlineStudySelect
+                              tenantSlug={ctx.tenant.slug}
+                              reviewId={review.id}
+                              studyId={s.id}
+                              field="relevance"
+                              value={s.relevance ?? ""}
+                              options={relevanceOptions}
+                              ariaLabel={`Relevance for ${s.paperCode}`}
+                            />
+                            {s.relevanceReason && (
+                              <div className="mt-1 max-w-36 text-[11px] text-slate-500">{s.relevanceReason}</div>
+                            )}
+                          </div>
+                        ) : s.relevance ? (
                           <div>
                             <span
                               className={cn(

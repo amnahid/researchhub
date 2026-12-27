@@ -26,7 +26,7 @@ function message(status: number, text: string) {
 }
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   routeCtx: RouteContext<"/api/t/[slug]/reviews/[id]/studies/[studyId]/pdf">,
 ) {
   const { slug, id, studyId } = await routeCtx.params;
@@ -83,12 +83,14 @@ export async function GET(
   if (!file) return message(404, "Sorry, this PDF is missing from storage.");
 
   const asciiName = row.pdfFileName.replace(/[^\w.\- ]/g, "_");
+  const isInline = req.nextUrl.searchParams.get("inline") === "1";
+  const disposition = isInline ? "inline" : "attachment";
   return new Response(file.stream, {
     headers: {
       ...SAFE_HEADERS,
       "Content-Type": "application/pdf",
       "Content-Length": String(file.size),
-      "Content-Disposition": `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(row.pdfFileName)}`,
+      "Content-Disposition": `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(row.pdfFileName)}`,
     },
   });
 }

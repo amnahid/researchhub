@@ -1,12 +1,182 @@
 "use client";
 
-import { useActionState, useState } from "react";
+import Link from "next/link";
+import { useActionState, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { normalizeDoi } from "@/lib/bibtex";
+import { FULL_TEXT_STATUS_LABELS } from "@/lib/prisma";
+import { parseHighlightTerms, segmentHighlightedText } from "@/lib/slr-ux";
+import { ActionForm } from "@/components/action-form";
+import { ConfirmButton } from "@/components/confirm-button";
+import { SubmitButton } from "@/components/submit-button";
 import { useToast } from "@/components/toast";
-import { Button, FormMessage, SelectField } from "@/components/ui";
-import { castScreeningVote, resolveScreeningConflict } from "./actions";
+import { Button, Card, EmptyState, FormMessage, SelectField, cn } from "@/components/ui";
+import { StudyPdfPreview } from "../study-pdf-preview";
+import {
+  bulkScreenStudies,
+  castScreeningVote,
+  reopenStudyScreening,
+  resolveScreeningConflict,
+  updateFullTextStatus,
+} from "./actions";
+
+const highlightListeners = new Set<() => void>();
+const highlightMemoryFallback = new Map<string, string>();
+
+function subscribeHighlights(cb: () => void) {
+  highlightListeners.add(cb);
+  if (typeof window !== "undefined") {
+    window.addEventListener("storage", cb);
+  }
+  return () => {
+    highlightListeners.delete(cb);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("storage", cb);
+    }
+  };
+}
+
+function readHighlightStorage(key: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? highlightMemoryFallback.get(key) ?? "";
+  } catch {
+    return highlightMemoryFallback.get(key) ?? "";
+  }
+}
+
+function writeHighlightStorage(key: string, value: string): void {
+  highlightMemoryFallback.set(key, value);
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors; in-memory fallback still updates UI
+  }
+  for (const cb of highlightListeners) cb();
+}
 
 type CriterionOption = { id: string; code: string; description: string };
 type RqOption = { id: string; code: string; question: string };
+
+export type ScreeningQueueItem = {
+  id: string;
+  paperCode: string;
+  title: string;
+  authors: string | null;
+  year: number | null;
+  venue: string | null;
+  doi: string | null;
+  abstract: string | null;
+  fullTextStatus: "unknown" | "sought" | "retrieved" | "not_retrieved";
+  pdfFileName: string | null;
+  rqIds: string[];
+  myVote: { vote: "include" | "exclude" | "maybe"; criterionId: string | null; reason: string | null } | null;
+  dualBlindStatus: "awaiting_votes" | "awaiting_second" | "agreed_include" | "agreed_exclude" | "conflict";
+  /** Server-sanitized: empty array whenever peer votes must stay blinded. */
+  visibleVotes: { id: string; reviewerName: string; vote: "include" | "exclude" | "maybe" }[];
+};
+
+export type DecidedStudyItem = {
+  id: string;
+  paperCode: string;
+  title: string;
+  authors: string | null;
+  year: number | null;
+  venue: string | null;
+  finalDecision: "pending" | "included" | "excluded_ta" | "excluded_ft" | "background_only";
+  fullTextStatus: "unknown" | "sought" | "retrieved" | "not_retrieved";
+  screeningStage: "title_abstract" | "full_text";
+  exclusionSummary: string | null;
+  pdfFileName: string | null;
+};
+
+function HighlightedText({
+  text,
+  includeTerms,
+  excludeTerms,
+}: {
+  text: string;
+  includeTerms: string[];
+  excludeTerms: string[];
+}) {
+  const segments = useMemo(
+    () => segmentHighlightedText(text, includeTerms, excludeTerms),
+    [text, includeTerms, excludeTerms],
+  );
+  if (segments.length <= 1 && segments[0]?.kind === "plain") {
+    return <>{text}</>;
+  }
+  return (
+    <>
+      {segments.map((seg, i) =>
+        seg.kind === "include" ? (
+          <mark key={i} className="rounded bg-emerald-100 px-0.5 text-emerald-950">
+            {seg.text}
+          </mark>
+        ) : seg.kind === "exclude" ? (
+          <mark key={i} className="rounded bg-rose-100 px-0.5 text-rose-950">
+            {seg.text}
+          </mark>
+        ) : (
+          <span key={i}>{seg.text}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+export function StudyPdfPreviewToggle({
+  tenantSlug,
+  reviewId,
+  studyId,
+  paperCode,
+  pdfFileName,
+}: {
+  tenantSlug: string;
+  reviewId: string;
+  studyId: string;
+  paperCode: string;
+  pdfFileName: string;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="mt-2">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="rounded border border-indigo-200 bg-indigo-50 px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-100"
+        >
+          {open ? "Hide PDF preview" : `Preview PDF (${pdfFileName})`}
+        </button>
+        <a
+          href={`/api/t/${tenantSlug}/reviews/${reviewId}/studies/${studyId}/pdf?inline=1`}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-slate-600 underline hover:text-slate-900"
+        >
+          Open in new tab
+        </a>
+        <a
+          href={`/api/t/${tenantSlug}/reviews/${reviewId}/studies/${studyId}/pdf`}
+          download
+          className="text-slate-600 underline hover:text-slate-900"
+        >
+          Download
+        </a>
+      </div>
+      {open && (
+        <StudyPdfPreview
+          tenantSlug={tenantSlug}
+          reviewId={reviewId}
+          studyId={studyId}
+          paperCode={paperCode}
+          pdfFileName={pdfFileName}
+          heightClass="h-[520px]"
+          className="mt-2"
+        />
+      )}
+    </div>
+  );
+}
 
 export function ScreeningVoteForm({
   tenantSlug,
@@ -18,6 +188,8 @@ export function ScreeningVoteForm({
   researchQuestions,
   existingVote,
   existingRqIds,
+  formRef,
+  showShortcuts = false,
 }: {
   tenantSlug: string;
   reviewId: string;
@@ -28,21 +200,26 @@ export function ScreeningVoteForm({
   researchQuestions: RqOption[];
   existingVote: { vote: "include" | "exclude" | "maybe"; criterionId: string | null; reason: string | null } | null;
   existingRqIds: string[];
+  formRef?: React.RefObject<HTMLFormElement | null>;
+  showShortcuts?: boolean;
 }) {
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(async (prev: Parameters<typeof castScreeningVote>[0], formData: FormData) => {
-    const res = await castScreeningVote(prev, formData);
-    if (res?.message) toast.error(res.message);
-    else if (res?.success) toast.success(res.success);
-    return res;
-  }, undefined);
+  const [state, formAction, pending] = useActionState(
+    async (prev: Parameters<typeof castScreeningVote>[0], formData: FormData) => {
+      const res = await castScreeningVote(prev, formData);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) toast.success(res.success);
+      return res;
+    },
+    undefined,
+  );
   const [showExcludeFields, setShowExcludeFields] = useState(
     Boolean(existingVote?.criterionId || existingVote?.reason || existingVote?.vote === "exclude"),
   );
   const selectedRqs = new Set(existingRqIds);
 
   return (
-    <form action={formAction} className="mt-3 space-y-3 rounded-md border border-slate-200 bg-slate-50/70 p-3">
+    <form ref={formRef} action={formAction} className="mt-3 space-y-3 rounded-md border border-slate-200 bg-slate-50/70 p-3">
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="studyId" value={studyId} />
@@ -100,30 +277,36 @@ export function ScreeningVoteForm({
           type="submit"
           name="vote"
           value="include"
+          data-vote-btn="include"
           disabled={pending}
           className="bg-emerald-600 px-3 py-1.5 text-xs hover:bg-emerald-700"
         >
           {stage === "full_text" ? "Include" : "Include → Full-text"}
+          {showShortcuts && <kbd className="ml-1.5 rounded bg-emerald-800/40 px-1 text-[10px]">I</kbd>}
         </Button>
         <Button
           type="submit"
           name="vote"
           value="maybe"
+          data-vote-btn="maybe"
           variant="secondary"
           disabled={pending}
           className="px-3 py-1.5 text-xs"
         >
           Maybe
+          {showShortcuts && <kbd className="ml-1.5 rounded bg-slate-200 px-1 text-[10px] text-slate-600">M</kbd>}
         </Button>
         <Button
           type="submit"
           name="vote"
           value="exclude"
+          data-vote-btn="exclude"
           variant="danger"
           disabled={pending}
           className="px-3 py-1.5 text-xs"
         >
           Exclude
+          {showShortcuts && <kbd className="ml-1.5 rounded bg-rose-800/40 px-1 text-[10px]">E</kbd>}
         </Button>
         {stage === "title_abstract" && (
           <button
@@ -144,6 +327,878 @@ export function ScreeningVoteForm({
   );
 }
 
+export function ScreeningQueueWorkbench({
+  tenantSlug,
+  basePath,
+  reviewId,
+  stage,
+  isDualBlind,
+  canContribute,
+  canManage,
+  items,
+  exclusionCriteria,
+  researchQuestions,
+  suggestedIncludeTerms,
+}: {
+  tenantSlug: string;
+  basePath: string;
+  reviewId: string;
+  stage: "title_abstract" | "full_text";
+  isDualBlind: boolean;
+  canContribute: boolean;
+  canManage: boolean;
+  items: ScreeningQueueItem[];
+  exclusionCriteria: CriterionOption[];
+  researchQuestions: RqOption[];
+  suggestedIncludeTerms: string[];
+}) {
+  const toast = useToast();
+  const [query, setQuery] = useState("");
+  const [unvotedOnly, setUnvotedOnly] = useState(false);
+  const [maybeOnly, setMaybeOnly] = useState(false);
+  const [missingAbstractOnly, setMissingAbstractOnly] = useState(false);
+  const [pdfFilter, setPdfFilter] = useState<"all" | "has_pdf" | "no_pdf">("all");
+  const [viewMode, setViewMode] = useState<"list" | "focus">("list");
+  const [focusIndex, setFocusIndex] = useState(0);
+
+  // Keyword highlighter state (persisted per review via useSyncExternalStore)
+  const storageKey = `slr-highlights-${reviewId}`;
+  const [showHighlighter, setShowHighlighter] = useState(false);
+  const rawHighlightJson = useSyncExternalStore(
+    subscribeHighlights,
+    () => readHighlightStorage(storageKey),
+    () => "",
+  );
+  const { includeRaw, excludeRaw } = useMemo(() => {
+    if (!rawHighlightJson) return { includeRaw: "", excludeRaw: "" };
+    try {
+      const parsed = JSON.parse(rawHighlightJson) as { inc?: string; exc?: string };
+      return {
+        includeRaw: typeof parsed.inc === "string" ? parsed.inc : "",
+        excludeRaw: typeof parsed.exc === "string" ? parsed.exc : "",
+      };
+    } catch {
+      return { includeRaw: "", excludeRaw: "" };
+    }
+  }, [rawHighlightJson]);
+
+  const setIncludeRaw = (next: string | ((prev: string) => string)) => {
+    const resolved = typeof next === "function" ? next(includeRaw) : next;
+    writeHighlightStorage(storageKey, JSON.stringify({ inc: resolved, exc: excludeRaw }));
+  };
+  const setExcludeRaw = (next: string | ((prev: string) => string)) => {
+    const resolved = typeof next === "function" ? next(excludeRaw) : next;
+    writeHighlightStorage(storageKey, JSON.stringify({ inc: includeRaw, exc: resolved }));
+  };
+
+  const includeTerms = useMemo(() => parseHighlightTerms(includeRaw), [includeRaw]);
+  const excludeTerms = useMemo(() => parseHighlightTerms(excludeRaw), [excludeRaw]);
+
+  // Bulk selection state
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkAction, setBulkAction] = useState<string>("vote_include");
+  const [bulkState, bulkFormAction, bulkPending] = useActionState(
+    async (prev: Parameters<typeof bulkScreenStudies>[0], fd: FormData) => {
+      const res = await bulkScreenStudies(prev, fd);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) {
+        toast.success(res.success);
+        setSelectedIds(new Set());
+      }
+      return res;
+    },
+    undefined,
+  );
+
+  // Filtered list
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return items.filter((item) => {
+      if (unvotedOnly && item.myVote) return false;
+      if (maybeOnly && item.myVote?.vote !== "maybe") return false;
+      if (missingAbstractOnly && item.abstract?.trim()) return false;
+      if (stage === "full_text") {
+        if (pdfFilter === "has_pdf" && !item.pdfFileName) return false;
+        if (pdfFilter === "no_pdf" && item.pdfFileName) return false;
+      }
+      if (q) {
+        const hay = `${item.paperCode} ${item.title} ${item.authors ?? ""} ${item.venue ?? ""} ${item.doi ?? ""} ${item.abstract ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [items, query, unvotedOnly, maybeOnly, missingAbstractOnly, pdfFilter, stage]);
+
+  const safeFocusIndex = filtered.length === 0 ? 0 : Math.min(focusIndex, filtered.length - 1);
+  const activeFocusItem = viewMode === "focus" ? filtered[safeFocusIndex] ?? null : null;
+  const focusFormRef = useRef<HTMLFormElement | null>(null);
+  const [openPdfIds, setOpenPdfIds] = useState<Set<string>>(() => new Set());
+
+  // Keyboard shortcuts in Focus Mode
+  useEffect(() => {
+    if (viewMode !== "focus" || !activeFocusItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) return;
+
+      const key = e.key.toLowerCase();
+      if (key === "j" || e.key === "ArrowRight") {
+        e.preventDefault();
+        setFocusIndex((i) => Math.min(filtered.length - 1, i + 1));
+      } else if (key === "k" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        setFocusIndex((i) => Math.max(0, i - 1));
+      } else if (key === "p" && stage === "full_text" && activeFocusItem.pdfFileName) {
+        e.preventDefault();
+        setOpenPdfIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(activeFocusItem.id)) next.delete(activeFocusItem.id);
+          else next.add(activeFocusItem.id);
+          return next;
+        });
+      } else if (canContribute && (key === "i" || key === "m" || key === "e")) {
+        e.preventDefault();
+        const form = focusFormRef.current;
+        if (!form) return;
+        const voteVal = key === "i" ? "include" : key === "m" ? "maybe" : "exclude";
+        if (voteVal === "exclude" && stage === "full_text") {
+          const ecSelect = form.querySelector<HTMLSelectElement>("select[name='criterionId']");
+          const reasonInput = form.querySelector<HTMLInputElement>("input[name='reason']");
+          if (!ecSelect?.value && !reasonInput?.value.trim()) {
+            ecSelect?.focus();
+            toast.error("Select an exclusion criterion (EC) or write a reason before pressing E to exclude.");
+            return;
+          }
+        }
+        const btn = form.querySelector<HTMLButtonElement>(`button[data-vote-btn="${voteVal}"]`);
+        if (btn && !btn.disabled) {
+          form.requestSubmit(btn);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [viewMode, activeFocusItem, filtered.length, canContribute, stage, toast]);
+
+  const unvotedCount = useMemo(() => items.filter((i) => !i.myVote).length, [items]);
+  const maybeCount = useMemo(() => items.filter((i) => i.myVote?.vote === "maybe").length, [items]);
+  const missingAbsCount = useMemo(() => items.filter((i) => !i.abstract?.trim()).length, [items]);
+  const hasPdfCount = useMemo(() => items.filter((i) => Boolean(i.pdfFileName)).length, [items]);
+
+  const visibleIds = useMemo(() => filtered.map((i) => i.id), [filtered]);
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const id of visibleIds) next.delete(id);
+      } else {
+        for (const id of visibleIds) next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const renderCard = (study: ScreeningQueueItem, isFocus: boolean) => {
+    const isPdfOpen = openPdfIds.has(study.id);
+    const togglePdf = () =>
+      setOpenPdfIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(study.id)) next.delete(study.id);
+        else next.add(study.id);
+        return next;
+      });
+
+    return (
+      <Card key={study.id} className={cn(selectedIds.has(study.id) && "border-indigo-300 ring-1 ring-indigo-100")}>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            {canContribute && !isFocus && (
+              <input
+                type="checkbox"
+                checked={selectedIds.has(study.id)}
+                onChange={() => toggleSelect(study.id)}
+                aria-label={`Select ${study.paperCode} for bulk screening`}
+                className="mt-1 size-4 shrink-0 accent-indigo-600"
+              />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
+                  {study.paperCode}
+                </code>
+                <h2 className="font-semibold text-slate-900">
+                  <HighlightedText text={study.title} includeTerms={includeTerms} excludeTerms={excludeTerms} />
+                </h2>
+                {!study.abstract?.trim() && (
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500">
+                    No abstract
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-slate-600">
+                {[study.authors, study.venue, study.year].filter(Boolean).join(" · ")}
+                {study.doi && (
+                  <>
+                    {" · "}
+                    <a
+                      href={`https://doi.org/${normalizeDoi(study.doi) ?? study.doi}`}
+                      target="_blank"
+                      rel="noopener noreferrer nofollow"
+                      className="text-indigo-600 hover:underline"
+                    >
+                      doi:{normalizeDoi(study.doi) ?? study.doi}
+                    </a>
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {stage === "full_text" && (
+              <Link
+                href={`${basePath}/reviews/${reviewId}/studies?study=${study.id}`}
+                className="rounded border border-slate-200 bg-surface px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Open reader
+              </Link>
+            )}
+            {isDualBlind && (
+              <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
+                {study.dualBlindStatus === "awaiting_votes" && "0 votes"}
+                {study.dualBlindStatus === "awaiting_second" &&
+                  (study.myVote ? "Waiting for 2nd reviewer" : "1 vote recorded (hidden until you vote)")}
+                {study.dualBlindStatus === "conflict" && "Conflict — needs resolution"}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {study.abstract && (
+          <p className="mt-2 rounded bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-700">
+            <HighlightedText text={study.abstract} includeTerms={includeTerms} excludeTerms={excludeTerms} />
+          </p>
+        )}
+
+        {stage === "full_text" && study.pdfFileName && (
+          <div className="mt-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={togglePdf}
+                className="rounded border border-indigo-200 bg-indigo-50 px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-100"
+              >
+                {isPdfOpen ? "Hide PDF preview" : `Preview PDF (${study.pdfFileName})`}
+                {isFocus && <kbd className="ml-1.5 rounded bg-indigo-200/70 px-1 text-[10px]">P</kbd>}
+              </button>
+              <a
+                href={`/api/t/${tenantSlug}/reviews/${reviewId}/studies/${study.id}/pdf?inline=1`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-slate-600 underline hover:text-slate-900"
+              >
+                Open in tab
+              </a>
+              <a
+                href={`/api/t/${tenantSlug}/reviews/${reviewId}/studies/${study.id}/pdf`}
+                download
+                className="text-slate-600 underline hover:text-slate-900"
+              >
+                Download
+              </a>
+            </div>
+            {isPdfOpen && (
+              <StudyPdfPreview
+                tenantSlug={tenantSlug}
+                reviewId={reviewId}
+                studyId={study.id}
+                paperCode={study.paperCode}
+                pdfFileName={study.pdfFileName}
+                heightClass="h-[520px]"
+                className="mt-2"
+              />
+            )}
+          </div>
+        )}
+
+        {/* Server-enforced blinding: visibleVotes is empty unless allowed */}
+        {study.visibleVotes.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-2 text-xs">
+            {study.visibleVotes.map((v) => (
+              <span key={v.id} className="rounded-full border border-slate-200 bg-surface px-2.5 py-0.5 text-slate-700">
+                {v.reviewerName}: <strong className="capitalize">{v.vote}</strong>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {canContribute ? (
+          <ScreeningVoteForm
+            tenantSlug={tenantSlug}
+            reviewId={reviewId}
+            studyId={study.id}
+            paperCode={study.paperCode}
+            stage={stage}
+            exclusionCriteria={exclusionCriteria}
+            researchQuestions={researchQuestions}
+            existingVote={study.myVote}
+            existingRqIds={study.rqIds}
+            formRef={isFocus ? focusFormRef : undefined}
+            showShortcuts={isFocus}
+          />
+        ) : (
+          <p className="mt-3 text-xs text-slate-500">Read-only access — screening votes are disabled.</p>
+        )}
+
+        {stage === "full_text" && canContribute && (
+          <ActionForm
+            action={updateFullTextStatus}
+            success="Updated"
+            className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 text-xs"
+          >
+            <input type="hidden" name="tenantSlug" value={tenantSlug} />
+            <input type="hidden" name="reviewId" value={reviewId} />
+            <input type="hidden" name="studyId" value={study.id} />
+            <span className="font-medium text-slate-600">Full-text retrieval:</span>
+            <select
+              name="fullTextStatus"
+              defaultValue={study.fullTextStatus}
+              aria-label={`Full-text status for ${study.paperCode}`}
+              className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+            >
+              {Object.entries(FULL_TEXT_STATUS_LABELS).map(([val, label]) => (
+                <option key={val} value={val}>
+                  {label}
+                </option>
+              ))}
+            </select>
+            <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+              Save status
+            </SubmitButton>
+            {(!isDualBlind || canManage) && (
+              <Button
+                type="submit"
+                name="markBackground"
+                value="1"
+                variant="ghost"
+                className="ml-auto px-2.5 py-1 text-xs text-slate-600"
+              >
+                Mark background only
+              </Button>
+            )}
+          </ActionForm>
+        )}
+      </Card>
+    );
+  };
+
+  if (items.length === 0) {
+    return (
+      <EmptyState>
+        No formal studies pending at the {stage === "title_abstract" ? "title & abstract" : "full-text"} stage.
+      </EmptyState>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* High-Velocity Toolbar: Search, Quick Filters, View Mode, Keyword Highlighter */}
+      <Card className="space-y-3 p-3.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setFocusIndex(0);
+            }}
+            placeholder="Search paper ID, title, author, abstract, DOI…"
+            aria-label="Filter screening queue"
+            className="min-w-52 flex-1 rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs text-slate-900"
+          />
+
+          <button
+            type="button"
+            onClick={() => {
+              setUnvotedOnly((v) => !v);
+              setFocusIndex(0);
+            }}
+            aria-pressed={unvotedOnly}
+            className={cn(
+              "rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors",
+              unvotedOnly
+                ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                : "border-slate-200 bg-surface text-slate-700 hover:bg-slate-50",
+            )}
+          >
+            Unvoted by me ({unvotedCount})
+          </button>
+
+          {maybeCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setMaybeOnly((v) => !v);
+                setFocusIndex(0);
+              }}
+              aria-pressed={maybeOnly}
+              className={cn(
+                "rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors",
+                maybeOnly
+                  ? "border-amber-300 bg-amber-50 text-amber-800"
+                  : "border-slate-200 bg-surface text-slate-700 hover:bg-slate-50",
+              )}
+            >
+              Maybe ({maybeCount})
+            </button>
+          )}
+
+          {missingAbsCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setMissingAbstractOnly((v) => !v);
+                setFocusIndex(0);
+              }}
+              aria-pressed={missingAbstractOnly}
+              className={cn(
+                "rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors",
+                missingAbstractOnly
+                  ? "border-slate-400 bg-slate-200 text-slate-900"
+                  : "border-slate-200 bg-surface text-slate-700 hover:bg-slate-50",
+              )}
+            >
+              No abstract ({missingAbsCount})
+            </button>
+          )}
+
+          {stage === "full_text" && (
+            <select
+              value={pdfFilter}
+              onChange={(e) => {
+                setPdfFilter(e.target.value as "all" | "has_pdf" | "no_pdf");
+                setFocusIndex(0);
+              }}
+              aria-label="Filter by PDF availability"
+              className="rounded-md border border-slate-200 bg-surface px-2.5 py-1.5 text-xs text-slate-700"
+            >
+              <option value="all">PDF: All ({items.length})</option>
+              <option value="has_pdf">Has PDF ({hasPdfCount})</option>
+              <option value="no_pdf">Missing PDF ({items.length - hasPdfCount})</option>
+            </select>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowHighlighter((v) => !v)}
+            className={cn(
+              "rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors",
+              showHighlighter || includeTerms.length > 0 || excludeTerms.length > 0
+                ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                : "border-slate-200 bg-surface text-slate-700 hover:bg-slate-50",
+            )}
+          >
+            Highlights
+            {includeTerms.length + excludeTerms.length > 0 && ` (${includeTerms.length + excludeTerms.length})`}
+          </button>
+
+          <div className="flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setViewMode("list")}
+              className={cn(
+                "rounded px-2.5 py-1 font-medium",
+                viewMode === "list" ? "bg-surface text-indigo-700 shadow-xs" : "text-slate-600 hover:text-slate-900",
+              )}
+            >
+              List
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode("focus");
+                setFocusIndex(0);
+              }}
+              className={cn(
+                "rounded px-2.5 py-1 font-medium",
+                viewMode === "focus" ? "bg-surface text-indigo-700 shadow-xs" : "text-slate-600 hover:text-slate-900",
+              )}
+            >
+              Focus mode
+            </button>
+          </div>
+        </div>
+
+        {/* Keyword Highlighting Bar */}
+        {showHighlighter && (
+          <div className="grid gap-2.5 border-t border-slate-100 pt-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor={`hl-inc-${stage}`} className="block text-[11px] font-medium text-emerald-800">
+                Include highlight terms (green, comma-separated)
+              </label>
+              <input
+                id={`hl-inc-${stage}`}
+                type="text"
+                value={includeRaw}
+                onChange={(e) => setIncludeRaw(e.target.value)}
+                placeholder="e.g. UAV, SLAM, real-time, benchmark"
+                className="mt-1 block w-full rounded-md border border-emerald-200 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+              />
+              {suggestedIncludeTerms.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                  <span className="text-[10px] text-slate-500">From search concepts:</span>
+                  {suggestedIncludeTerms.slice(0, 8).map((term) => (
+                    <button
+                      key={term}
+                      type="button"
+                      onClick={() => {
+                        const existing = parseHighlightTerms(includeRaw);
+                        if (!existing.some((t) => t.toLowerCase() === term.toLowerCase())) {
+                          setIncludeRaw(existing.length ? `${includeRaw}, ${term}` : term);
+                        }
+                      }}
+                      className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100"
+                    >
+                      + {term}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div>
+              <label htmlFor={`hl-exc-${stage}`} className="block text-[11px] font-medium text-rose-800">
+                Exclude red-flag terms (rose, comma-separated)
+              </label>
+              <input
+                id={`hl-exc-${stage}`}
+                type="text"
+                value={excludeRaw}
+                onChange={(e) => setExcludeRaw(e.target.value)}
+                placeholder="e.g. simulation only, editorial, survey, underwater"
+                className="mt-1 block w-full rounded-md border border-rose-200 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Bulk Selection Bar (List View) */}
+        {canContribute && viewMode === "list" && filtered.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-xs">
+            <label className="flex items-center gap-2 text-slate-700">
+              <input
+                type="checkbox"
+                checked={allVisibleSelected}
+                onChange={toggleSelectAllVisible}
+                className="size-3.5 accent-indigo-600"
+              />
+              <span>
+                Select all visible ({filtered.length})
+                {selectedIds.size > 0 && <strong className="ml-1 text-indigo-700">· {selectedIds.size} selected</strong>}
+              </span>
+            </label>
+            {selectedIds.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set())}
+                className="text-xs text-slate-500 underline hover:text-slate-800"
+              >
+                Clear selection
+              </button>
+            )}
+          </div>
+        )}
+
+        {canContribute && viewMode === "list" && selectedIds.size > 0 && (
+          <form
+            action={bulkFormAction}
+            className="space-y-2.5 rounded-md border border-indigo-200 bg-indigo-50/50 p-3 text-xs"
+          >
+            <input type="hidden" name="tenantSlug" value={tenantSlug} />
+            <input type="hidden" name="reviewId" value={reviewId} />
+            <input type="hidden" name="stage" value={stage} />
+            {[...selectedIds].map((id) => (
+              <input key={id} type="hidden" name="studyIds" value={id} />
+            ))}
+            <FormMessage error={bulkState?.message} />
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-indigo-900">Bulk action ({selectedIds.size}):</span>
+              <select
+                name="bulkAction"
+                value={bulkAction}
+                onChange={(e) => setBulkAction(e.target.value)}
+                aria-label="Bulk screening action"
+                className="rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+              >
+                <option value="vote_include">
+                  {stage === "full_text" ? "Vote: Include" : "Vote: Include → Full-text"}
+                </option>
+                <option value="vote_maybe">Vote: Maybe</option>
+                <option value="vote_exclude">Vote: Exclude</option>
+                {stage === "full_text" && (
+                  <>
+                    <option value="ft_sought">Set retrieval: Sought</option>
+                    <option value="ft_retrieved">Set retrieval: Retrieved</option>
+                    <option value="ft_not_retrieved">Set retrieval: Not retrieved</option>
+                  </>
+                )}
+              </select>
+              {bulkAction === "vote_exclude" && (
+                <>
+                  <select
+                    name="criterionId"
+                    defaultValue=""
+                    aria-label="Bulk exclusion criterion"
+                    className="max-w-56 rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                  >
+                    <option value="">Exclusion criterion…</option>
+                    {exclusionCriteria.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.code}: {c.description.slice(0, 45)}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    name="reason"
+                    placeholder={stage === "full_text" ? "Reason (required if no EC)" : "Optional reason"}
+                    className="min-w-44 flex-1 rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                  />
+                </>
+              )}
+              <Button type="submit" disabled={bulkPending} className="px-3 py-1 text-xs">
+                {bulkPending ? "Applying…" : "Apply"}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Card>
+
+      {/* Queue Body */}
+      {filtered.length === 0 ? (
+        <EmptyState>No studies in this queue match your current filter.</EmptyState>
+      ) : viewMode === "focus" && activeFocusItem ? (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-indigo-200 bg-indigo-50/60 px-3 py-2 text-xs text-indigo-900">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold">
+                Study {safeFocusIndex + 1} of {filtered.length}
+              </span>
+              <span className="hidden text-indigo-700 sm:inline">
+                · Shortcuts: <kbd className="rounded bg-white px-1">I</kbd> Include,{" "}
+                <kbd className="rounded bg-white px-1">M</kbd> Maybe, <kbd className="rounded bg-white px-1">E</kbd>{" "}
+                Exclude, <kbd className="rounded bg-white px-1">J</kbd>/<kbd className="rounded bg-white px-1">K</kbd>{" "}
+                Next/Prev
+                {stage === "full_text" && (
+                  <>
+                    , <kbd className="rounded bg-white px-1">P</kbd> PDF
+                  </>
+                )}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={safeFocusIndex <= 0}
+                onClick={() => setFocusIndex((i) => Math.max(0, i - 1))}
+                className="px-2.5 py-1 text-xs"
+              >
+                ← Prev
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={safeFocusIndex >= filtered.length - 1}
+                onClick={() => setFocusIndex((i) => Math.min(filtered.length - 1, i + 1))}
+                className="px-2.5 py-1 text-xs"
+              >
+                Next →
+              </Button>
+            </div>
+          </div>
+          {renderCard(activeFocusItem, true)}
+        </div>
+      ) : (
+        <div className="space-y-4">{filtered.map((study) => renderCard(study, false))}</div>
+      )}
+    </div>
+  );
+}
+
+export function DecidedStudiesWorkbench({
+  tenantSlug,
+  basePath,
+  reviewId,
+  canReopen,
+  studies,
+}: {
+  tenantSlug: string;
+  basePath: string;
+  reviewId: string;
+  canReopen: boolean;
+  studies: DecidedStudyItem[];
+}) {
+  const [filter, setFilter] = useState<"all" | "included" | "excluded_ta" | "excluded_ft" | "not_retrieved" | "background_only">("all");
+  const [query, setQuery] = useState("");
+
+  const counts = useMemo(() => {
+    let included = 0;
+    let excludedTa = 0;
+    let excludedFt = 0;
+    let notRetrieved = 0;
+    let backgroundOnly = 0;
+    for (const s of studies) {
+      if (s.finalDecision === "included") included += 1;
+      else if (s.finalDecision === "excluded_ta") excludedTa += 1;
+      else if (s.finalDecision === "excluded_ft") excludedFt += 1;
+      else if (s.finalDecision === "background_only") backgroundOnly += 1;
+      else if (s.finalDecision === "pending" && s.fullTextStatus === "not_retrieved") notRetrieved += 1;
+    }
+    return { included, excludedTa, excludedFt, notRetrieved, backgroundOnly };
+  }, [studies]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return studies.filter((s) => {
+      if (filter === "included" && s.finalDecision !== "included") return false;
+      if (filter === "excluded_ta" && s.finalDecision !== "excluded_ta") return false;
+      if (filter === "excluded_ft" && s.finalDecision !== "excluded_ft") return false;
+      if (filter === "background_only" && s.finalDecision !== "background_only") return false;
+      if (filter === "not_retrieved" && !(s.finalDecision === "pending" && s.fullTextStatus === "not_retrieved")) {
+        return false;
+      }
+      if (q) {
+        const hay = `${s.paperCode} ${s.title} ${s.authors ?? ""} ${s.exclusionSummary ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [studies, filter, query]);
+
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="font-semibold text-slate-900">Decided studies ({studies.length})</h2>
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Filter by ID, title, or exclusion reason…"
+          aria-label="Filter decided studies"
+          className="w-full rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs text-slate-900 sm:w-64"
+        />
+      </div>
+
+      <div className="mt-3 flex flex-wrap gap-1.5 text-xs">
+        {(
+          [
+            ["all", `All (${studies.length})`],
+            ["included", `Included (${counts.included})`],
+            ["excluded_ta", `Excluded T/A (${counts.excludedTa})`],
+            ["excluded_ft", `Excluded FT (${counts.excludedFt})`],
+            ["not_retrieved", `Not retrieved (${counts.notRetrieved})`],
+            ["background_only", `Background (${counts.backgroundOnly})`],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setFilter(key)}
+            className={cn(
+              "rounded-full border px-2.5 py-0.5 font-medium transition-colors",
+              filter === key
+                ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                : "border-slate-200 bg-surface text-slate-600 hover:bg-slate-50",
+            )}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {filtered.length === 0 ? (
+        <div className="mt-3">
+          <EmptyState>
+            {studies.length === 0 ? "No screening decisions finalized yet." : "No decided studies match this filter."}
+          </EmptyState>
+        </div>
+      ) : (
+        <ul className="mt-3 divide-y divide-slate-100" aria-label="Decided studies">
+          {filtered.map((s) => {
+            const isNotRetrieved = s.finalDecision === "pending" && s.fullTextStatus === "not_retrieved";
+            const reopenTarget = s.finalDecision === "excluded_ta" ? "title_abstract" : "full_text";
+            return (
+              <li key={s.id} className="flex flex-wrap items-start justify-between gap-2 py-3 text-sm">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
+                      {s.paperCode}
+                    </code>
+                    <span className="font-medium text-slate-900">{s.title}</span>
+                    {s.finalDecision === "included" && (
+                      <Link
+                        href={`${basePath}/reviews/${reviewId}/studies?study=${s.id}`}
+                        className="text-xs font-medium text-indigo-600 hover:underline"
+                      >
+                        Extract →
+                      </Link>
+                    )}
+                  </div>
+                  {s.exclusionSummary && <p className="mt-0.5 text-xs text-slate-500">{s.exclusionSummary}</p>}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={cn(
+                      "rounded-full px-2.5 py-0.5 text-xs font-medium",
+                      s.finalDecision === "included" && "bg-emerald-50 text-emerald-800",
+                      s.finalDecision === "background_only" && "bg-slate-100 text-slate-700",
+                      isNotRetrieved && "bg-amber-50 text-amber-800",
+                      (s.finalDecision === "excluded_ta" || s.finalDecision === "excluded_ft") &&
+                        "bg-rose-50 text-rose-700",
+                    )}
+                  >
+                    {isNotRetrieved ? "not retrieved" : s.finalDecision.replace(/_/g, " ")}
+                  </span>
+
+                  {canReopen && (
+                    <ActionForm action={reopenStudyScreening} success="Study re-opened">
+                      <input type="hidden" name="tenantSlug" value={tenantSlug} />
+                      <input type="hidden" name="reviewId" value={reviewId} />
+                      <input type="hidden" name="studyId" value={s.id} />
+                      <input type="hidden" name="targetStage" value={reopenTarget} />
+                      <ConfirmButton
+                        variant="ghost"
+                        message={`Re-open ${s.paperCode} back to ${reopenTarget === "full_text" ? "full-text" : "title & abstract"} screening? Existing votes for that stage will be cleared so it can be re-screened cleanly.`}
+                        className="px-2 py-0.5 text-xs text-slate-600 hover:bg-slate-100"
+                      >
+                        Undo / Re-open
+                      </ConfirmButton>
+                    </ActionForm>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
 export function ConflictResolveForm({
   tenantSlug,
   reviewId,
@@ -160,12 +1215,15 @@ export function ConflictResolveForm({
   researchQuestions: RqOption[];
 }) {
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(async (prev: Parameters<typeof resolveScreeningConflict>[0], formData: FormData) => {
-    const res = await resolveScreeningConflict(prev, formData);
-    if (res?.message) toast.error(res.message);
-    else if (res?.success) toast.success(res.success);
-    return res;
-  }, undefined);
+  const [state, formAction, pending] = useActionState(
+    async (prev: Parameters<typeof resolveScreeningConflict>[0], formData: FormData) => {
+      const res = await resolveScreeningConflict(prev, formData);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) toast.success(res.success);
+      return res;
+    },
+    undefined,
+  );
 
   return (
     <form action={formAction} className="mt-3 space-y-3 rounded-md border border-amber-200 bg-amber-50/50 p-3">

@@ -547,6 +547,204 @@ export async function saveStudyExtractionBatch(_prev: FormState, formData: FormD
   return { success: `Saved extraction data for ${study.paperCode}` };
 }
 
+// ---------------- QUICK INLINE CELL EDITING (SHEETS 1, 2, 3) ----------------
+
+export async function quickSaveExtractionCell(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const studyId = String(formData.get("studyId") ?? "");
+  const fieldId = String(formData.get("fieldId") ?? "");
+
+  const [[study], [field]] = await Promise.all([
+    db
+      .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+      .from(reviewStudies)
+      .where(
+        and(
+          eq(reviewStudies.id, studyId),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+          eq(reviewStudies.reviewId, review.id),
+        ),
+      ),
+    db
+      .select({
+        id: reviewExtractionFields.id,
+        label: reviewExtractionFields.label,
+        fieldType: reviewExtractionFields.fieldType,
+        options: reviewExtractionFields.options,
+      })
+      .from(reviewExtractionFields)
+      .where(
+        and(
+          eq(reviewExtractionFields.id, fieldId),
+          eq(reviewExtractionFields.tenantId, ctx.tenant.id),
+          eq(reviewExtractionFields.reviewId, review.id),
+        ),
+      ),
+  ]);
+  if (!study) return { message: "Study not found in this review." };
+  if (!field) return { message: "Extraction field not found in this review." };
+
+  const statusParsed = z.enum(EXTRACTION_VALUE_STATUSES).safeParse(String(formData.get("status") ?? "empty"));
+  const rawValues =
+    field.fieldType === "multi_select"
+      ? formData
+          .getAll("value")
+          .map((v) => String(v).trim())
+          .filter(Boolean)
+      : [String(formData.get("value") ?? "").trim()].filter(Boolean);
+  const joinedValue = field.fieldType === "multi_select" ? rawValues.join("; ") : (rawValues[0] ?? "");
+
+  // If user typed a value while status was still empty, auto-promote to extracted
+  let status = statusParsed.success ? statusParsed.data : "empty";
+  if (status === "empty" && joinedValue) status = "extracted";
+
+  if (joinedValue.length > 4000) return { message: `"${field.label}" exceeds the 4,000-character limit.` };
+  const unitRaw = String(formData.get("unit") ?? "").trim();
+  const conditionRaw = String(formData.get("conditionNote") ?? "").trim();
+  const sourceRaw = String(formData.get("sourceLocation") ?? "").trim();
+  if (unitRaw.length > 100) return { message: "Unit must be under 100 characters." };
+  if (conditionRaw.length > 500) return { message: "Condition note must be under 500 characters." };
+  if (sourceRaw.length > 200) return { message: "Source location must be under 200 characters." };
+
+  if (status === "extracted") {
+    if (!joinedValue) {
+      return { message: `Enter a value for "${field.label}" or mark it NR / NA / Empty.` };
+    }
+    if (field.fieldType === "select" && field.options.length > 0 && !field.options.includes(joinedValue)) {
+      return { message: `Choose a valid option for "${field.label}".` };
+    }
+    if (field.fieldType === "multi_select" && field.options.length > 0) {
+      const invalid = rawValues.find((v) => !field.options.includes(v));
+      if (invalid) return { message: `Invalid option "${invalid}" for "${field.label}".` };
+    }
+    if (field.fieldType === "boolean" && !["Yes", "No"].includes(joinedValue)) {
+      return { message: `"${field.label}" must be Yes or No.` };
+    }
+    if (field.fieldType === "number_unit" && !/\d/.test(joinedValue)) {
+      return { message: `"${field.label}" is a numeric field and must include a number (or mark NR/NA).` };
+    }
+  }
+
+  const isPilot = status !== "empty" && formData.get("isPilot") === "1";
+  const now = new Date();
+  const row = {
+    tenantId: ctx.tenant.id,
+    reviewId: review.id,
+    studyId: study.id,
+    fieldId: field.id,
+    status,
+    value: status === "extracted" ? joinedValue || null : null,
+    unit: status === "extracted" ? unitRaw || null : null,
+    conditionNote: status === "extracted" ? conditionRaw || null : null,
+    sourceLocation: status === "empty" ? null : sourceRaw || null,
+    isPilot,
+    updatedById: ctx.user.id,
+    updatedAt: now,
+  };
+
+  await db.transaction(async (tx) => {
+    await tx
+      .insert(reviewExtractionValues)
+      .values(row)
+      .onConflictDoUpdate({
+        target: [reviewExtractionValues.studyId, reviewExtractionValues.fieldId],
+        set: {
+          status: row.status,
+          value: row.value,
+          unit: row.unit,
+          conditionNote: row.conditionNote,
+          sourceLocation: row.sourceLocation,
+          isPilot: row.isPilot,
+          updatedById: row.updatedById,
+          updatedAt: row.updatedAt,
+        },
+      });
+    await tx
+      .update(reviewStudies)
+      .set({ updatedAt: now })
+      .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: now })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+  });
+
+  refreshTracker(ctx.basePath, review.id);
+  return { success: `Saved "${field.label}" for ${study.paperCode}` };
+}
+
+const INLINE_NOTE_FIELDS = [
+  "authorsLimitations",
+  "futureWork",
+  "criticalObservation",
+  "debateEvidence",
+  "potentialGap",
+  "supportingPapersNote",
+  "relevanceReason",
+] as const;
+
+export async function quickUpdateStudyInline(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const studyId = String(formData.get("studyId") ?? "");
+  const field = String(formData.get("field") ?? "");
+  const value = String(formData.get("value") ?? "").trim();
+
+  const [study] = await db
+    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+    .from(reviewStudies)
+    .where(
+      and(
+        eq(reviewStudies.id, studyId),
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+        eq(reviewStudies.reviewId, review.id),
+      ),
+    );
+  if (!study) return { message: "Study not found in this review." };
+
+  const patch: Partial<typeof reviewStudies.$inferInsert> = { updatedAt: new Date() };
+  if (field === "readingStatus") {
+    const parsed = z.enum(REVIEW_READING_STATUSES).safeParse(value);
+    if (!parsed.success) return { message: "Invalid reading status." };
+    patch.readingStatus = parsed.data;
+  } else if (field === "passCompleted") {
+    const parsed = z.coerce.number().int().min(0).max(4).safeParse(value);
+    if (!parsed.success) return { message: "Pass completed must be between 0 and 4." };
+    patch.passCompleted = parsed.data;
+  } else if (field === "relevance") {
+    const parsed = z.enum(["", ...STUDY_RELEVANCE_LEVELS]).safeParse(value);
+    if (!parsed.success) return { message: "Invalid relevance level." };
+    patch.relevance = parsed.data === "" ? null : parsed.data;
+  } else if ((INLINE_NOTE_FIELDS as readonly string[]).includes(field)) {
+    const maxLen = field === "relevanceReason" ? 500 : field === "supportingPapersNote" ? 2000 : 4000;
+    if (value.length > maxLen) return { message: `Note must be under ${maxLen} characters.` };
+    patch[field as (typeof INLINE_NOTE_FIELDS)[number]] = value || null;
+  } else {
+    return { message: "Unsupported inline field." };
+  }
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(reviewStudies)
+      .set(patch)
+      .where(
+        and(
+          eq(reviewStudies.id, study.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+          eq(reviewStudies.reviewId, review.id),
+        ),
+      );
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+  });
+
+  refreshTracker(ctx.basePath, review.id);
+  return { success: `Updated ${study.paperCode}` };
+}
+
 // ---------------- PRIVATE STUDY PDF UPLOAD / DELETE (Phase 5) ----------------
 
 const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d]; // "%PDF-"

@@ -21,7 +21,6 @@ import {
   users,
 } from "@/db/schema";
 import {
-  FULL_TEXT_STATUS_LABELS,
   PRISMA_2020_ITEMS,
   computePrismaCounts,
   computeReviewerStageIrr,
@@ -31,6 +30,7 @@ import {
 } from "@/lib/prisma";
 import { normalizeDoi } from "@/lib/bibtex";
 import { getTenantReviewAccess } from "@/lib/reviews";
+import { comparePaperCodes } from "@/lib/slr-ux";
 import { requireTenantAccess } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
@@ -38,9 +38,16 @@ import { PrintButton } from "@/components/print-button";
 import { SubmitButton } from "@/components/submit-button";
 import { Button, Card, EmptyState, FilterLinks, ProgressBar, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
-import { updateFullTextStatus, updatePrismaChecklistItem } from "./actions";
+import { updatePrismaChecklistItem } from "./actions";
 import { PrismaDiagram } from "./prisma-diagram";
-import { ConflictResolveForm, ScreeningVoteForm } from "./screening-workbench";
+import {
+  ConflictResolveForm,
+  DecidedStudiesWorkbench,
+  ScreeningQueueWorkbench,
+  StudyPdfPreviewToggle,
+  type DecidedStudyItem,
+  type ScreeningQueueItem,
+} from "./screening-workbench";
 
 export const metadata = { title: "Screening & PRISMA" };
 
@@ -63,6 +70,7 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
           phase: reviewSearches.phase,
           recordsRetrieved: reviewSearches.recordsRetrieved,
           duplicatesRemoved: reviewSearches.duplicatesRemoved,
+          concepts: reviewSearches.concepts,
         })
         .from(reviewSearches)
         .where(and(eq(reviewSearches.tenantId, ctx.tenant.id), eq(reviewSearches.reviewId, review.id))),
@@ -82,6 +90,7 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
           exclusionCriterionId: reviewStudies.exclusionCriterionId,
           exclusionReason: reviewStudies.exclusionReason,
           rqIds: reviewStudies.rqIds,
+          pdfFileName: reviewStudies.pdfFileName,
           title: libraryReferences.title,
           authors: libraryReferences.authors,
           year: libraryReferences.year,
@@ -151,7 +160,17 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
   const criteriaById = new Map(criteria.map((c) => [c.id, { code: c.code, description: c.description }]));
   const prismaCounts = computePrismaCounts(searches, studies, criteriaById);
 
-  const formalStudies = studies.filter((s) => s.pool === "formal");
+  const formalStudies = studies
+    .filter((s) => s.pool === "formal")
+    .sort((a, b) => comparePaperCodes(a.paperCode, b.paperCode));
+  const suggestedIncludeTerms = [
+    ...new Set(
+      searches
+        .flatMap((s) => (s.concepts ?? []).flatMap((c) => c.synonyms ?? []))
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2),
+    ),
+  ].slice(0, 12);
   const votesByStudyStage = (studyId: string, stage: "title_abstract" | "full_text") =>
     votes.filter((v) => v.studyId === studyId && v.stage === stage);
 
@@ -283,140 +302,61 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
           )}
         </div>
 
-        {/* ---------- Stage 1 & Stage 2 Screening Queue ---------- */}
-        {(activeView === "ta" || activeView === "ft") && (
-          <div className="space-y-4">
-            {(activeView === "ta" ? taQueue : ftQueue).length === 0 ? (
-              <EmptyState>
-                No formal studies pending at the {activeView === "ta" ? "title & abstract" : "full-text"} stage.
-              </EmptyState>
-            ) : (
-              (activeView === "ta" ? taQueue : ftQueue).map((study) => {
-                const stage = activeView === "ta" ? "title_abstract" : "full_text";
-                const stageVotes = votesByStudyStage(study.id, stage);
-                const myVote = stageVotes.find((v) => v.reviewerId === ctx.user.id) ?? null;
-                const evalState = evaluateDualBlindStage(stageVotes);
-                const showOtherVotes = !isDualBlind || (!!myVote && evalState.status !== "awaiting_second");
-
-                return (
-                  <Card key={study.id}>
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
-                            {study.paperCode}
-                          </code>
-                          <h2 className="font-semibold text-slate-900">{study.title}</h2>
-                        </div>
-                        <p className="mt-1 text-xs text-slate-600">
-                          {[study.authors, study.venue, study.year].filter(Boolean).join(" · ")}
-                          {study.doi && (
-                            <>
-                              {" · "}
-                              <a
-                                href={`https://doi.org/${normalizeDoi(study.doi) ?? study.doi}`}
-                                target="_blank"
-                                rel="noopener noreferrer nofollow"
-                                className="text-indigo-600 hover:underline"
-                              >
-                                doi:{normalizeDoi(study.doi) ?? study.doi}
-                              </a>
-                            </>
-                          )}
-                        </p>
-                      </div>
-
-                      {isDualBlind && (
-                        <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
-                          {evalState.status === "awaiting_votes" && "0 votes"}
-                          {evalState.status === "awaiting_second" &&
-                            (myVote
-                              ? "Waiting for 2nd reviewer"
-                              : "1 vote recorded (hidden until you vote)")}
-                          {evalState.status === "conflict" && "Conflict — needs resolution"}
-                        </span>
-                      )}
-                    </div>
-
-                    {study.abstract && (
-                      <p className="mt-2 rounded bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-700">
-                        {study.abstract}
-                      </p>
-                    )}
-
-                    {/* Server-enforced blinding: NEVER render peer votes before current user votes in dual-blind mode */}
-                    {showOtherVotes && stageVotes.length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-2 text-xs">
-                        {stageVotes.map((v) => (
-                          <span key={v.id} className="rounded-full border border-slate-200 bg-surface px-2.5 py-0.5 text-slate-700">
-                            {v.reviewerName}: <strong className="capitalize">{v.vote}</strong>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    {canContribute ? (
-                      <ScreeningVoteForm
-                        tenantSlug={ctx.tenant.slug}
-                        reviewId={review.id}
-                        studyId={study.id}
-                        paperCode={study.paperCode}
-                        stage={stage}
-                        exclusionCriteria={exclusionCriteria}
-                        researchQuestions={rqs}
-                        existingVote={
-                          myVote ? { vote: myVote.vote, criterionId: myVote.criterionId, reason: myVote.reason } : null
-                        }
-                        existingRqIds={study.rqIds}
-                      />
-                    ) : (
-                      <p className="mt-3 text-xs text-slate-500">Read-only access — screening votes are disabled.</p>
-                    )}
-
-                    {stage === "full_text" && canContribute && (
-                      <ActionForm
-                        action={updateFullTextStatus}
-                        success="Updated"
-                        className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 text-xs"
-                      >
-                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                        <input type="hidden" name="reviewId" value={review.id} />
-                        <input type="hidden" name="studyId" value={study.id} />
-                        <span className="font-medium text-slate-600">Full-text retrieval:</span>
-                        <select
-                          name="fullTextStatus"
-                          defaultValue={study.fullTextStatus}
-                          aria-label={`Full-text status for ${study.paperCode}`}
-                          className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
-                        >
-                          {Object.entries(FULL_TEXT_STATUS_LABELS).map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                        <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
-                          Save status
-                        </SubmitButton>
-                        {(!isDualBlind || canManage) && (
-                          <Button
-                            type="submit"
-                            name="markBackground"
-                            value="1"
-                            variant="ghost"
-                            className="ml-auto px-2.5 py-1 text-xs text-slate-600"
-                          >
-                            Mark background only
-                          </Button>
-                        )}
-                      </ActionForm>
-                    )}
-                  </Card>
-                );
-              })
-            )}
-          </div>
+        {formalStudies.length > 0 && activeView !== "prisma" && (
+          <Card className="p-3.5 print:hidden">
+            <ProgressBar
+              done={decidedList.length}
+              total={formalStudies.length}
+              label={`Formal screening progress (${decidedList.length}/${formalStudies.length} decided · ${taQueue.length} T/A · ${ftQueue.length} FT${isDualBlind ? ` · ${conflictStudies.length} conflicts` : ""})`}
+            />
+          </Card>
         )}
+
+        {/* ---------- Stage 1 & Stage 2 Screening Queue ---------- */}
+        {(activeView === "ta" || activeView === "ft") && (() => {
+          const stage = activeView === "ta" ? ("title_abstract" as const) : ("full_text" as const);
+          const rawQueue = activeView === "ta" ? taQueue : ftQueue;
+          const queueItems: ScreeningQueueItem[] = rawQueue.map((study) => {
+            const stageVotes = votesByStudyStage(study.id, stage);
+            const myVote = stageVotes.find((v) => v.reviewerId === ctx.user.id) ?? null;
+            const evalState = evaluateDualBlindStage(stageVotes);
+            const showOtherVotes = !isDualBlind || (!!myVote && evalState.status !== "awaiting_second");
+            return {
+              id: study.id,
+              paperCode: study.paperCode,
+              title: study.title,
+              authors: study.authors,
+              year: study.year,
+              venue: study.venue,
+              doi: study.doi,
+              abstract: study.abstract,
+              fullTextStatus: study.fullTextStatus,
+              pdfFileName: study.pdfFileName,
+              rqIds: study.rqIds,
+              myVote: myVote ? { vote: myVote.vote, criterionId: myVote.criterionId, reason: myVote.reason } : null,
+              dualBlindStatus: evalState.status,
+              visibleVotes: showOtherVotes
+                ? stageVotes.map((v) => ({ id: v.id, reviewerName: v.reviewerName, vote: v.vote }))
+                : [],
+            };
+          });
+          return (
+            <ScreeningQueueWorkbench
+              key={stage}
+              tenantSlug={ctx.tenant.slug}
+              basePath={ctx.basePath}
+              reviewId={review.id}
+              stage={stage}
+              isDualBlind={isDualBlind}
+              canContribute={canContribute}
+              canManage={canManage}
+              items={queueItems}
+              exclusionCriteria={exclusionCriteria}
+              researchQuestions={rqs}
+              suggestedIncludeTerms={suggestedIncludeTerms}
+            />
+          );
+        })()}
 
         {/* ---------- Conflicts Tab (dual-blind) ---------- */}
         {activeView === "conflicts" && isDualBlind && (
@@ -459,6 +399,15 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                       {study.abstract}
                     </p>
                   )}
+                  {study.pdfFileName && (
+                    <StudyPdfPreviewToggle
+                      tenantSlug={ctx.tenant.slug}
+                      reviewId={review.id}
+                      studyId={study.id}
+                      paperCode={study.paperCode}
+                      pdfFileName={study.pdfFileName}
+                    />
+                  )}
                   {canSeeVotes ? (
                     <ul className="mt-2 space-y-1 text-xs text-slate-700">
                       {stageVotes.map((v) => (
@@ -497,48 +446,28 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
 
         {/* ---------- Decided List ---------- */}
         {activeView === "decided" && (
-          <Card>
-            <h2 className="font-semibold text-slate-900">Decided studies ({decidedList.length})</h2>
-            {decidedList.length === 0 ? (
-              <div className="mt-3">
-                <EmptyState>No screening decisions finalized yet.</EmptyState>
-              </div>
-            ) : (
-              <ul className="mt-3 divide-y divide-slate-100" aria-label="Decided studies">
-                {decidedList.map((s) => (
-                  <li key={s.id} className="flex flex-wrap items-start justify-between gap-2 py-3 text-sm">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
-                          {s.paperCode}
-                        </code>
-                        <span className="font-medium text-slate-900">{s.title}</span>
-                      </div>
-                      <p className="mt-0.5 text-xs text-slate-500">
-                        {s.exclusionCriterionId && criteriaById.has(s.exclusionCriterionId)
-                          ? `${criteriaById.get(s.exclusionCriterionId)!.code}: ${criteriaById.get(s.exclusionCriterionId)!.description}`
-                          : s.exclusionReason || null}
-                      </p>
-                    </div>
-                    <span
-                      className={cn(
-                        "rounded-full px-2.5 py-0.5 text-xs font-medium",
-                        s.finalDecision === "included" && "bg-emerald-50 text-emerald-800",
-                        s.finalDecision === "background_only" && "bg-slate-100 text-slate-700",
-                        s.finalDecision === "pending" && s.fullTextStatus === "not_retrieved" && "bg-amber-50 text-amber-800",
-                        (s.finalDecision === "excluded_ta" || s.finalDecision === "excluded_ft") &&
-                          "bg-rose-50 text-rose-700",
-                      )}
-                    >
-                      {s.finalDecision === "pending" && s.fullTextStatus === "not_retrieved"
-                        ? "not retrieved"
-                        : s.finalDecision.replace(/_/g, " ")}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Card>
+          <DecidedStudiesWorkbench
+            tenantSlug={ctx.tenant.slug}
+            basePath={ctx.basePath}
+            reviewId={review.id}
+            canReopen={canContribute && (!isDualBlind || canManage)}
+            studies={decidedList.map((s): DecidedStudyItem => ({
+              id: s.id,
+              paperCode: s.paperCode,
+              title: s.title,
+              authors: s.authors,
+              year: s.year,
+              venue: s.venue,
+              finalDecision: s.finalDecision,
+              fullTextStatus: s.fullTextStatus,
+              screeningStage: s.screeningStage,
+              exclusionSummary:
+                s.exclusionCriterionId && criteriaById.has(s.exclusionCriterionId)
+                  ? `${criteriaById.get(s.exclusionCriterionId)!.code}: ${criteriaById.get(s.exclusionCriterionId)!.description}`
+                  : s.exclusionReason || null,
+              pdfFileName: s.pdfFileName,
+            }))}
+          />
         )}
 
         {/* ---------- PRISMA 2020 Diagram & 27-item Checklist ---------- */}

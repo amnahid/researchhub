@@ -43,8 +43,8 @@ function contentSecurityPolicy(nonce: string, req: NextRequest) {
     "worker-src 'self'",
     "manifest-src 'self'",
     `connect-src 'self'${blobUpload}`,
-    // Cloudflare Turnstile (bot check) draws its widget in a frame from this address
-    ...(turnstile ? ["frame-src https://challenges.cloudflare.com"] : []),
+    // Allow same-origin + ephemeral blob: PDF previews (and Cloudflare Turnstile when enabled)
+    `frame-src 'self' blob:${turnstile ? " https://challenges.cloudflare.com" : ""}`,
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",

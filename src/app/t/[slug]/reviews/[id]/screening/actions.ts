@@ -8,7 +8,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -633,4 +633,387 @@ export async function updatePrismaChecklistItem(formData: FormData): Promise<For
 
   refreshScreening(ctx.basePath, review.id);
   return { success: nextDone ? "PRISMA item checked" : "PRISMA item unchecked" };
+}
+
+// ---------------- UNDO / RE-OPEN SCREENING DECISION ----------------
+
+const ReopenSchema = z.object({
+  studyId: z.string().min(1).max(100),
+  targetStage: z.enum(REVIEW_SCREENING_STAGES),
+  reason: z.string().trim().max(300),
+});
+
+export async function reopenStudyScreening(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  if (review.screeningMode === "dual_blind" && !access.canManage) {
+    return denyAccess(ctx.user, "re-open screening decision in dual-blind review", ctx.tenant.id);
+  }
+
+  const parsed = ReopenSchema.safeParse({
+    studyId: String(formData.get("studyId") ?? ""),
+    targetStage: String(formData.get("targetStage") ?? "title_abstract"),
+    reason: String(formData.get("reason") ?? ""),
+  });
+  if (!parsed.success) return { message: "Invalid re-open request." };
+  const d = parsed.data;
+
+  const res = await db.transaction(async (tx): Promise<{ ok: true; paperCode: string } | { ok: false; err: string }> => {
+    const [study] = await tx
+      .select({
+        id: reviewStudies.id,
+        paperCode: reviewStudies.paperCode,
+        pool: reviewStudies.pool,
+        screeningStage: reviewStudies.screeningStage,
+        finalDecision: reviewStudies.finalDecision,
+        fullTextStatus: reviewStudies.fullTextStatus,
+        pdfFileName: reviewStudies.pdfFileName,
+      })
+      .from(reviewStudies)
+      .where(
+        and(
+          eq(reviewStudies.id, d.studyId),
+          eq(reviewStudies.reviewId, review.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+        ),
+      );
+    if (!study) return { ok: false, err: "Study not found." };
+    if (study.pool !== "formal") return { ok: false, err: "Only formal studies can be re-opened here." };
+
+    const stagesToClear: ("title_abstract" | "full_text")[] =
+      d.targetStage === "title_abstract" ? ["title_abstract", "full_text"] : ["full_text"];
+
+    await tx
+      .delete(reviewScreeningVotes)
+      .where(
+        and(
+          eq(reviewScreeningVotes.studyId, study.id),
+          eq(reviewScreeningVotes.tenantId, ctx.tenant.id),
+          inArray(reviewScreeningVotes.stage, stagesToClear),
+        ),
+      );
+
+    await tx
+      .update(reviewStudies)
+      .set({
+        screeningStage: d.targetStage,
+        finalDecision: "pending",
+        readingStatus: d.targetStage === "full_text" ? "full_text_needed" : "not_screened",
+        fullTextStatus:
+          d.targetStage === "full_text" ? (study.pdfFileName ? "retrieved" : "sought") : "unknown",
+        exclusionCriterionId: null,
+        exclusionReason: null,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+
+    const suffix = d.reason ? ` — ${d.reason.slice(0, 120)}` : "";
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `re-opened ${study.paperCode} to ${d.targetStage.replace("_", "/")} screening${suffix}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+
+    return { ok: true, paperCode: study.paperCode };
+  });
+
+  if (!res.ok) return { message: res.err };
+  refreshScreening(ctx.basePath, review.id);
+  return {
+    success: `Re-opened ${res.paperCode} to ${d.targetStage === "full_text" ? "full-text" : "title & abstract"} screening`,
+  };
+}
+
+// ---------------- BULK SCREENING ACTIONS ----------------
+
+const BulkScreenSchema = z.object({
+  stage: z.enum(REVIEW_SCREENING_STAGES),
+  bulkAction: z.enum(["vote_include", "vote_exclude", "vote_maybe", "ft_sought", "ft_retrieved", "ft_not_retrieved"]),
+  criterionId: z.string().max(100),
+  reason: z.string().trim().max(500),
+});
+
+export async function bulkScreenStudies(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+
+  const studyIds = [...new Set(formData.getAll("studyIds").map((v) => String(v).slice(0, 100)).filter(Boolean))];
+  if (studyIds.length === 0) return { message: "Select at least one study first." };
+  if (studyIds.length > 100) return { message: "Bulk screening supports up to 100 studies at a time." };
+
+  const parsed = BulkScreenSchema.safeParse({
+    stage: String(formData.get("stage") ?? "title_abstract"),
+    bulkAction: String(formData.get("bulkAction") ?? ""),
+    criterionId: String(formData.get("criterionId") ?? ""),
+    reason: String(formData.get("reason") ?? ""),
+  });
+  if (!parsed.success) return { message: "Choose a valid bulk screening action." };
+  const d = parsed.data;
+
+  if (d.bulkAction.startsWith("ft_") && d.stage !== "full_text") {
+    return { message: "Full-text retrieval status updates only apply on the Full-text queue." };
+  }
+
+  let criterion: { id: string; code: string; description: string } | null = null;
+  if (d.criterionId) {
+    criterion = await validateExclusionCriterion(review.id, d.criterionId);
+    if (!criterion) return { message: "Selected exclusion criterion does not belong to this review." };
+  }
+  if (d.stage === "full_text" && d.bulkAction === "vote_exclude" && !criterion && !d.reason) {
+    return { message: "Full-text bulk exclusion requires selecting an exclusion criterion (EC) or reason." };
+  }
+
+  const summary = await db.transaction(async (tx) => {
+    const studies = await tx
+      .select()
+      .from(reviewStudies)
+      .where(
+        and(
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+          eq(reviewStudies.reviewId, review.id),
+          eq(reviewStudies.pool, "formal"),
+          eq(reviewStudies.finalDecision, "pending"),
+          eq(reviewStudies.screeningStage, d.stage),
+          inArray(reviewStudies.id, studyIds),
+        ),
+      );
+
+    let processed = 0;
+    let skipped = studyIds.length - studies.length;
+    let conflicts = 0;
+
+    if (d.bulkAction.startsWith("ft_")) {
+      const nextStatus =
+        d.bulkAction === "ft_retrieved"
+          ? ("retrieved" as const)
+          : d.bulkAction === "ft_not_retrieved"
+            ? ("not_retrieved" as const)
+            : ("sought" as const);
+      for (const study of studies) {
+        await tx
+          .update(reviewStudies)
+          .set({ fullTextStatus: nextStatus, updatedAt: new Date() })
+          .where(
+            and(
+              eq(reviewStudies.id, study.id),
+              eq(reviewStudies.tenantId, ctx.tenant.id),
+              eq(reviewStudies.finalDecision, "pending"),
+            ),
+          );
+        processed += 1;
+      }
+    } else {
+      const voteChoice =
+        d.bulkAction === "vote_include"
+          ? ("include" as const)
+          : d.bulkAction === "vote_exclude"
+            ? ("exclude" as const)
+            : ("maybe" as const);
+
+      for (const study of studies) {
+        if (d.stage === "full_text" && study.fullTextStatus === "not_retrieved") {
+          skipped += 1;
+          continue;
+        }
+        if (review.screeningMode === "dual_blind") {
+          const prior = await tx
+            .select({ id: reviewScreeningVotes.id })
+            .from(reviewScreeningVotes)
+            .where(
+              and(
+                eq(reviewScreeningVotes.studyId, study.id),
+                eq(reviewScreeningVotes.stage, d.stage),
+                eq(reviewScreeningVotes.tenantId, ctx.tenant.id),
+              ),
+            );
+          if (prior.length >= 2) {
+            skipped += 1;
+            continue;
+          }
+        }
+
+        await tx
+          .insert(reviewScreeningVotes)
+          .values({
+            tenantId: ctx.tenant.id,
+            reviewId: review.id,
+            studyId: study.id,
+            stage: d.stage,
+            reviewerId: ctx.user.id,
+            vote: voteChoice,
+            criterionId: criterion?.id ?? null,
+            reason: d.reason || null,
+            decidedAt: new Date(),
+          })
+          .onConflictDoUpdate({
+            target: [reviewScreeningVotes.studyId, reviewScreeningVotes.stage, reviewScreeningVotes.reviewerId],
+            set: {
+              vote: voteChoice,
+              criterionId: criterion?.id ?? null,
+              reason: d.reason || null,
+              decidedAt: new Date(),
+            },
+          });
+
+        const pendingGuard = and(
+          eq(reviewStudies.id, study.id),
+          eq(reviewStudies.tenantId, ctx.tenant.id),
+          eq(reviewStudies.finalDecision, "pending"),
+          eq(reviewStudies.screeningStage, d.stage),
+        );
+
+        if (review.screeningMode === "single") {
+          if (voteChoice === "include") {
+            if (d.stage === "title_abstract") {
+              await tx
+                .update(reviewStudies)
+                .set({
+                  screeningStage: "full_text",
+                  fullTextStatus: study.fullTextStatus === "unknown" ? "sought" : study.fullTextStatus,
+                  readingStatus: "full_text_needed",
+                  updatedAt: new Date(),
+                })
+                .where(pendingGuard);
+            } else {
+              await tx
+                .update(reviewStudies)
+                .set({
+                  finalDecision: "included",
+                  fullTextStatus: "retrieved",
+                  readingStatus: "included",
+                  exclusionCriterionId: null,
+                  exclusionReason: null,
+                  updatedAt: new Date(),
+                })
+                .where(pendingGuard);
+            }
+          } else if (voteChoice === "exclude") {
+            await tx
+              .update(reviewStudies)
+              .set({
+                finalDecision: d.stage === "title_abstract" ? "excluded_ta" : "excluded_ft",
+                fullTextStatus: d.stage === "full_text" ? "retrieved" : study.fullTextStatus,
+                readingStatus: "excluded",
+                exclusionCriterionId: criterion?.id ?? null,
+                exclusionReason: d.reason || null,
+                updatedAt: new Date(),
+              })
+              .where(pendingGuard);
+          }
+        } else {
+          const allVotes = await tx
+            .select({
+              reviewerId: reviewScreeningVotes.reviewerId,
+              vote: reviewScreeningVotes.vote,
+              criterionId: reviewScreeningVotes.criterionId,
+              reason: reviewScreeningVotes.reason,
+            })
+            .from(reviewScreeningVotes)
+            .where(
+              and(
+                eq(reviewScreeningVotes.studyId, study.id),
+                eq(reviewScreeningVotes.stage, d.stage),
+                eq(reviewScreeningVotes.tenantId, ctx.tenant.id),
+              ),
+            )
+            .orderBy(asc(reviewScreeningVotes.decidedAt), asc(reviewScreeningVotes.reviewerId));
+          const evalResult = evaluateDualBlindStage(allVotes);
+          if (evalResult.status === "conflict") {
+            conflicts += 1;
+          } else if (evalResult.status === "agreed_include") {
+            if (d.stage === "title_abstract") {
+              await tx
+                .update(reviewStudies)
+                .set({
+                  screeningStage: "full_text",
+                  fullTextStatus: study.fullTextStatus === "unknown" ? "sought" : study.fullTextStatus,
+                  readingStatus: "full_text_needed",
+                  updatedAt: new Date(),
+                })
+                .where(pendingGuard);
+            } else {
+              await tx
+                .update(reviewStudies)
+                .set({
+                  finalDecision: "included",
+                  fullTextStatus: "retrieved",
+                  readingStatus: "included",
+                  exclusionCriterionId: null,
+                  exclusionReason: null,
+                  updatedAt: new Date(),
+                })
+                .where(pendingGuard);
+            }
+          } else if (evalResult.status === "agreed_exclude") {
+            const distinctCriteria = new Set(allVotes.map((v) => v.criterionId).filter(Boolean));
+            if (d.stage === "full_text" && distinctCriteria.size > 1) {
+              conflicts += 1;
+            } else {
+              const primaryVote = allVotes.find((v) => v.criterionId) ?? allVotes.find((v) => v.reason) ?? allVotes[0];
+              await tx
+                .update(reviewStudies)
+                .set({
+                  finalDecision: d.stage === "title_abstract" ? "excluded_ta" : "excluded_ft",
+                  fullTextStatus: d.stage === "full_text" ? "retrieved" : study.fullTextStatus,
+                  readingStatus: "excluded",
+                  exclusionCriterionId: primaryVote?.criterionId ?? null,
+                  exclusionReason: primaryVote?.reason ?? null,
+                  updatedAt: new Date(),
+                })
+                .where(pendingGuard);
+            }
+          }
+        }
+        processed += 1;
+      }
+    }
+
+    if (processed > 0) {
+      await tx
+        .update(literatureReviews)
+        .set({ updatedAt: new Date() })
+        .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+
+      const actDesc = d.bulkAction.startsWith("ft_")
+        ? `updated full-text status for ${processed} studies`
+        : review.screeningMode === "dual_blind"
+          ? `submitted bulk screening votes on ${processed} studies (${d.stage.replace("_", "/")})`
+          : `bulk-screened ${processed} studies as ${d.bulkAction.replace("vote_", "")} (${d.stage.replace("_", "/")})`;
+
+      await logActivity(
+        {
+          tenantId: ctx.tenant.id,
+          actorId: ctx.user.id,
+          action: actDesc,
+          entityType: "review",
+          entityId: review.id,
+          groupId: review.groupId,
+        },
+        tx,
+      );
+    }
+
+    return { processed, skipped, conflicts };
+  });
+
+  if (summary.processed === 0) {
+    return { message: "No eligible pending studies were updated." };
+  }
+
+  refreshScreening(ctx.basePath, review.id);
+  const parts = [`Updated ${summary.processed} stud${summary.processed === 1 ? "y" : "ies"}`];
+  if (summary.conflicts > 0) parts.push(`${summary.conflicts} conflict${summary.conflicts === 1 ? "" : "s"} flagged`);
+  if (summary.skipped > 0) parts.push(`${summary.skipped} skipped`);
+  return { success: `${parts.join(" · ")}.` };
 }
