@@ -140,3 +140,15 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
     await expect(page.getByRole("listitem", { name: /Milestone Evidence synthesis & manuscript drafting/ })).toBeVisible();
   });
 });
+
+test("clear review search and stage together on a phone", async ({ page }) => {
+  await resetDb();
+  await login(page, "arif@lab.test");
+  await page.setViewportSize({ width: 375, height: 740 });
+  await page.goto(tPath("/reviews?stage=completed&q=unmatched"));
+  await expect(page.getByText(/No reviews match/)).toBeVisible();
+  await page.getByRole("link", { name: "Clear search and filters" }).click();
+  await expect(page).toHaveURL(/\/t\/default\/reviews$/);
+  await expect(page.getByLabel("Search reviews")).toHaveValue("");
+  await expect(page.getByText(/Visual-Inertial Odometry for Resource-Constrained UAV Navigation/)).toBeVisible();
+});

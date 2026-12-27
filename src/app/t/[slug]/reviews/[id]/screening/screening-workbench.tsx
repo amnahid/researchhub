@@ -438,7 +438,8 @@ export function ScreeningQueueWorkbench({
   useEffect(() => {
     if (viewMode !== "focus" || !activeFocusItem) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented || e.repeat || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) return;
@@ -449,7 +450,7 @@ export function ScreeningQueueWorkbench({
         setFocusIndex((i) => Math.min(filtered.length - 1, i + 1));
       } else if (key === "k" || e.key === "ArrowLeft") {
         e.preventDefault();
-        setFocusIndex((i) => Math.max(0, i - 1));
+        setFocusIndex(Math.max(0, safeFocusIndex - 1));
       } else if (key === "p" && stage === "full_text" && activeFocusItem.pdfFileName) {
         e.preventDefault();
         setOpenPdfIds((prev) => {
@@ -480,7 +481,7 @@ export function ScreeningQueueWorkbench({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [viewMode, activeFocusItem, filtered.length, canContribute, stage, toast]);
+  }, [viewMode, activeFocusItem, safeFocusIndex, filtered.length, canContribute, stage, toast]);
 
   const unvotedCount = useMemo(() => items.filter((i) => !i.myVote).length, [items]);
   const maybeCount = useMemo(() => items.filter((i) => i.myVote?.vote === "maybe").length, [items]);
@@ -488,6 +489,13 @@ export function ScreeningQueueWorkbench({
   const hasPdfCount = useMemo(() => items.filter((i) => Boolean(i.pdfFileName)).length, [items]);
 
   const visibleIds = useMemo(() => filtered.map((i) => i.id), [filtered]);
+  const selectedVisible = visibleIds.filter((id) => selectedIds.has(id));
+  const hasFilters = Boolean(query || unvotedOnly || maybeOnly || missingAbstractOnly || pdfFilter !== "all");
+  function resetSelection() {
+    setSelectedIds(new Set());
+    setFocusIndex(0);
+  }
+
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
 
   const toggleSelect = (id: string) => {
@@ -723,7 +731,7 @@ export function ScreeningQueueWorkbench({
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
-              setFocusIndex(0);
+              resetSelection();
             }}
             placeholder="Search paper ID, title, author, abstract, DOI…"
             aria-label="Filter screening queue"
@@ -733,8 +741,9 @@ export function ScreeningQueueWorkbench({
           <button
             type="button"
             onClick={() => {
+              setMaybeOnly(false);
               setUnvotedOnly((v) => !v);
-              setFocusIndex(0);
+              resetSelection();
             }}
             aria-pressed={unvotedOnly}
             className={cn(
@@ -747,12 +756,13 @@ export function ScreeningQueueWorkbench({
             Unvoted by me ({unvotedCount})
           </button>
 
-          {maybeCount > 0 && (
+          {(maybeCount > 0 || maybeOnly) && (
             <button
               type="button"
               onClick={() => {
+                setUnvotedOnly(false);
                 setMaybeOnly((v) => !v);
-                setFocusIndex(0);
+                resetSelection();
               }}
               aria-pressed={maybeOnly}
               className={cn(
@@ -766,12 +776,12 @@ export function ScreeningQueueWorkbench({
             </button>
           )}
 
-          {missingAbsCount > 0 && (
+          {(missingAbsCount > 0 || missingAbstractOnly) && (
             <button
               type="button"
               onClick={() => {
                 setMissingAbstractOnly((v) => !v);
-                setFocusIndex(0);
+                resetSelection();
               }}
               aria-pressed={missingAbstractOnly}
               className={cn(
@@ -790,7 +800,7 @@ export function ScreeningQueueWorkbench({
               value={pdfFilter}
               onChange={(e) => {
                 setPdfFilter(e.target.value as "all" | "has_pdf" | "no_pdf");
-                setFocusIndex(0);
+                resetSelection();
               }}
               aria-label="Filter by PDF availability"
               className="rounded-md border border-slate-200 bg-surface px-2.5 py-1.5 text-xs text-slate-700"
@@ -818,6 +828,7 @@ export function ScreeningQueueWorkbench({
           <div className="flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 text-xs">
             <button
               type="button"
+              aria-pressed={viewMode === "list"}
               onClick={() => setViewMode("list")}
               className={cn(
                 "rounded px-2.5 py-1 font-medium",
@@ -830,8 +841,10 @@ export function ScreeningQueueWorkbench({
               type="button"
               onClick={() => {
                 setViewMode("focus");
+                setSelectedIds(new Set());
                 setFocusIndex(0);
               }}
+              aria-pressed={viewMode === "focus"}
               className={cn(
                 "rounded px-2.5 py-1 font-medium",
                 viewMode === "focus" ? "bg-surface text-indigo-700 shadow-xs" : "text-slate-600 hover:text-slate-900",
@@ -840,6 +853,23 @@ export function ScreeningQueueWorkbench({
               Focus mode
             </button>
           </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+          <span role="status">{filtered.length} of {items.length} studies shown</span>
+          {hasFilters && (
+            <button type="button" className="font-medium text-indigo-700 underline" onClick={() => {
+              setQuery("");
+              setUnvotedOnly(false);
+              setMaybeOnly(false);
+              setMissingAbstractOnly(false);
+              setPdfFilter("all");
+              resetSelection();
+            }}>
+              Clear queue filters
+            </button>
+          )}
+          {selectedVisible.length > 0 && <span>Changing filters clears your selection.</span>}
         </div>
 
         {/* Keyword Highlighting Bar */}
@@ -906,10 +936,10 @@ export function ScreeningQueueWorkbench({
               />
               <span>
                 Select all visible ({filtered.length})
-                {selectedIds.size > 0 && <strong className="ml-1 text-indigo-700">· {selectedIds.size} selected</strong>}
+                {selectedVisible.length > 0 && <strong className="ml-1 text-indigo-700">· {selectedVisible.length} selected</strong>}
               </span>
             </label>
-            {selectedIds.size > 0 && (
+            {selectedVisible.length > 0 && (
               <button
                 type="button"
                 onClick={() => setSelectedIds(new Set())}
@@ -921,7 +951,7 @@ export function ScreeningQueueWorkbench({
           </div>
         )}
 
-        {canContribute && viewMode === "list" && selectedIds.size > 0 && (
+        {canContribute && viewMode === "list" && selectedVisible.length > 0 && (
           <form
             action={bulkFormAction}
             className="space-y-2.5 rounded-md border border-indigo-200 bg-indigo-50/50 p-3 text-xs"
@@ -929,12 +959,12 @@ export function ScreeningQueueWorkbench({
             <input type="hidden" name="tenantSlug" value={tenantSlug} />
             <input type="hidden" name="reviewId" value={reviewId} />
             <input type="hidden" name="stage" value={stage} />
-            {[...selectedIds].map((id) => (
+            {selectedVisible.map((id) => (
               <input key={id} type="hidden" name="studyIds" value={id} />
             ))}
             <FormMessage error={bulkState?.message} />
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold text-indigo-900">Bulk action ({selectedIds.size}):</span>
+              <span className="font-semibold text-indigo-900">Bulk action ({selectedVisible.length}):</span>
               <select
                 name="bulkAction"
                 value={bulkAction}
@@ -1013,7 +1043,7 @@ export function ScreeningQueueWorkbench({
                 type="button"
                 variant="secondary"
                 disabled={safeFocusIndex <= 0}
-                onClick={() => setFocusIndex((i) => Math.max(0, i - 1))}
+                onClick={() => setFocusIndex(Math.max(0, safeFocusIndex - 1))}
                 className="px-2.5 py-1 text-xs"
               >
                 ← Prev

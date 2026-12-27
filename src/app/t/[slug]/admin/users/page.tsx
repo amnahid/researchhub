@@ -319,7 +319,7 @@ export default async function TenantUsersPage(props: PageProps<"/t/[slug]/admin/
         ]}
       />
       {members.length === 0 ? (
-        <EmptyState>{q ? `No members match "${q}".` : "No members yet."}</EmptyState>
+        <EmptyState>{q ? `No members match "${q}".` : status || rawRoleParam ? "No members match these filters." : "No members yet."}</EmptyState>
       ) : (
         <Card className="relative overflow-x-auto" padding="p-0">
           <table className="w-full min-w-[880px] text-left text-sm">

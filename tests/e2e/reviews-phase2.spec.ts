@@ -106,8 +106,22 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
 
     // Stage 1: advance both to full-text
     await page.goto(tPath(`/reviews/${reviewId}/screening?view=ta`));
-    await page.getByRole("button", { name: "Include → Full-text" }).first().click();
-    await expect(page.getByText("P001 advanced to full-text screening")).toBeVisible();
+    const selectVisible = page.getByRole("checkbox", { name: /Select all visible/ });
+    await selectVisible.check();
+    await expect(page.locator('input[name="studyIds"]')).toHaveCount(2);
+    const search = page.getByLabel("Filter screening queue");
+    await search.fill("no results here");
+    await expect(page.getByText("0 of 2 studies shown")).toBeVisible();
+    await expect(page.locator('input[name="studyIds"]')).toHaveCount(0);
+    await page.getByRole("button", { name: "Clear queue filters" }).click();
+    await expect(search).toHaveValue("");
+    await search.fill("Alpha");
+    await selectVisible.check();
+    await expect(page.locator('input[name="studyIds"]')).toHaveCount(1);
+    await page.getByRole("button", { name: "Apply", exact: true }).click();
+    await expect(page.getByText("0 of 1 studies shown")).toBeVisible();
+    await page.reload();
+    await expect(page.getByText("Study Beta Without Metrics")).toBeVisible();
     await page.getByRole("button", { name: "Include → Full-text" }).first().click();
     await expect(page.getByText("P002 advanced to full-text screening")).toBeVisible();
 
@@ -165,14 +179,14 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
 
     // Resolve conflict as advance to full-text
     await page.goto(tPath("/reviews/review-uav-vio/screening?view=conflicts"));
-    await expect(page.getByText("P002")).toBeVisible();
+    await expect(page.getByText("P002", { exact: true })).toBeVisible();
     await expect(page.getByRole("list").getByText("Arif Hasan")).toBeVisible();
     await expect(page.getByRole("list").getByText("Dr. Kamal Hossain")).toBeVisible();
     await page.getByRole("button", { name: "Resolve conflict" }).click();
     await expect(page.getByText("Conflict resolved for P002")).toBeVisible();
 
     await page.goto(tPath("/reviews/review-uav-vio/screening?view=ft"));
-    await expect(page.getByText("P002")).toBeVisible();
+    await expect(page.getByText("P002", { exact: true })).toBeVisible();
 
     // 2. Cross-tenant export refusal
     await page.context().clearCookies();

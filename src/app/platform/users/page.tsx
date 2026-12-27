@@ -135,7 +135,7 @@ export default async function PlatformUsersPage(props: PageProps<"/platform/user
         ]}
       />
       {all.length === 0 ? (
-        <EmptyState>{q ? `No users match "${q}".` : "No users yet."}</EmptyState>
+        <EmptyState>{q ? `No users match "${q}".` : status || params.role || workspace || params.verification ? "No users match these filters." : "No users yet."}</EmptyState>
       ) : (
         <Card className="relative overflow-x-auto" padding="p-0">
           <table className="w-full min-w-[920px] text-left text-sm">

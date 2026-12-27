@@ -1,10 +1,7 @@
 "use client";
 
-import { useActionState, useEffect, useRef, useState } from "react";
-import {
-  formatExtractionCell,
-  type ExtractionValueStatus,
-} from "@/lib/extraction-templates";
+import { startTransition, useActionState, useEffect, useRef, useState } from "react";
+import { formatExtractionCell, type ExtractionValueStatus } from "@/lib/extraction-templates";
 import { isProseExtractionField } from "@/lib/slr-ux";
 import { useToast } from "@/components/toast";
 import { Button, FormMessage, cn } from "@/components/ui";
@@ -31,14 +28,22 @@ export function InlineExtractionCell({
   const toast = useToast();
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<ExtractionValueStatus>(cell?.status ?? "empty");
-  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const dirty = useRef(false);
+  const [showError, setShowError] = useState(false);
+  const clearing = status === "empty";
+  const reporting = status === "extracted";
+  const verifying = status === "nr" || status === "na";
 
   const [state, formAction, pending] = useActionState(
     async (prev: Parameters<typeof quickSaveExtractionCell>[0], fd: FormData) => {
       const res = await quickSaveExtractionCell(prev, fd);
-      if (res?.message) toast.error(res.message);
-      else if (res?.success) {
+      if (res?.message) {
+        setShowError(true);
+        toast.error(res.message);
+      } else if (res?.success) {
         toast.success(res.success);
+        dialogRef.current?.close();
         setOpen(false);
       }
       return res;
@@ -48,12 +53,17 @@ export function InlineExtractionCell({
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const dialog = dialogRef.current!;
+    dialog.showModal();
+    dialog.querySelector<HTMLElement>("[name=value]:enabled, [name=sourceLocation]:enabled")?.focus();
+    return () => dialog.close();
   }, [open]);
+
+  function dismiss() {
+    if (pending || (dirty.current && !window.confirm("Discard unsaved changes to this cell?"))) return;
+    dialogRef.current?.close();
+    setOpen(false);
+  }
 
   const formatted = formatExtractionCell(cell);
   const selectedMulti = new Set(
@@ -83,9 +93,7 @@ export function InlineExtractionCell({
       <div className="space-y-0.5">
         <div className="break-words">{formatted}</div>
         {cell?.isPilot && (
-          <span className="inline-flex rounded bg-indigo-50 px-1 py-0.5 text-[10px] font-medium text-indigo-700">
-            Pilot
-          </span>
+          <span className="inline-flex rounded bg-indigo-50 px-1 py-0.5 text-[10px] font-medium text-indigo-700">Pilot</span>
         )}
       </div>
     ) : (
@@ -101,9 +109,12 @@ export function InlineExtractionCell({
       <button
         type="button"
         onClick={() => {
-          setStatus(cell?.status ?? "empty");
+          setStatus(cell && cell.status !== "empty" ? cell.status : "extracted");
+          dirty.current = false;
+          setShowError(false);
           setOpen(true);
         }}
+        aria-label={`Edit ${field.label} for ${paperCode}`}
         title={`Edit ${field.label} for ${paperCode}`}
         className="group block w-full rounded px-1 py-0.5 text-left transition-colors hover:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-indigo-500"
       >
@@ -111,48 +122,57 @@ export function InlineExtractionCell({
       </button>
 
       {open && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setOpen(false);
+        <dialog
+          ref={dialogRef}
+          onCancel={(event) => {
+            event.preventDefault();
+            dismiss();
           }}
+          aria-label={`Edit ${field.label} for ${paperCode}`}
+          className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-lg text-slate-900 backdrop:bg-slate-900/35 border border-slate-200 bg-surface p-4 shadow-xl"
         >
-          <div
-            ref={dialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Edit ${field.label} for ${paperCode}`}
-            className="w-full max-w-md rounded-lg border border-slate-200 bg-surface p-4 shadow-xl"
-          >
-            <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-2.5">
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <code className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700">
-                    {paperCode}
-                  </code>
-                  <h3 className="text-sm font-semibold text-slate-900">{field.label}</h3>
-                </div>
-                <p className="mt-0.5 text-[11px] text-slate-500">
-                  Type a value directly, or mark NR (Not Reported) / NA (Not Applicable).
-                </p>
+          <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-2.5">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <code className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700">
+                  {paperCode}
+                </code>
+                <h3 className="text-sm font-semibold text-slate-900">{field.label}</h3>
               </div>
-              <button
-                type="button"
-                onClick={() => setOpen(false)}
-                aria-label="Close cell editor"
-                className="rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-              >
-                ×
-              </button>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                Type a value directly, or mark NR (Not Reported) / NA (Not Applicable).
+              </p>
             </div>
+            <button
+              type="button"
+              disabled={pending}
+              onClick={dismiss}
+              aria-label="Close cell editor"
+              className="rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            >
+              ×
+            </button>
+          </div>
 
-            <form action={formAction} className="mt-3 space-y-3">
+          <form
+            onChange={() => {
+              dirty.current = true;
+            }}
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (pending) return;
+              const data = new FormData(event.currentTarget);
+              setShowError(false);
+              startTransition(() => formAction(data));
+            }}
+          >
+            <fieldset disabled={pending} className="mt-3 min-w-0 space-y-3">
               <input type="hidden" name="tenantSlug" value={tenantSlug} />
               <input type="hidden" name="reviewId" value={reviewId} />
               <input type="hidden" name="studyId" value={studyId} />
               <input type="hidden" name="fieldId" value={field.id} />
               <input type="hidden" name="status" value={status} />
-              <FormMessage error={state?.message} />
+              {showError && <FormMessage error={state?.message} />}
 
               {/* One-click status pills */}
               <div className="flex flex-wrap gap-1.5 text-xs">
@@ -167,7 +187,12 @@ export function InlineExtractionCell({
                   <button
                     key={st}
                     type="button"
-                    onClick={() => setStatus(st)}
+                    aria-pressed={status === st}
+                    onClick={() => {
+                      if (status !== st) dirty.current = true;
+                      setShowError(false);
+                      setStatus(st);
+                    }}
                     className={cn(
                       "rounded-md border px-2.5 py-1 font-medium transition-colors",
                       status === st
@@ -186,143 +211,136 @@ export function InlineExtractionCell({
                 ))}
               </div>
 
-              {(status === "empty" || status === "extracted") && (
-                <div className="space-y-2.5">
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-600">Reported value</label>
-                    {field.fieldType === "select" ? (
-                      <select
-                        name="value"
-                        defaultValue={cell?.value ?? ""}
-                        onChange={(e) => {
-                          if (e.target.value && status === "empty") setStatus("extracted");
-                        }}
-                        className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                      >
-                        <option value="">Select…</option>
-                        {field.options.map((opt) => (
-                          <option key={opt} value={opt}>
-                            {opt}
-                          </option>
-                        ))}
-                      </select>
-                    ) : field.fieldType === "boolean" ? (
-                      <select
-                        name="value"
-                        defaultValue={cell?.value ?? ""}
-                        onChange={(e) => {
-                          if (e.target.value && status === "empty") setStatus("extracted");
-                        }}
-                        className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                      >
-                        <option value="">Select…</option>
-                        <option value="Yes">Yes</option>
-                        <option value="No">No</option>
-                      </select>
-                    ) : field.fieldType === "multi_select" ? (
-                      <div className="mt-1 flex flex-wrap gap-2">
-                        {field.options.map((opt) => (
-                          <label key={opt} className="flex items-center gap-1 text-xs text-slate-700">
-                            <input
-                              type="checkbox"
-                              name="value"
-                              value={opt}
-                              defaultChecked={selectedMulti.has(opt)}
-                              onChange={(e) => {
-                                if (e.target.checked && status === "empty") setStatus("extracted");
-                              }}
-                              className="size-3.5 accent-indigo-600"
-                            />
-                            {opt}
-                          </label>
-                        ))}
-                      </div>
-                    ) : isProse ? (
-                      <textarea
-                        name="value"
-                        rows={3}
-                        autoFocus
-                        defaultValue={cell?.value ?? ""}
-                        onChange={(e) => {
-                          if (e.target.value.trim() && status === "empty") setStatus("extracted");
-                        }}
-                        placeholder="Record exact reported finding / method…"
-                        className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                      />
-                    ) : (
-                      <input
-                        type="text"
-                        name="value"
-                        autoFocus
-                        defaultValue={cell?.value ?? ""}
-                        onChange={(e) => {
-                          if (e.target.value.trim() && status === "empty") setStatus("extracted");
-                        }}
-                        placeholder={field.fieldType === "number_unit" ? "e.g. 0.15" : "Exact reported value"}
-                        className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                      />
-                    )}
-                  </div>
-
-                  {field.fieldType === "number_unit" && (
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-600">Unit</label>
-                      <input
-                        type="text"
-                        name="unit"
-                        defaultValue={cell?.unit ?? ""}
-                        placeholder="e.g. m RMSE, ms, W, %"
-                        className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                      />
-                    </div>
-                  )}
-
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-600">Condition / setting</label>
-                      <input
-                        type="text"
-                        name="conditionNote"
-                        defaultValue={cell?.conditionNote ?? ""}
-                        placeholder="Dataset / hardware"
-                        className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-600">Source location</label>
-                      <input
-                        type="text"
-                        name="sourceLocation"
-                        defaultValue={cell?.sourceLocation ?? ""}
-                        placeholder="e.g. Table II, p. 5"
-                        className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                      />
-                    </div>
-                  </div>
-                </div>
+              {clearing && (
+                <p role="status" className="text-sm text-rose-700">
+                  Saving will remove the value, notes and pilot flag. Choose Extracted to return to the value.
+                </p>
               )}
-
-              {(status === "nr" || status === "na") && (
+              <fieldset hidden={!reporting} disabled={!reporting} className="min-w-0 space-y-2.5">
                 <div>
-                  <label className="block text-[11px] font-medium text-slate-600">
-                    Verification note / section checked (optional)
-                  </label>
-                  <input
-                    type="text"
-                    name="sourceLocation"
-                    autoFocus
-                    defaultValue={cell?.sourceLocation ?? ""}
-                    placeholder={status === "nr" ? "e.g. Checked §IV — not reported" : "e.g. Not applicable"}
-                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                  />
+                  <label className="block text-[11px] font-medium text-slate-600">Reported value</label>
+                  {field.fieldType === "select" ? (
+                    <select
+                      name="value"
+                      aria-label="Reported value"
+                      defaultValue={cell?.value ?? ""}
+                      className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                    >
+                      <option value="">Select…</option>
+                      {field.options.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  ) : field.fieldType === "boolean" ? (
+                    <select
+                      name="value"
+                      aria-label="Reported value"
+                      defaultValue={cell?.value ?? ""}
+                      className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                    >
+                      <option value="">Select…</option>
+                      <option value="Yes">Yes</option>
+                      <option value="No">No</option>
+                    </select>
+                  ) : field.fieldType === "multi_select" ? (
+                    <div className="mt-1 flex flex-wrap gap-2">
+                      {field.options.map((opt) => (
+                        <label key={opt} className="flex items-center gap-1 text-xs text-slate-700">
+                          <input
+                            type="checkbox"
+                            name="value"
+                            aria-label={opt}
+                            value={opt}
+                            defaultChecked={selectedMulti.has(opt)}
+                            className="size-3.5 accent-indigo-600"
+                          />
+                          {opt}
+                        </label>
+                      ))}
+                    </div>
+                  ) : isProse ? (
+                    <textarea
+                      name="value"
+                      aria-label="Reported value"
+                      rows={3}
+                      defaultValue={cell?.value ?? ""}
+                      placeholder="Record exact reported finding / method…"
+                      className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                    />
+                  ) : (
+                    <input
+                      type="text"
+                      name="value"
+                      aria-label="Reported value"
+                      defaultValue={cell?.value ?? ""}
+                      placeholder={field.fieldType === "number_unit" ? "e.g. 0.15" : "Exact reported value"}
+                      className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                    />
+                  )}
                 </div>
-              )}
 
-              <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
+                {field.fieldType === "number_unit" && (
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600">Unit</label>
+                    <input
+                      type="text"
+                      name="unit"
+                      aria-label="Unit"
+                      defaultValue={cell?.unit ?? ""}
+                      placeholder="e.g. m RMSE, ms, W, %"
+                      className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                    />
+                  </div>
+                )}
+
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600">Condition / setting</label>
+                    <input
+                      type="text"
+                      name="conditionNote"
+                      aria-label="Condition or setting"
+                      defaultValue={cell?.conditionNote ?? ""}
+                      placeholder="Dataset / hardware"
+                      className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600">Source location</label>
+                    <input
+                      type="text"
+                      name="sourceLocation"
+                      aria-label="Source location"
+                      defaultValue={cell?.sourceLocation ?? ""}
+                      placeholder="e.g. Table II, p. 5"
+                      className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                    />
+                  </div>
+                </div>
+              </fieldset>
+
+              <fieldset hidden={!verifying} disabled={!verifying}>
+                <label className="block text-[11px] font-medium text-slate-600">
+                  Verification note / section checked (optional)
+                </label>
+                <input
+                  type="text"
+                  name="sourceLocation"
+                  aria-label="Verification note"
+                  defaultValue={cell?.sourceLocation ?? ""}
+                  placeholder={status === "nr" ? "e.g. Checked §IV — not reported" : "e.g. Not applicable"}
+                  className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                />
+              </fieldset>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
                 <label className="flex items-center gap-1.5 text-xs text-slate-600">
                   <input
                     type="checkbox"
                     name="isPilot"
+                    disabled={clearing}
                     value="1"
                     defaultChecked={cell?.isPilot ?? false}
                     className="size-3.5 accent-indigo-600"
@@ -330,17 +348,23 @@ export function InlineExtractionCell({
                   Pilot extraction
                 </label>
                 <div className="flex items-center gap-2">
-                  <Button type="button" variant="secondary" onClick={() => setOpen(false)} className="px-2.5 py-1 text-xs">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={pending}
+                    onClick={dismiss}
+                    className="px-2.5 py-1 text-xs"
+                  >
                     Cancel
                   </Button>
                   <Button type="submit" disabled={pending} className="px-3 py-1 text-xs">
-                    {pending ? "Saving…" : "Save cell"}
+                    {pending ? "Saving…" : clearing ? "Clear cell" : "Save cell"}
                   </Button>
                 </div>
               </div>
-            </form>
-          </div>
-        </div>
+            </fieldset>
+          </form>
+        </dialog>
       )}
     </div>
   );
@@ -491,12 +515,7 @@ export function InlineGapNoteCell({
         <Button type="submit" disabled={pending} className="px-2 py-0.5 text-[11px]">
           {pending ? "Saving…" : "Save"}
         </Button>
-        <Button
-          type="button"
-          variant="secondary"
-          onClick={() => setEditing(false)}
-          className="px-2 py-0.5 text-[11px]"
-        >
+        <Button type="button" variant="secondary" onClick={() => setEditing(false)} className="px-2 py-0.5 text-[11px]">
           Cancel
         </Button>
       </div>

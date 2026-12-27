@@ -118,7 +118,7 @@ test.describe("Systematic literature reviews (Phase 3)", () => {
 
     await page.goto(tPath(`/reviews/${reviewId}/studies?sheet=inventory`));
     await expect(page.getByText("Seeded from P001")).toBeVisible();
-    await expect(page.getByText("3/4")).toBeVisible();
+    await expect(page.getByLabel("Pass completed for P001")).toHaveValue("3");
 
     // Verify formula-safe CSV exports
     const invRes = await page.request.get(tApi(`/reviews/${reviewId}/export?format=csv-inventory`));
@@ -140,6 +140,29 @@ test.describe("Systematic literature reviews (Phase 3)", () => {
     expect(gapsRes.ok()).toBe(true);
     const gapsText = await gapsRes.text();
     expect(gapsText).toContain("\"'=HYPERLINK");
+
+    await page.goto(tPath(`/reviews/${reviewId}/studies?sheet=extraction`));
+    const trigger = page.getByText("0.12 m RMSE [EuRoC V1_01] (Table I, p. 5)");
+    await trigger.click();
+    const editor = page.getByRole("dialog");
+    const value = editor.getByLabel("Reported value");
+    await expect(value).toBeFocused();
+    await value.fill("invalid");
+    await editor.getByRole("button", { name: "Save cell" }).click();
+    await expect(editor.getByText(/numeric field/)).toBeVisible();
+    await expect(value).toHaveValue("invalid");
+    await editor.getByRole("button", { name: "NR (Not Reported)" }).click();
+    await editor.getByRole("button", { name: "Extracted" }).click();
+    await expect(value).toHaveValue("invalid");
+    page.once("dialog", (prompt) => prompt.dismiss());
+    await page.keyboard.press("Escape");
+    await expect(value).toHaveValue("invalid");
+    await editor.getByRole("button", { name: "Clear", exact: true }).click();
+    await editor.getByRole("button", { name: "Clear cell", exact: true }).click();
+    await expect(editor).toBeHidden();
+    await page.reload();
+    await expect(trigger).toHaveCount(0);
+    await expect(page.getByText("NR", { exact: true })).toBeVisible();
   });
 
   test("manages Review-of-Reviews matrix, enforces Principle #3 corroboration warning, and isolates cross-tenant access", async ({

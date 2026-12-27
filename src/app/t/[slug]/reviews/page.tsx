@@ -123,6 +123,11 @@ export default async function ReviewsPage(props: PageProps<"/t/[slug]/reviews">)
             }))}
           />
         )}
+        {(q || stage || area) && (
+          <a href={`${ctx.basePath}/reviews`} className="inline-block text-sm font-medium text-indigo-700 underline">
+            Clear search and filters
+          </a>
+        )}
       </div>
 
       {list.length === 0 ? (

@@ -305,3 +305,13 @@ test("copy join link gives a usable absolute URL in a fresh browser", async ({ p
     await fresh.close();
   }
 });
+
+test("filtered directories distinguish no matches from an empty workspace", async ({ page }) => {
+  await login(page, "admin@lab.test");
+  await page.goto("/platform/tenants?coverage=missing&status=active");
+  await expect(page.getByText("No workspaces match these filters.")).toBeVisible();
+  await page.goto("/platform/users?status=disabled&role=super-admin");
+  await expect(page.getByText("No users match these filters.")).toBeVisible();
+  await page.goto("/t/default/admin/users?status=disabled&role=admin");
+  await expect(page.getByText("No members match these filters.")).toBeVisible();
+});

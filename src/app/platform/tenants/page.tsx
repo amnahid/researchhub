@@ -111,7 +111,7 @@ export default async function PlatformTenantsPage(props: PageProps<"/platform/te
         ]}
       />
       {allTenants.length === 0 ? (
-        <EmptyState>{q ? `No workspaces match "${q}".` : "No workspaces yet."}</EmptyState>
+        <EmptyState>{q ? `No workspaces match "${q}".` : status || params.coverage === "missing" ? "No workspaces match these filters." : "No workspaces yet."}</EmptyState>
       ) : (
         <Card className="overflow-x-auto" padding="p-0">
           <table className="w-full min-w-[780px] text-left text-sm">
