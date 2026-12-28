@@ -162,6 +162,83 @@
       "when": 1798373102380,
       "tag": "0022_review_enabled_features",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1798393006734,
+      "tag": "0023_personal_drive_dav",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1798393502093,
+      "tag": "0024_research_drive_policies",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1798393924624,
+      "tag": "0025_zotero_drive_uploads",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1798394155746,
+      "tag": "0026_group_pdf_publication",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1798394250826,
+      "tag": "0027_personal_library_pdfs",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1798394471720,
+      "tag": "0028_group_pdf_transfers",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1798394592407,
+      "tag": "0029_zotero_blob_migration",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1798394693438,
+      "tag": "0030_optional_group_drive_moves",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1798394826676,
+      "tag": "0031_research_file_migration",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1798469742904,
+      "tag": "0032_review_workspace",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1798474392605,
+      "tag": "0033_review_objectives",
+      "breakpoints": true
     }
   ]
 }

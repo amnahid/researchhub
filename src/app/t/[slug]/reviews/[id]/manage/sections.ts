@@ -2,6 +2,7 @@ import "server-only";
 import { and, asc, eq, desc } from "drizzle-orm";
 import type { DbOrTx } from "@/db";
 import {
+  reviewObjectives,
   reviewQuestions,
   reviewCriteria,
   reviewSearches,
@@ -28,6 +29,7 @@ const criteria = [
 ];
 const groups = [
   ["questions", "Research questions", reviewQuestions, [code, question]],
+  ["objectives", "Research objectives", reviewObjectives, [code, { key: "objective", label: "Objective", required: true, max: 500 }]],
   ["inclusion", "Inclusion criteria", reviewCriteria, criteria],
   ["exclusion", "Exclusion criteria", reviewCriteria, criteria],
   ["searches", "Search logs", reviewSearches, []],
@@ -101,7 +103,7 @@ export const sections = groups.map(([key, label, table, fields]) => ({
   label,
   table,
   fields: fields as readonly Field[],
-  protocol: ["questions", "inclusion", "exclusion", "fields", "quality"].includes(key),
+  protocol: ["objectives", "questions", "inclusion", "exclusion", "fields", "quality"].includes(key),
 }));
 export async function readSection(client: DbOrTx, section: (typeof sections)[number], reviewId: string, tenantId: string) {
   const { table, key } = section;

@@ -334,6 +334,14 @@ export function initialChecklistRows(reviewId: string) {
   ];
 }
 
+export function nextSequenceCode(prefix: string, existing: { code: string; position: number }[]): string {
+  const nextPos = existing.reduce((max, item) => Math.max(max, item.position + 1), 0);
+  const taken = new Set(existing.map((item) => item.code.toLowerCase()));
+  let n = nextPos + 1;
+  while (taken.has((prefix + n).toLowerCase())) n++;
+  return prefix + n;
+}
+
 // Starter milestones & tasks when creating a linked ResearchHub project from a review
 export const SLR_PROJECT_MILESTONES: readonly { title: string; tasks: readonly string[] }[] = [
   {

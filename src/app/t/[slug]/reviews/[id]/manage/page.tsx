@@ -133,7 +133,7 @@ export default async function ManagePage(props: {
                 <summary className="cursor-pointer break-words text-sm font-medium text-indigo-700">
                   {index + 1}. {label}
                 </summary>
-                <EditForm key={JSON.stringify(row) + index}>
+                <EditForm name={`record:${section.key}:${row.id}`} key={JSON.stringify(row) + index}>
                   {ids}
                   <input type="hidden" name="recordId" value={row.id} />
                   <input type="hidden" name="section" value={section.key} />

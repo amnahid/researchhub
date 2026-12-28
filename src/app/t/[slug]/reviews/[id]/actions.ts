@@ -24,6 +24,7 @@ import {
   projects,
   reviewChecklists,
   reviewCriteria,
+  reviewObjectives,
   reviewProtocolChanges,
   reviewQuestions,
   reviewStudies,
@@ -38,7 +39,12 @@ import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { notify } from "@/lib/notify";
 import { requireReviewAccess } from "@/lib/review-access";
-import { FORMAL_POST_LOCK_PHASES, SLR_PROJECT_MILESTONES, resolveReviewFeatures } from "@/lib/review-templates";
+import {
+  FORMAL_POST_LOCK_PHASES,
+  SLR_PROJECT_MILESTONES,
+  nextSequenceCode,
+  resolveReviewFeatures,
+} from "@/lib/review-templates";
 import { denyAccess } from "@/lib/security-log";
 
 async function loadReview(formData: FormData, opts?: { requireManager?: boolean }) {
@@ -276,6 +282,144 @@ export async function saveScopeAndFramework(_prev: FormState, formData: FormData
   return { success: review.protocolLockedAt ? "Scope saved and amendment logged" : "Scope & framework saved" };
 }
 
+// ---------------- RESEARCH OBJECTIVES (§5) ----------------
+
+const RoSchema = z.object({
+  code: z.string().trim().max(20),
+  objective: z.string().trim().min(5, "Enter a research objective (at least 5 characters)").max(500),
+  changeRationale: optText(500),
+});
+
+export async function addResearchObjective(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const raw = {
+    code: String(formData.get("code") ?? ""),
+    objective: String(formData.get("objective") ?? ""),
+    changeRationale: String(formData.get("changeRationale") ?? ""),
+  };
+  const parsed = RoSchema.safeParse(raw);
+  if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, values: raw };
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!parsed.data.changeRationale) {
+      return {
+        errors: { changeRationale: ["The protocol is locked — provide a rationale for adding a research objective."] },
+        values: raw,
+      };
+    }
+  }
+
+  const result = await db.transaction(async (tx) => {
+    const [active] = await tx
+      .select({ locked: literatureReviews.protocolLockedAt })
+      .from(literatureReviews)
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.groupId, review.groupId)));
+    if (!active || !!active.locked !== !!review.protocolLockedAt)
+      return { message: "The protocol changed. Reload before editing.", values: raw };
+    const existing = await tx
+      .select({ code: reviewObjectives.code, position: reviewObjectives.position })
+      .from(reviewObjectives)
+      .where(eq(reviewObjectives.reviewId, review.id));
+    const nextPos = existing.reduce((max, item) => Math.max(max, item.position + 1), 0);
+    const taken = new Set(existing.map((item) => item.code.toLowerCase()));
+    const code = parsed.data.code || nextSequenceCode("RO", existing);
+    if (taken.has(code.toLowerCase())) return { errors: { code: ["This code is already in use."] }, values: raw };
+    await tx.insert(reviewObjectives).values({
+      reviewId: review.id,
+      code,
+      objective: parsed.data.objective,
+      position: nextPos,
+    });
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    if (review.protocolLockedAt) {
+      await tx.insert(reviewProtocolChanges).values({
+        reviewId: review.id,
+        section: "Research objectives",
+        whatChanged: `Added ${code}: ${parsed.data.objective}`,
+        rationale: parsed.data.changeRationale,
+        changedById: ctx.user.id,
+      });
+    }
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `added research objective ${code} to ${review.title}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+    return { success: "Added " + code };
+  });
+  if (result.success) refreshReview(ctx.basePath, review.id);
+  return result;
+}
+
+export async function deleteResearchObjective(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const objectiveId = String(formData.get("objectiveId") ?? "");
+  const changeRationale = String(formData.get("changeRationale") ?? "")
+    .trim()
+    .slice(0, 500);
+
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!changeRationale) {
+      return { message: "The protocol is locked — provide a rationale to remove a research objective." };
+    }
+  }
+
+  const [existing] = await db
+    .select()
+    .from(reviewObjectives)
+    .where(and(eq(reviewObjectives.id, objectiveId), eq(reviewObjectives.reviewId, review.id)));
+  if (!existing) return { message: "Research objective not found." };
+
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(reviewObjectives)
+      .where(and(eq(reviewObjectives.id, existing.id), eq(reviewObjectives.reviewId, review.id)));
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    if (review.protocolLockedAt) {
+      await tx.insert(reviewProtocolChanges).values({
+        reviewId: review.id,
+        section: "Research objectives",
+        whatChanged: `Removed ${existing.code}: ${existing.objective}`,
+        rationale: changeRationale,
+        changedById: ctx.user.id,
+      });
+    }
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `removed research objective ${existing.code} from ${review.title}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshReview(ctx.basePath, review.id);
+  return { success: `Removed ${existing.code}` };
+}
+
 // ---------------- RESEARCH QUESTIONS (§5) ----------------
 
 const RqSchema = z.object({
@@ -319,10 +463,7 @@ export async function addResearchQuestion(_prev: FormState, formData: FormData):
       .where(eq(reviewQuestions.reviewId, review.id));
     const nextPos = existing.reduce((max, item) => Math.max(max, item.position + 1), 0);
     const taken = new Set(existing.map((item) => item.code.toLowerCase()));
-    const prefix = "RQ";
-    let n = nextPos + 1;
-    while (taken.has((prefix + n).toLowerCase())) n++;
-    const code = parsed.data.code || prefix + n;
+    const code = parsed.data.code || nextSequenceCode("RQ", existing);
     if (taken.has(code.toLowerCase())) return { errors: { code: ["This code is already in use."] }, values: raw };
     await tx.insert(reviewQuestions).values({
       reviewId: review.id,
@@ -833,9 +974,7 @@ export async function addCriterion(_prev: FormState, formData: FormData): Promis
     const nextPos = existing.reduce((max, item) => Math.max(max, item.position + 1), 0);
     const taken = new Set(existing.map((item) => item.code.toLowerCase()));
     const prefix = d.kind === "inclusion" ? "IC" : "EC";
-    let n = nextPos + 1;
-    while (taken.has((prefix + n).toLowerCase())) n++;
-    const code = d.code || prefix + n;
+    const code = d.code || nextSequenceCode(prefix, existing);
     if (taken.has(code.toLowerCase())) return { errors: { code: ["This code is already in use."] }, values: raw };
     await tx.insert(reviewCriteria).values({
       reviewId: review.id,
@@ -976,6 +1115,11 @@ export async function lockProtocol(formData: FormData): Promise<FormState> {
         ),
       );
     if (!current) return "This protocol is already locked.";
+    const objectives = await tx
+      .select()
+      .from(reviewObjectives)
+      .where(eq(reviewObjectives.reviewId, review.id))
+      .orderBy(asc(reviewObjectives.position));
     const questions = await tx
       .select()
       .from(reviewQuestions)
@@ -1027,6 +1171,7 @@ export async function lockProtocol(formData: FormData): Promise<FormState> {
           synthesisPlan,
           intendedContribution,
           contributionTypes,
+          objectives,
           questions,
           criteria,
         },

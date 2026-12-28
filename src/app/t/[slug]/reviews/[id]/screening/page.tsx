@@ -1,3 +1,6 @@
+import { DraftForm } from "../draft";
+import { Criteria } from "../workspace";
+import { screeningConflict } from "@/lib/prisma";
 // =============================================================
 // SCREENING QUEUE, CONFLICTS & LIVE PRISMA 2020
 // (/t/[slug]/reviews/[id]/screening)
@@ -72,7 +75,9 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
           tenantMemberships,
           and(eq(tenantMemberships.userId, users.id), eq(tenantMemberships.tenantId, ctx.tenant.id)),
         )
-        .where(and(eq(groupMembers.groupId, group.id), eq(users.disabled, false), eq(tenantMemberships.disabled, false)))
+        .where(
+          and(eq(groupMembers.groupId, group.id), eq(users.disabled, false), eq(tenantMemberships.disabled, false)),
+        )
     : [];
   const isDualBlind = review.screeningMode === "dual_blind";
   const viewParam = textParam((await props.searchParams).view);
@@ -138,7 +143,11 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
         .innerJoin(users, eq(reviewScreeningVotes.reviewerId, users.id))
         .where(and(eq(reviewScreeningVotes.tenantId, ctx.tenant.id), eq(reviewScreeningVotes.reviewId, review.id)))
         .orderBy(asc(reviewScreeningVotes.reviewerId), asc(reviewScreeningVotes.decidedAt)),
-      db.select().from(reviewCriteria).where(eq(reviewCriteria.reviewId, review.id)).orderBy(asc(reviewCriteria.position)),
+      db
+        .select()
+        .from(reviewCriteria)
+        .where(eq(reviewCriteria.reviewId, review.id))
+        .orderBy(asc(reviewCriteria.position)),
       db
         .select()
         .from(reviewQuestions)
@@ -184,7 +193,9 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
 
   // Per-stage inter-rater reliability (canonical Cohen's κ for 2 raters, Fleiss' κ for ≥3 raters)
   const formalStudyIds = new Set(formalStudies.map((s) => s.id));
-  const taIrr = computeReviewerStageIrr(votes.filter((v) => v.stage === "title_abstract" && formalStudyIds.has(v.studyId)));
+  const taIrr = computeReviewerStageIrr(
+    votes.filter((v) => v.stage === "title_abstract" && formalStudyIds.has(v.studyId)),
+  );
   const ftIrr = computeReviewerStageIrr(votes.filter((v) => v.stage === "full_text" && formalStudyIds.has(v.studyId)));
 
   const formatIrr = (prefix: string, irr: StageIrrResult) => {
@@ -210,10 +221,9 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
       const stage = s.screeningStage;
       const sv = votesByStudyStage(s.id, stage);
       if (sv.length >= 2) {
-        const evalRes = evaluateDualBlindStage(sv);
-        const distinctEcs = new Set(sv.map((v) => v.criterionId || v.reason?.toLowerCase()));
-        const hasEcConflict = stage === "full_text" && evalRes.status === "agreed_exclude" && distinctEcs.size > 1;
-        if (evalRes.status === "conflict" || hasEcConflict) {
+        const conflict = screeningConflict(sv, stage);
+        const hasEcConflict = conflict === "reason";
+        if (conflict) {
           conflictStudies.push({ study: s, stage, stageVotes: sv, reasonConflict: hasEcConflict });
         }
       }
@@ -237,6 +247,17 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
   const prismaDone = prismaChecklist.filter((i) => i.done).length;
   const prismaSectionByKey = new Map(PRISMA_2020_ITEMS.map((i) => [i.key, i.section]));
 
+  const eligibility = (
+    <Criteria count={criteria.length}>
+      {criteria.map((c) => (
+        <p className="mt-2" key={c.id}>
+          <strong>{c.code}</strong> {c.description}{" "}
+          <span className="text-slate-500">{[c.domain, c.applicability].filter(Boolean).join(" · ")}</span>
+        </p>
+      ))}
+    </Criteria>
+  );
+
   return (
     <>
       <ReviewHeader
@@ -249,19 +270,7 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
         activeTab="screening"
       />
 
-      <div className="space-y-5">
-        {prismaCounts.exploratoryCount > 0 && (
-          <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-            <strong>Exploratory separation (§11):</strong> {prismaCounts.exploratoryCount} exploratory stud
-            {prismaCounts.exploratoryCount === 1 ? "y is" : "ies are"} excluded from the formal screening queue and PRISMA
-            inclusion counts. Promote them on{" "}
-            <Link href={`${ctx.basePath}/reviews/${review.id}/searches?pool=exploratory`} className="underline">
-              Searches &amp; Import
-            </Link>{" "}
-            to screen them formally.
-          </div>
-        )}
-
+      <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
           <FilterLinks
             label="Screening views"
@@ -314,71 +323,75 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
             </Link>
           </Card>
         )}
-        {activeView !== "prisma" && (
-          <details className="rounded border border-slate-200 p-3 text-sm">
-            <summary className="cursor-pointer font-medium">Protocol eligibility criteria ({criteria.length})</summary>
-            {criteria.map((c) => (
-              <p className="mt-2" key={c.id}>
-                <strong>{c.code}</strong> {c.description}{" "}
-                <span className="text-slate-500">{[c.domain, c.applicability].filter(Boolean).join(" · ")}</span>
-              </p>
-            ))}
-          </details>
-        )}
-        {canManage && formalStudies.length > 0 && activeView !== "prisma" && (
-          <details className="rounded border border-slate-200 p-3 text-sm">
-            <summary className="cursor-pointer font-medium">Reviewer workload and assignment</summary>
-            <p className="my-2 text-xs">Assignments organize work. A second independent reviewer can still vote.</p>
-            {reviewers.map((person) => {
-              const assigned = formalStudies.filter((s) => s.assignedReviewerId === person.id);
-              return (
-                <p key={person.id}>
-                  {person.name} · {assigned.filter((s) => s.finalDecision !== "pending").length} of {assigned.length}{" "}
-                  assigned studies decided
-                </p>
-              );
-            })}
-            <ActionForm action={assignScreening} className="mt-3 flex flex-wrap items-end gap-2">
-              <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-              <input type="hidden" name="reviewId" value={review.id} />
-              <label>
-                Study
-                <select name="studyId" className="block max-w-52 rounded border bg-surface p-2">
-                  {formalStudies
-                    .filter((s) => s.finalDecision === "pending")
-                    .map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.paperCode} ·{" "}
-                        {reviewers.find((person) => person.id === s.assignedReviewerId)?.name ?? "Unassigned"} · {s.title}
+        {(activeView === "decided" || activeView === "conflicts") && eligibility}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-600 print:hidden">
+          {formalStudies.length > 0 && activeView !== "prisma" && (
+            <>
+              <progress
+                className="h-1.5 w-24 accent-indigo-600"
+                aria-label="Formal screening progress"
+                value={decidedList.length}
+                max={formalStudies.length}
+              />
+              <span>
+                {decidedList.length} of {formalStudies.length} decided or unavailable
+              </span>
+            </>
+          )}
+          {prismaCounts.exploratoryCount > 0 && (
+            <Link
+              className="text-indigo-700 underline"
+              href={`${ctx.basePath}/reviews/${review.id}/searches?pool=exploratory`}
+            >
+              {prismaCounts.exploratoryCount} exploratory · outside formal counts
+            </Link>
+          )}
+          {canManage && formalStudies.length > 0 && activeView !== "prisma" && (
+            <details className="ml-auto open:w-full open:rounded-lg open:border open:border-slate-200 open:bg-surface open:p-3">
+              <summary className="cursor-pointer font-medium">Reviewer workload and assignment</summary>
+              <p className="my-2 text-xs">Assignments organize work. A second independent reviewer can still vote.</p>
+              {reviewers.map((person) => {
+                const assigned = formalStudies.filter((s) => s.assignedReviewerId === person.id);
+                return (
+                  <p key={person.id}>
+                    {person.name} · {assigned.filter((s) => s.finalDecision !== "pending").length} of {assigned.length}{" "}
+                    assigned studies decided
+                  </p>
+                );
+              })}
+              <ActionForm action={assignScreening} className="mt-3 flex flex-wrap items-end gap-2">
+                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                <input type="hidden" name="reviewId" value={review.id} />
+                <label>
+                  Study
+                  <select name="studyId" className="block max-w-52 rounded border bg-surface p-2">
+                    {formalStudies
+                      .filter((s) => s.finalDecision === "pending")
+                      .map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.paperCode} ·{" "}
+                          {reviewers.find((person) => person.id === s.assignedReviewerId)?.name ?? "Unassigned"} ·{" "}
+                          {s.title}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <label>
+                  Reviewer
+                  <select name="reviewerId" className="block rounded border bg-surface p-2">
+                    <option value="">Unassigned</option>
+                    {reviewers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
                       </option>
                     ))}
-                </select>
-              </label>
-              <label>
-                Reviewer
-                <select name="reviewerId" className="block rounded border bg-surface p-2">
-                  <option value="">Unassigned</option>
-                  {reviewers.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <SubmitButton variant="secondary">Save assignment</SubmitButton>
-            </ActionForm>
-          </details>
-        )}
-        {formalStudies.length > 0 && activeView !== "prisma" && (
-          <Card className="p-3.5 print:hidden">
-            <ProgressBar
-              done={decidedList.length}
-              total={formalStudies.length}
-              label={`Formal screening progress (${decidedList.length}/${formalStudies.length} decided · ${taQueue.length} T/A · ${ftQueue.length} FT${isDualBlind ? ` · ${conflictStudies.length} conflicts` : ""})`}
-            />
-          </Card>
-        )}
-
+                  </select>
+                </label>
+                <SubmitButton variant="secondary">Save assignment</SubmitButton>
+              </ActionForm>
+            </details>
+          )}
+        </div>
         {/* ---------- Stage 1 & Stage 2 Screening Queue ---------- */}
         {(activeView === "ta" || activeView === "ft") &&
           (() => {
@@ -419,6 +432,7 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                 isDualBlind={isDualBlind}
                 canContribute={canContribute && !!review.protocolLockedAt}
                 canManage={canManage}
+                eligibility={eligibility}
                 items={queueItems}
                 exclusionCriteria={exclusionCriteria.filter(
                   (c) => c.applicability !== (stage === "title_abstract" ? "Full text" : "Title and abstract"),
@@ -493,8 +507,8 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                       </ul>
                     ) : (
                       <p className="mt-2 text-xs italic text-slate-500">
-                        Individual reviewer votes are hidden (dual-blind) — only voting reviewers and managers can inspect
-                        them.
+                        Individual reviewer votes are hidden (dual-blind) — only voting reviewers and managers can
+                        inspect them.
                       </p>
                     )}
                     {canManage ? (
@@ -509,7 +523,9 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                         researchQuestions={rqs}
                       />
                     ) : (
-                      <p className="mt-2 text-xs text-slate-500">Waiting for supervisor/admin to resolve this conflict.</p>
+                      <p className="mt-2 text-xs text-slate-500">
+                        Waiting for supervisor/admin to resolve this conflict.
+                      </p>
                     )}
                   </Card>
                 );
@@ -555,7 +571,8 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                 <div>
                   <h2 className="font-semibold text-slate-900">PRISMA 2020 flow diagram (§23)</h2>
                   <p className="text-xs text-slate-500">
-                    Computed live from formal searches, deduplication counts, screening decisions, and exclusion reasons.
+                    Computed live from formal searches, deduplication counts, screening decisions, and exclusion
+                    reasons.
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2 print:hidden">
@@ -604,10 +621,15 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
               <Card>
                 <h2 className="font-semibold text-slate-900">PRISMA 2020 reporting checklist (42 items)</h2>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Track where each item is reported in your manuscript. PRISMA is a reporting guideline, not a quality score.
+                  Track where each item is reported in your manuscript. PRISMA is a reporting guideline, not a quality
+                  score.
                 </p>
                 <div className="mt-3">
-                  <ProgressBar done={prismaDone} total={prismaChecklist.length} label="PRISMA 2020 checklist progress" />
+                  <ProgressBar
+                    done={prismaDone}
+                    total={prismaChecklist.length}
+                    label="PRISMA 2020 checklist progress"
+                  />
                 </div>
                 <ul className="mt-3 divide-y divide-slate-100" aria-label="PRISMA 2020 checklist">
                   {prismaChecklist.map((item) => (
@@ -617,7 +639,9 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                           <span className="mr-2 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
                             {prismaSectionByKey.get(item.itemKey) ?? "Item"}
                           </span>
-                          <span className={item.done ? "text-slate-500 line-through" : "text-slate-800"}>{item.label}</span>
+                          <span className={item.done ? "text-slate-500 line-through" : "text-slate-800"}>
+                            {item.label}
+                          </span>
                         </div>
                         {canContribute && (
                           <ActionForm action={updatePrismaChecklistItem} success={item.done ? "Unchecked" : "Checked"}>
@@ -641,7 +665,8 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                         )}
                       </div>
                       {canContribute ? (
-                        <ActionForm
+                        <DraftForm
+                          name={`prisma:${item.id}`}
                           action={updatePrismaChecklistItem}
                           success="Location note saved"
                           className="flex flex-wrap items-center gap-2 print:hidden"
@@ -661,7 +686,7 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                           <SubmitButton variant="ghost" className="px-2 py-1 text-xs text-indigo-600">
                             Save note
                           </SubmitButton>
-                        </ActionForm>
+                        </DraftForm>
                       ) : (
                         item.note && <p className="text-xs text-slate-500">Location: {item.note}</p>
                       )}

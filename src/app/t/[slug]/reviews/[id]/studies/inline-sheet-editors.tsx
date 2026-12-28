@@ -1,6 +1,7 @@
 "use client";
 
-import { startTransition, useActionState, useEffect, useRef, useState } from "react";
+import { DraftStatus, useDraftAction } from "../draft";
+import { startTransition, useEffect, useRef, useState } from "react";
 import { formatExtractionCell, type ExtractionValueStatus } from "@/lib/extraction-templates";
 import { isProseExtractionField } from "@/lib/slr-ux";
 import { useToast } from "@/components/toast";
@@ -36,7 +37,7 @@ export function InlineExtractionCell({
   const reporting = status === "extracted";
   const verifying = status === "nr" || status === "na";
 
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`cell:${studyId}:${field.id}`,
     async (prev: Parameters<typeof quickSaveExtractionCell>[0], fd: FormData) => {
       const res = await quickSaveExtractionCell(prev, fd);
       if (res?.message) {
@@ -168,6 +169,7 @@ export function InlineExtractionCell({
               startTransition(() => formAction(data));
             }}
           >
+            <DraftStatus name={`cell:${studyId}:${field.id}`} />
             <fieldset disabled={pending} className="mt-3 min-w-0 space-y-3">
               <input type="hidden" name="tenantSlug" value={tenantSlug} />
               <input type="hidden" name="reviewId" value={reviewId} />
@@ -393,9 +395,9 @@ export function InlineStudySelect({
   className?: string;
 }) {
   const toast = useToast();
-  const formRef = useRef<HTMLFormElement | null>(null);
+
   const [optimistic, setOptimistic] = useState<string | null>(null);
-  const [, formAction, pending] = useActionState(
+  const [, formAction, pending] = useDraftAction(`inline:${studyId}:${field}`,
     async (prev: Parameters<typeof quickUpdateStudyInline>[0], fd: FormData) => {
       const res = await quickUpdateStudyInline(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -408,10 +410,11 @@ export function InlineStudySelect({
   const current = optimistic ?? value;
 
   return (
-    <form ref={formRef} action={formAction} className="inline-block">
+    <form action={formAction} className="inline-block">
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="studyId" value={studyId} />
+      <DraftStatus name={`inline:${studyId}:${field}`} />
       <input type="hidden" name="field" value={field} />
       <select
         name="value"
@@ -420,8 +423,7 @@ export function InlineStudySelect({
         aria-label={ariaLabel}
         onChange={(e) => {
           setOptimistic(e.target.value);
-          // Submit on next microtask so controlled value is present in FormData
-          setTimeout(() => formRef.current?.requestSubmit(), 0);
+
         }}
         className={cn(
           "rounded border border-slate-200 bg-surface px-1.5 py-0.5 text-xs text-slate-700 hover:border-indigo-300",
@@ -435,6 +437,7 @@ export function InlineStudySelect({
           </option>
         ))}
       </select>
+      {optimistic !== null && <button type="submit" disabled={pending} className="p-2 text-xs text-indigo-700">Save</button>}
     </form>
   );
 }
@@ -466,7 +469,7 @@ export function InlineGapNoteCell({
 }) {
   const toast = useToast();
   const [editing, setEditing] = useState(false);
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`inline:${studyId}:${field}`,
     async (prev: Parameters<typeof quickUpdateStudyInline>[0], fd: FormData) => {
       const res = await quickUpdateStudyInline(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -501,6 +504,7 @@ export function InlineGapNoteCell({
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="studyId" value={studyId} />
+      <DraftStatus name={`inline:${studyId}:${field}`} />
       <input type="hidden" name="field" value={field} />
       <FormMessage error={state?.message} />
       <textarea

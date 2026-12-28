@@ -110,6 +110,7 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
 
     // Stage 1: advance both to full-text
     await page.goto(tPath(`/reviews/${reviewId}/screening?view=ta`));
+    await page.getByRole("button", { name: "List", exact: true }).click();
     const selectVisible = page.getByRole("checkbox", { name: /Select all visible/ });
     await selectVisible.check();
     await expect(page.locator('input[name="studyIds"]')).toHaveCount(2);
@@ -125,6 +126,8 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
     await page.getByRole("button", { name: "Apply", exact: true }).click();
     await expect(page.getByText("0 of 1 studies shown")).toBeVisible();
     await page.reload();
+    await expect(search).toHaveValue("Alpha");
+    await page.getByRole("button", { name: "Clear queue filters" }).click();
     await expect(page.getByText("Study Beta Without Metrics")).toBeVisible();
     await page.getByRole("button", { name: "Include → Full-text" }).first().click();
     await expect(page.getByText("P002 advanced to full-text screening")).toBeVisible();

@@ -59,7 +59,7 @@ async function backup(state) {
     const stamp = f.Hashes?.md5 || f.Hashes?.MD5 || f.ModTime + ":" + f.Size;
     if (cache[f.Name]?.stamp === stamp && complete.has(cache[f.Name].id)) continue;
     try {
-      if (f.Size > 128 * 1024 * 1024) throw Error("Exceeds 128 MiB");
+      if (f.Size > 95 * 1024 * 1024) throw Error("Exceeds 95 MiB");
       const data = await drive("cat", root + "/" + f.Name);
       if (data.length !== f.Size) throw Error("File changed during transfer");
       cache[f.Name] = { stamp, id: await upload(f.Name, data, state.part) };
@@ -119,7 +119,7 @@ async function main() {
   if (cmd === "share") {
     if (!state.group || !arg) throw Error("Use share PDF GROUP_PROFILE");
     const file = resolve(arg);
-    if (!/\.pdf$/i.test(file) || (await stat(file)).size > 128 * 1024 * 1024) throw Error("Choose a PDF up to 128 MiB");
+    if (!/\.pdf$/i.test(file) || (await stat(file)).size > 95 * 1024 * 1024) throw Error("Choose a PDF up to 95 MiB");
     const data = await readFile(file);
     if (data.subarray(0, 5).toString() !== "%PDF-") throw Error("Invalid PDF");
     const name = basename(file);

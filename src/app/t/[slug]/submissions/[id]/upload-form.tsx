@@ -4,6 +4,8 @@
 import { useActionState, useState, useTransition } from "react";
 import { useResultToast } from "@/components/toast";
 import { Button, Field, FormMessage } from "@/components/ui";
+import { MAX_RESEARCH_UPLOAD } from "@/lib/storage-drive-key";
+import { uploadResearchDrive } from "@/lib/upload-research-drive";
 import type { FormState } from "@/lib/form-state";
 import { MAX_PDF_BYTES, safeFileName, tenantUploadPrefix } from "@/lib/uploads";
 import { registerUploadedVersion, uploadVersion } from "../actions";
@@ -12,13 +14,16 @@ export function UploadForm({
   tenantSlug,
   tenantId,
   submissionId,
-  directUpload,
+  directUpload: blobUpload,
+  driveUpload = false,
 }: {
   tenantSlug: string;
   tenantId: string;
   submissionId: string;
   directUpload: boolean;
+  driveUpload?: boolean;
 }) {
+  const directUpload = driveUpload || blobUpload;
   const [state, formAction, pending] = useActionState(uploadVersion, undefined);
   const [directState, setDirectState] = useState<FormState>(undefined);
   const [progress, setProgress] = useState<number | null>(null);
@@ -32,25 +37,29 @@ export function UploadForm({
     const file = data.get("file");
     const note = String(data.get("note") ?? "");
     if (!(file instanceof File) || file.size === 0) return setDirectState({ errors: { file: ["Choose a PDF file"] }, values: { note } });
-    if (file.size > MAX_PDF_BYTES) return setDirectState({ errors: { file: ["The file is bigger than 20 MB"] }, values: { note } });
+    if (file.size > (driveUpload ? MAX_RESEARCH_UPLOAD : MAX_PDF_BYTES)) return setDirectState({ errors: { file: [driveUpload ? "The file is bigger than 95 MiB" : "The file is bigger than 20 MB"] }, values: { note } });
     if (file.type !== "application/pdf") return setDirectState({ errors: { file: ["Only PDF files can be uploaded"] }, values: { note } });
 
     setDirectState(undefined);
     setProgress(0);
     try {
-      const { upload } = await import("@vercel/blob/client");
-      const blob = await upload(`${tenantUploadPrefix(tenantId, submissionId)}${safeFileName(file.name)}.pdf`, file, {
-        access: "private",
-        handleUploadUrl: `/api/t/${tenantSlug}/uploads/manuscript`,
-        clientPayload: submissionId,
-        contentType: "application/pdf",
-        multipart: file.size > 5 * 1024 * 1024,
-        onUploadProgress: ({ percentage }) => setProgress(Math.round(percentage)),
-      });
+      const pathname = driveUpload
+        ? await uploadResearchDrive(tenantSlug, "manuscript", submissionId, file, { onProgress: setProgress })
+        : await (async () => {
+            const { upload } = await import("@vercel/blob/client");
+            return (await upload(`${tenantUploadPrefix(tenantId, submissionId)}${safeFileName(file.name)}.pdf`, file, {
+              access: "private",
+              handleUploadUrl: `/api/t/${tenantSlug}/uploads/manuscript`,
+              clientPayload: submissionId,
+              contentType: "application/pdf",
+              multipart: file.size > 5 * 1024 * 1024,
+              onUploadProgress: ({ percentage }) => setProgress(Math.round(percentage)),
+            })).pathname;
+          })();
       const register = new FormData();
       register.set("tenantSlug", tenantSlug);
       register.set("submissionId", submissionId);
-      register.set("pathname", blob.pathname);
+      register.set("pathname", pathname);
       register.set("fileName", file.name);
       register.set("note", note);
       startRegistering(async () => {
@@ -88,7 +97,7 @@ export function UploadForm({
         accept="application/pdf,.pdf"
         required
         errors={shown?.errors?.file}
-        hint="PDF only, up to 20 MB."
+        hint={driveUpload ? "PDF only, up to 95 MiB." : "PDF only, up to 20 MB."}
       />
       <Field
         label="Note (optional)"

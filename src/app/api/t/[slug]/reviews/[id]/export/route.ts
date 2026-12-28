@@ -31,6 +31,7 @@ import {
   reviewExtractionValues,
   reviewGapLinks,
   reviewGaps,
+  reviewObjectives,
   reviewQualityAssessments,
   reviewQualityCriteria,
   reviewQuestions,
@@ -57,6 +58,7 @@ import {
   buildVosviewerCsv,
   computeSynthesisCharts,
   renderQualitySvg,
+  synthesisScope,
   renderReviewLatex,
   renderReviewMarkdown,
   renderSynthesisSvg,
@@ -481,13 +483,16 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
     ]);
 
     const includedStudies = studies.filter((s) => s.pool === "formal" && s.finalDecision === "included");
-    const targetStudies = params.get("scope") === "all" ? studies : includedStudies;
+    // Preview scope is only supported by the three explicitly labeled downloads.
+    const previewAll = params.get("scope") === "all" && ["quality-svg", "synthesis-svg", "vosviewer-csv"].includes(format);
+    const scope = synthesisScope(previewAll, studies);
+    const targetStudies = previewAll ? studies : includedStudies;
     const targetIds = targetStudies.map((s) => s.id);
     const qualitySummary = summarizeQualityAssessments(qCriteria, targetIds, qAssessments);
 
     if (format === "quality-svg") {
-      return new Response(renderQualitySvg(qualitySummary), {
-        headers: headers("image/svg+xml; charset=utf-8", "review-quality-appraisal.svg"),
+      return new Response(renderQualitySvg(qualitySummary, scope.label), {
+        headers: headers("image/svg+xml; charset=utf-8", `review-quality-appraisal${scope.suffix}.svg`),
       });
     }
 
@@ -507,8 +512,8 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
     });
     const chartsData = computeSynthesisCharts(targetStudies, paths, taxLinks, extFields, extValues);
     if (format === "synthesis-svg") {
-      return new Response(renderSynthesisSvg(chartsData), {
-        headers: headers("image/svg+xml; charset=utf-8", "review-synthesis-charts.svg"),
+      return new Response(renderSynthesisSvg(chartsData, scope.label), {
+        headers: headers("image/svg+xml; charset=utf-8", `review-synthesis-charts${scope.suffix}.svg`),
       });
     }
 
@@ -523,12 +528,17 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
         namesByStudy.set(link.studyId, arr);
       }
       return new Response(buildVosviewerCsv(targetStudies, namesByStudy), {
-        headers: headers("text/csv; charset=utf-8", "review-vosviewer-scopus.csv"),
+        headers: headers("text/csv; charset=utf-8", `review-vosviewer-scopus${scope.suffix}.csv`),
       });
     }
 
     // markdown or latex
-    const [rqs, criteria, searches, gaps, gapLinks] = await Promise.all([
+    const [objectives, rqs, criteria, searches, gaps, gapLinks] = await Promise.all([
+      db
+        .select({ id: reviewObjectives.id, code: reviewObjectives.code, objective: reviewObjectives.objective })
+        .from(reviewObjectives)
+        .where(eq(reviewObjectives.reviewId, access.review.id))
+        .orderBy(asc(reviewObjectives.position)),
       db
         .select({ id: reviewQuestions.id, code: reviewQuestions.code, question: reviewQuestions.question })
         .from(reviewQuestions)
@@ -584,6 +594,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
       synthesisApproach: access.review.synthesisApproach,
       synthesisRationale: access.review.synthesisRationale,
       draft: access.review.manuscriptDraft,
+      objectives,
       rqs,
       criteria: criteria.map((c) => ({ kind: c.kind, code: c.code, description: c.description })),
       searches: searches
@@ -724,7 +735,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
     const binary = (data: Uint8Array, type: string, file: string) =>
       new Response(new Uint8Array(data), { headers: headers(type, file) });
     if (format === "xlsx")
-      return binary(workbook(sheets), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "evidence.xlsx");
+      return binary(workbook(sheets), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", `evidence${scope.suffix}.xlsx`);
     if (format === "json") {
       // Intentionally omit individual ballots, private observations and file storage paths.
       const [venues, changes, history, records, logs, definitions, fullGaps, links, qualityCriteria] = await Promise.all([
@@ -773,15 +784,19 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
         { headers: headers("application/json", "review.json") },
       );
     }
-    const publication = { ...bundle, tables };
+    const publication = {
+      ...bundle,
+      title: scope.suffix ? `${scope.label} — ${bundle.title}` : bundle.title,
+      tables,
+    };
     const md = renderReviewMarkdown(publication);
     if (format === "markdown")
-      return new Response(md, { headers: headers("text/markdown; charset=utf-8", "review-manuscript.md") });
+      return new Response(md, { headers: headers("text/markdown; charset=utf-8", `review-manuscript${scope.suffix}.md`) });
     if (format === "docx")
       return binary(
         wordDocument(md),
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "manuscript.docx",
+        `manuscript${scope.suffix}.docx`,
       );
     const latex = renderReviewLatex(publication, params.get("publisher"), prefix + "-review-studies");
     if (format === "bundle")
@@ -793,14 +808,14 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
           [prefix + "-review-studies.bib"]: toBibtexFile(targetStudies),
           "evidence.xlsx": workbook(sheets),
           "prisma.svg": renderPrismaSvg(prisma),
-          "quality.svg": renderQualitySvg(qualitySummary),
-          "synthesis.svg": renderSynthesisSvg(chartsData),
+          "quality.svg": renderQualitySvg(qualitySummary, scope.label),
+          "synthesis.svg": renderSynthesisSvg(chartsData, scope.label),
           ...Object.fromEntries(Object.entries(sheets).map(([name, rows]) => [name + ".csv", csv(rows)])),
         }),
         "application/zip",
-        "submission.zip",
+        `submission${scope.suffix}.zip`,
       );
-    return new Response(latex, { headers: headers("application/x-tex; charset=utf-8", "review-manuscript.tex") });
+    return new Response(latex, { headers: headers("application/x-tex; charset=utf-8", `review-manuscript${scope.suffix}.tex`) });
   }
 
   if (format !== "bib" && format !== "ris") {

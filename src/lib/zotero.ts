@@ -35,17 +35,25 @@ export async function storageScope(owner: string, groupId: string | null) {
 export async function connector(req: Request) {
   const token = req.headers.get("authorization")?.match(/^Bearer (rh_[\w-]{43})$/)?.[1];
   if (!token) return null;
+  const row = await zoteroIdentity(token);
+  if (!row || row.scope === DAV_SCOPE) return null;
+  const groupId = row.scope || null;
+  const access = await storageScope(row.user.id, groupId);
+  return access?.canAdd ? { owner: row.user.id, groupId, path: access.path } : null;
+}
+
+export const DAV_SCOPE = "@personal-webdav";
+
+export async function zoteroIdentity(token: string) {
   const [row] = await db
     .select({ user: users, scope: zoteroKeys.scope })
     .from(zoteroKeys)
     .innerJoin(users, and(eq(users.id, zoteroKeys.owner), eq(users.sessionVersion, zoteroKeys.sessionVersion)))
     .where(and(eq(zoteroKeys.digest, sha256(token)), gt(zoteroKeys.expires, new Date())));
   if (!row) return null;
-  const { user, scope } = row;
+  const { user } = row;
   if (user.disabled || user.mustChangePassword || (!user.emailVerifiedAt && emailEnabled())) return null;
   if (!user.totpEnabledAt && admin2faRequired() && (user.isSuperAdmin || (await hasAnyActiveTenantAdminRole(user.id))))
     return null;
-  const groupId = scope || null;
-  const access = await storageScope(user.id, groupId);
-  return access?.canAdd ? { owner: user.id, groupId, path: access.path } : null;
+  return row;
 }

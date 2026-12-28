@@ -652,3 +652,14 @@ export function renderPrismaSvg(counts: PrismaCounts): string {
   <text x="460" y="610" text-anchor="middle" font-family="system-ui, sans-serif" font-size="10.5" fill="#64748b">Excluded from formal counts: exploratory pool (n = ${counts.exploratoryCount}), background-only (n = ${counts.backgroundOnlyCount}), pending screening (n = ${counts.pendingTACount + counts.pendingFTCount})${otherTaNote}</text>
 </svg>`;
 }
+
+export function screeningConflict(
+  votes: { reviewerId: string; vote: VoteChoice; criterionId: string | null; reason: string | null }[],
+  stage: "title_abstract" | "full_text",
+) {
+  const { status } = evaluateDualBlindStage(votes);
+  if (status === "conflict") return "decision";
+  if (stage === "full_text" && status === "agreed_exclude" &&
+      new Set(votes.map(v => v.criterionId || v.reason?.toLowerCase())).size > 1) return "reason";
+  return null;
+}

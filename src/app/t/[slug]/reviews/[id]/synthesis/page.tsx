@@ -24,11 +24,12 @@ import {
   venues,
 } from "@/db/schema";
 import { formatExtractionCell } from "@/lib/extraction-templates";
-import { resolveReviewFeatures } from "@/lib/review-templates";
+import { nextSequenceCode, resolveReviewFeatures } from "@/lib/review-templates";
 import {
   checkComparisonComparability,
   computeSynthesisCharts,
   summarizeQualityAssessments,
+  synthesisScope,
   type QualityJudgment,
 } from "@/lib/review-synthesis";
 import { getTenantReviewAccess } from "@/lib/reviews";
@@ -90,6 +91,8 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
         rqIds: reviewStudies.rqIds,
         pool: reviewStudies.pool,
         finalDecision: reviewStudies.finalDecision,
+        screeningStage: reviewStudies.screeningStage,
+        fullTextStatus: reviewStudies.fullTextStatus,
         title: libraryReferences.title,
         authors: libraryReferences.authors,
         year: libraryReferences.year,
@@ -143,6 +146,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
       : Promise.resolve([]),
   ]);
 
+  const scope = synthesisScope(scopeParam === "all", allStudies);
   const includedStudies = allStudies.filter((s) => s.pool === "formal" && s.finalDecision === "included");
   const [questions, outcomes, ratings, tenantVenues] = await Promise.all([
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)),
@@ -282,6 +286,15 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
           </div>
         </div>
 
+        {scope.suffix && (
+          <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+            <strong>{scope.label}.</strong>{" "}
+            {scopeParam === "all"
+              ? "This preview includes all records, even exploratory, pending, and excluded papers."
+              : "Screening is incomplete. These results may change as more papers are assessed."}
+          </p>
+        )}
+
         {studies.length === 0 && activeView !== "taxonomy" && (
           <EmptyState>
             No included studies yet. Finalize formal screening on{" "}
@@ -320,7 +333,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                     download
                     className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
-                    Download Quality SVG
+                    Download Quality SVG{scope.suffix && ` · ${scope.label}`}
                   </a>
                 </div>
               </div>
@@ -355,7 +368,13 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                 </ul>
               )}
 
-              {canContribute && <AddQualityCriterionForm tenantSlug={ctx.tenant.slug} reviewId={review.id} />}
+              {canContribute && (
+                <AddQualityCriterionForm
+                  tenantSlug={ctx.tenant.slug}
+                  reviewId={review.id}
+                  nextCode={nextSequenceCode("QA", criteria)}
+                />
+              )}
             </Card>
 
             {qualitySummary.length > 0 && studies.length > 0 && (
@@ -822,14 +841,14 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                 download
                 className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
-                Download Synthesis SVG
+                Download Synthesis SVG{scope.suffix && ` · ${scope.label}`}
               </a>
               <a
                 href={`/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=vosviewer-csv${scopeParam === "all" ? "&scope=all" : ""}`}
                 download
                 className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
-                Export VOSviewer CSV
+                Export VOSviewer CSV{scope.suffix && ` · ${scope.label}`}
               </a>
             </div>
 

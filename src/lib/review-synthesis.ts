@@ -270,7 +270,23 @@ export function summarizeQualityAssessments(
   });
 }
 
-export function renderQualitySvg(summary: QualitySummaryRow[]): string {
+export function synthesisScope(
+  all: boolean,
+  studies: readonly { pool: string; finalDecision: string; screeningStage: string; fullTextStatus: string }[],
+) {
+  if (all) return { label: "Draft · All records", suffix: "-draft-all-records" };
+  // Match the PRISMA queues. Unretrieved full texts have a separate reporting category.
+  const pending = studies.some(
+    (s) => s.pool === "formal" && s.finalDecision === "pending" &&
+      (s.screeningStage === "title_abstract" || s.fullTextStatus !== "not_retrieved"),
+  );
+  if (pending) {
+    return { label: "Draft · Included so far", suffix: "-draft-included-so-far" };
+  }
+  return { label: "Included studies", suffix: "" };
+}
+
+export function renderQualitySvg(summary: QualitySummaryRow[], scope = ""): string {
   const width = 760;
   const barX = 110;
   const barW = 500;
@@ -334,7 +350,7 @@ export function renderQualitySvg(summary: QualitySummaryRow[]): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" font-family="ui-sans-serif, system-ui, sans-serif">
   <rect width="${width}" height="${height}" fill="#ffffff" />
-  <text x="16" y="28" font-size="15" font-weight="700" fill="#0f172a">Study Quality Appraisal Summary (§25)</text>
+  <text x="16" y="28" font-size="15" font-weight="700" fill="#0f172a">Study Quality Appraisal Summary (§25)${scope ? " — " + escapeXml(scope) : ""}</text>
   <text x="16" y="44" font-size="11" fill="#64748b">Distribution of criterion judgments across assessed studies</text>
   ${rowsSvg}
   ${legend}
@@ -466,7 +482,7 @@ export function computeSynthesisCharts(
   return { totalStudies: studies.length, byYear, byTaxonomy, completeness };
 }
 
-export function renderSynthesisSvg(data: SynthesisChartsData): string {
+export function renderSynthesisSvg(data: SynthesisChartsData, scope = ""): string {
   const width = 760;
   const height = Math.max(280, 120 + Math.max(data.byYear.length, data.byTaxonomy.length, 3) * 28);
   const maxYear = Math.max(1, ...data.byYear.map((y) => y.count));
@@ -496,7 +512,7 @@ export function renderSynthesisSvg(data: SynthesisChartsData): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" font-family="ui-sans-serif, system-ui, sans-serif">
   <rect width="${width}" height="${height}" fill="#ffffff" />
-  <text x="20" y="28" font-size="15" font-weight="700" fill="#0f172a">Synthesis Overview (n=${data.totalStudies})</text>
+  <text x="20" y="28" font-size="15" font-weight="700" fill="#0f172a">Synthesis Overview (n=${data.totalStudies})${scope ? " — " + escapeXml(scope) : ""}</text>
   <text x="20" y="58" font-size="12" font-weight="600" fill="#1e293b">Studies by Year</text>
   <text x="380" y="58" font-size="12" font-weight="600" fill="#1e293b">Studies by Taxonomy Category</text>
   ${yearBars}
@@ -557,6 +573,7 @@ export type ManuscriptExportBundle = {
   synthesisRationale: string | null;
   tables?: Record<string, unknown[][]>;
   draft: Partial<Record<ManuscriptSectionKey, string>>;
+  objectives?: { code: string; objective: string }[];
   rqs: { code: string; question: string }[];
   criteria: { kind: string; code: string; description: string }[];
   searches: { databaseName: string; queryString: string; recordsRetrieved: number; duplicatesRemoved: number }[];
@@ -629,6 +646,11 @@ export function renderReviewMarkdown(b: ManuscriptExportBundle): string {
       if (!content) {
         lines.push(`**Topic:** ${b.topic}`);
         if (b.objective) lines.push("", `**Objective:** ${b.objective}`);
+        lines.push("");
+      }
+      if (b.objectives && b.objectives.length > 0) {
+        lines.push("### Research Objectives", "");
+        for (const ro of b.objectives) lines.push(`- **${ro.code}:** ${ro.objective}`);
         lines.push("");
       }
       if (b.rqs.length > 0) {
@@ -756,6 +778,11 @@ export function renderReviewLatex(
 
   parts.push("\\section{Introduction}");
   parts.push(ep(b.draft.introduction?.trim() || b.objective || b.topic));
+  if (b.objectives && b.objectives.length > 0) {
+    parts.push("\\begin{itemize}");
+    for (const ro of b.objectives) parts.push(`  \\item \\textbf{${e(ro.code)}:} ${e(ro.objective)}`);
+    parts.push("\\end{itemize}");
+  }
   if (b.rqs.length > 0) {
     parts.push("\\begin{itemize}");
     for (const rq of b.rqs) parts.push(`  \\item \\textbf{${e(rq.code)}:} ${e(rq.question)}`);

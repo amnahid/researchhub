@@ -1,19 +1,21 @@
 "use client";
 
-import { startTransition, useActionState, type ReactNode } from "react";
+import { useDraftAction, DraftStatus } from "../draft";
+import { startTransition, type ReactNode } from "react";
 import { useToast } from "@/components/toast";
 import { editRecord } from "./actions";
 
 // Dispatch without a native form reset so a validation error never discards a draft.
 // The parent remounts only when the saved row or its position changes.
-export function EditForm({ children }: { children: ReactNode }) {
+export function EditForm({ name, children }: { name: string; children: ReactNode }) {
   const toast = useToast();
-  const [error, submit, pending] = useActionState(async (_previous: string, data: FormData) => {
+  const [state, submit, pending] = useDraftAction(name, async (_, data) => {
     const result = await editRecord(data);
-    if (result.message) return result.message;
+    if (result.message) return result;
     toast.success("Changes saved");
-    return "";
-  }, "");
+    return { success: "Changes saved" };
+  }, undefined);
+  const error = state?.message;
   return (
     <form
       className="mt-4"
@@ -24,6 +26,7 @@ export function EditForm({ children }: { children: ReactNode }) {
         startTransition(() => submit(data));
       }}
     >
+      <DraftStatus name={name} />
       <fieldset disabled={pending} className="min-w-0">
         {children}
       </fieldset>

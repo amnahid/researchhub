@@ -1,6 +1,8 @@
 "use client";
 
-import { useActionState, useState } from "react";
+import { useDraftAction, DraftStatus } from "../draft";
+
+import { useState } from "react";
 import {
   QUALITY_JUDGMENT_LABELS,
   SYNTHESIS_APPROACH_META,
@@ -20,13 +22,15 @@ import {
 export function AddQualityCriterionForm({
   tenantSlug,
   reviewId,
+  nextCode,
 }: {
   tenantSlug: string;
   reviewId: string;
+  nextCode: string;
 }) {
   const toast = useToast();
   const [formKey, setFormKey] = useState(0);
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`quality-criterion`,
     async (prev: Parameters<typeof addQualityCriterion>[0], fd: FormData) => {
       const res = await addQualityCriterion(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -41,24 +45,18 @@ export function AddQualityCriterionForm({
 
   return (
     <form key={formKey} action={formAction} className="space-y-3 border-t border-slate-200 pt-4">
+      <DraftStatus name={`quality-criterion`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
-      <h3 className="text-xs font-semibold tracking-wide text-slate-500 uppercase">Add custom quality criterion</h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-xs font-semibold tracking-wide text-slate-500 uppercase">Add custom quality criterion</h3>
+        <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+          Auto-coded as
+          <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-semibold text-indigo-700">{nextCode}</span>
+        </span>
+      </div>
       <FormMessage error={state?.message} />
-      <div className="grid gap-3 sm:grid-cols-6">
-        <div className="sm:col-span-1">
-          <label htmlFor="qa-code" className="block text-xs font-medium text-slate-700">
-            Code
-          </label>
-          <input
-            id="qa-code"
-            type="text"
-            name="code"
-            required
-            placeholder="QA9"
-            className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
-          />
-        </div>
+      <div className="grid gap-3 sm:grid-cols-5">
         <div className="sm:col-span-3">
           <label htmlFor="qa-question" className="block text-xs font-medium text-slate-700">
             Question
@@ -85,7 +83,23 @@ export function AddQualityCriterionForm({
           />
         </div>
       </div>
-      <div className="flex justify-end">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <details open={Boolean(state?.errors?.code?.length)} className="text-xs text-slate-500">
+          <summary className="cursor-pointer select-none hover:text-slate-700">Custom code (optional)</summary>
+          <div className="mt-2 w-40">
+            <label htmlFor="qa-code" className="block text-xs font-medium text-slate-700">
+              Code
+            </label>
+            <input
+              id="qa-code"
+              type="text"
+              name="code"
+              placeholder={nextCode}
+              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
+            />
+            <p className="mt-1 text-[11px] text-slate-500">Leave blank for {nextCode}</p>
+          </div>
+        </details>
         <Button type="submit" variant="secondary" disabled={pending}>
           {pending ? "Adding..." : "Add criterion"}
         </Button>
@@ -110,7 +124,7 @@ export function StudyQualityForm({
   existingMap: Record<string, { judgment: QualityJudgment; note: string | null }>;
 }) {
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`quality:${studyId}`,
     async (prev: Parameters<typeof saveStudyQualityBatch>[0], fd: FormData) => {
       const res = await saveStudyQualityBatch(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -122,6 +136,7 @@ export function StudyQualityForm({
 
   return (
     <form action={formAction} className="mt-3 space-y-2.5">
+      <DraftStatus name={`quality:${studyId}`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="studyId" value={studyId} />
@@ -191,7 +206,7 @@ export function AddTaxonomyNodeForm({
 }) {
   const toast = useToast();
   const [formKey, setFormKey] = useState(0);
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`taxonomy`,
     async (prev: Parameters<typeof createTaxonomyNode>[0], fd: FormData) => {
       const res = await createTaxonomyNode(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -206,6 +221,7 @@ export function AddTaxonomyNodeForm({
 
   return (
     <form key={formKey} action={formAction} className="space-y-3">
+      <DraftStatus name={`taxonomy`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <FormMessage error={state?.message} />
@@ -279,7 +295,7 @@ export function StudyTaxonomyForm({
   assignedNodeIds: string[];
 }) {
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`taxonomy:${studyId}`,
     async (prev: Parameters<typeof saveStudyTaxonomy>[0], fd: FormData) => {
       const res = await saveStudyTaxonomy(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -292,6 +308,7 @@ export function StudyTaxonomyForm({
 
   return (
     <form action={formAction} className="mt-2 flex flex-wrap items-center gap-3">
+      <DraftStatus name={`taxonomy:${studyId}`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="studyId" value={studyId} />
@@ -328,7 +345,7 @@ export function SynthesisApproachForm({
   rationale: string | null;
 }) {
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`approach`,
     async (prev: Parameters<typeof saveSynthesisApproach>[0], fd: FormData) => {
       const res = await saveSynthesisApproach(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -340,6 +357,7 @@ export function SynthesisApproachForm({
 
   return (
     <form action={formAction} className="space-y-3">
+      <DraftStatus name={`approach`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <FormMessage error={state?.message} />

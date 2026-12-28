@@ -24,8 +24,7 @@ test.describe("Systematic literature reviews (Phase 4)", () => {
     await expect(page.getByText("Quality appraisal rubric (8 criteria)")).toBeVisible();
     await expect(page.getByRole("img", { name: /Quality appraisal chart across 1 stud/ })).toBeVisible();
 
-    // Add custom criterion QA9
-    await page.locator("#qa-code").fill("QA9");
+    // Add custom criterion — code auto-assigned as QA9 without manual typing
     await page.locator("#qa-question").fill("Is real-UAV onboard power measured?");
     await page.getByRole("button", { name: "Add criterion" }).click();
     await expect(page.getByText("Added quality criterion QA9")).toBeVisible();

@@ -56,12 +56,27 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
     await page.getByRole("button", { name: "Save topic assessment" }).click();
     await expect(page.getByText("Topic assessment saved")).toBeVisible();
 
-    // Add a research question
+    // Add auto-coded research objectives (RO1, RO2)
+    await page
+      .getByRole("textbox", { name: "Research objective" })
+      .fill("Catalog lightweight anomaly detection architectures for edge sensors.");
+    await page.getByRole("button", { name: "Add research objective" }).click();
+    await expect(page.getByText("Catalog lightweight anomaly detection architectures for edge sensors.")).toBeVisible();
+    await expect(page.getByLabel("Research objectives").getByText("RO1")).toBeVisible();
+
+    await page
+      .getByRole("textbox", { name: "Research objective" })
+      .fill("Synthesize accuracy versus power trade-offs on real deployments.");
+    await page.getByRole("button", { name: "Add research objective" }).click();
+    await expect(page.getByLabel("Research objectives").getByText("RO2")).toBeVisible();
+
+    // Add a research question (auto-coded as RQ1)
     await page
       .getByRole("textbox", { name: "Research question" })
       .fill("Which lightweight anomaly detectors run on microcontrollers?");
     await page.getByRole("button", { name: "Add research question" }).click();
     await expect(page.getByText("Which lightweight anomaly detectors run on microcontrollers?")).toBeVisible();
+    await expect(page.getByLabel("Research questions").getByText("RQ1")).toBeVisible();
 
     // Toggle a preliminary checklist item
     await page.getByRole("button", { name: /Check: Find 5 foundational or influential papers/ }).click();
@@ -74,8 +89,10 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
     );
     await expect(page.getByRole("button", { name: /Uncheck: Find 5 foundational or influential papers/ })).toBeVisible();
 
-    // Navigate to Protocol & Criteria and add IC1 & EC1
+    // Navigate to Protocol & Criteria and verify RO1/RO2 + add IC1 & EC1
     await page.goto(`${reviewUrl}/protocol`);
+    await expect(page.getByText("RO1:")).toBeVisible();
+    await expect(page.getByText("RO2:")).toBeVisible();
     await page.getByLabel("Inclusion criterion").fill("Evaluates anomaly detection on IoT or edge devices.");
     await page.getByRole("button", { name: "Add IC" }).click();
     await expect(page.getByText("Evaluates anomaly detection on IoT or edge devices.")).toBeVisible();

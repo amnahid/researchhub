@@ -38,6 +38,9 @@ import {
 } from "@/lib/pipeline";
 import { rateLimit } from "@/lib/rate-limit";
 import { parseDateInput } from "@/lib/dates";
+import { researchDestination } from "@/lib/drive-policy";
+import { claimDriveFile, registeredDriveFile } from "@/lib/research-drive";
+import { isResearchDriveKey, MAX_RESEARCH_UPLOAD } from "@/lib/storage-drive-key";
 import { deleteFile, inspectFile, removeFolder, saveFile } from "@/lib/storage";
 import { MAX_PDF_BYTES, safeFileName, tenantUploadPrefix } from "@/lib/uploads";
 import {
@@ -339,8 +342,8 @@ async function addVersionRow(
   ctx: TenantContext,
   submission: { id: string; title: string; groupId: string; projectId: string | null },
   supervisorId: string,
-  file: { key: (version: number) => Promise<string>; fileName: string; note: string },
-): Promise<{ version: number; approvalCleared: boolean }> {
+  file: { key: (version: number) => Promise<string>; fileName: string; note: string; connectionId?: string },
+): Promise<{ version: number; approvalCleared: boolean } | null> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const [last] = await db
       .select({ v: max(manuscriptVersions.version) })
@@ -350,6 +353,11 @@ async function addVersionRow(
     const key = await file.key(version);
     try {
       return await db.transaction(async (tx) => {
+        if (file.connectionId) {
+          const destination = await researchDestination(ctx.user.id, ctx.tenant.id, submission.groupId, tx);
+          if (destination.type !== "drive" || destination.connection.id !== file.connectionId ||
+              !(await claimDriveFile(tx, key, ctx.user.id, file.connectionId))) return null;
+        }
         await tx.insert(manuscriptVersions).values({
           submissionId: submission.id,
           version,
@@ -426,6 +434,9 @@ export async function uploadVersion(_prev: FormState, formData: FormData): Promi
   const { ctx, submission, group } = await loadUploadTarget(formData);
   if (submission.status === "published") return { message: "This paper is published; no more versions can be added." };
 
+  const destination = await researchDestination(ctx.user.id, ctx.tenant.id, submission.groupId);
+  if (destination.type !== "legacy") return { message: "Reload to upload using Google Drive." };
+
   const note = NoteSchema.safeParse(formData.get("note") ?? "");
   const file = formData.get("file");
   const values = { note: String(formData.get("note") ?? "") };
@@ -452,7 +463,7 @@ export async function uploadVersion(_prev: FormState, formData: FormData): Promi
   });
 
   refresh(ctx.basePath, submission.id);
-  return { success: uploadedMessage(added) };
+  return added ? { success: uploadedMessage(added) } : { message: "The upload was already registered or storage settings changed." };
 }
 
 export async function registerUploadedVersion(_prev: FormState, formData: FormData): Promise<FormState> {
@@ -468,8 +479,17 @@ export async function registerUploadedVersion(_prev: FormState, formData: FormDa
     .where(eq(manuscriptVersions.filePath, pathname));
   if (already) return { message: "This file was already added." };
 
+  const destination = await researchDestination(ctx.user.id, ctx.tenant.id, submission.groupId);
+  if (destination.type === "unavailable") return { message: destination.message };
+  const isDrive = isResearchDriveKey(pathname);
+  const connectionId = destination.type === "drive" ? destination.connection.id : undefined;
+  if (isDrive !== !!connectionId) return { message: "Storage settings changed. Reload before uploading." };
+  if (connectionId && !(await registeredDriveFile(pathname, ctx.user.id, connectionId))) {
+    return { message: "This Drive upload is unavailable." };
+  }
+
   const fail = async (message: string) => {
-    await deleteFile(pathname);
+    if (!isDrive) await deleteFile(pathname);
     return { message, values };
   };
 
@@ -484,17 +504,18 @@ export async function registerUploadedVersion(_prev: FormState, formData: FormDa
 
   const info = await inspectFile(pathname, 4);
   if (!info) return { message: "The upload didn't arrive. Please try again.", values };
-  if (info.size > MAX_PDF_BYTES) return fail("The file is bigger than 20 MB.");
+  if (info.size > (isDrive ? MAX_RESEARCH_UPLOAD : MAX_PDF_BYTES)) return fail("The file exceeds the upload limit.");
   if (new TextDecoder().decode(info.firstBytes) !== "%PDF") return fail("Only PDF files can be uploaded.");
 
   const added = await addVersionRow(ctx, submission, group.supervisorId, {
     fileName: fileName.data,
     note: note.data,
     key: async () => pathname,
+    connectionId,
   });
 
   refresh(ctx.basePath, submission.id);
-  return { success: uploadedMessage(added) };
+  return added ? { success: uploadedMessage(added) } : { message: "The upload was already registered or storage settings changed." };
 }
 
 // ---------------- EDIT / DELETE MANUSCRIPT VERSIONS ----------------

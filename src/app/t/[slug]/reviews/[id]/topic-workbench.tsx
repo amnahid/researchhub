@@ -1,6 +1,8 @@
 "use client";
 
-import { useActionState, useState } from "react";
+import { useDraftAction, DraftStatus } from "./draft";
+
+import { useState } from "react";
 import { useResultToast } from "@/components/toast";
 import { Button, Card, Field, FormMessage, SelectField, TextAreaField } from "@/components/ui";
 import {
@@ -10,10 +12,10 @@ import {
   TITLE_STYLE_LABELS,
 } from "@/lib/review-templates";
 import type { LiteratureReview, ReviewFrameworkData, ReviewTopicEvaluation } from "@/db/schema";
-import { addResearchQuestion, saveScopeAndFramework, saveTopicAssessment } from "./actions";
+import { addResearchObjective, addResearchQuestion, saveScopeAndFramework, saveTopicAssessment } from "./actions";
 
 export function TopicAssessmentForm({ tenantSlug, review }: { tenantSlug: string; review: LiteratureReview }) {
-  const [state, formAction, pending] = useActionState(saveTopicAssessment, undefined);
+  const [state, formAction, pending] = useDraftAction(`topic`, saveTopicAssessment, undefined);
   useResultToast(state, { inlineErrors: true });
   const evalData: ReviewTopicEvaluation = review.topicEvaluation ?? {};
   const v = state?.values;
@@ -21,6 +23,7 @@ export function TopicAssessmentForm({ tenantSlug, review }: { tenantSlug: string
 
   return (
     <form action={formAction} className="space-y-6">
+      <DraftStatus name={`topic`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={review.id} />
       <FormMessage error={state?.message} />
@@ -187,7 +190,7 @@ export function ScopeFrameworkForm({
   areas: string[];
   showTopicCoaching?: boolean;
 }) {
-  const [state, formAction, pending] = useActionState(saveScopeAndFramework, undefined);
+  const [state, formAction, pending] = useDraftAction(`scope`, saveScopeAndFramework, undefined);
   useResultToast(state, { inlineErrors: true });
   const fw: ReviewFrameworkData = review.frameworkData ?? {};
   const v = state?.values;
@@ -197,6 +200,7 @@ export function ScopeFrameworkForm({
 
   return (
     <form action={formAction} className="space-y-4">
+      <DraftStatus name={`scope`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={review.id} />
       <FormMessage error={state?.message} />
@@ -372,6 +376,86 @@ export function ScopeFrameworkForm({
   );
 }
 
+export function AddResearchObjectiveForm({
+  tenantSlug,
+  reviewId,
+  nextCode,
+  isLocked,
+}: {
+  tenantSlug: string;
+  reviewId: string;
+  nextCode: string;
+  isLocked: boolean;
+}) {
+  const [state, formAction, pending] = useDraftAction(`objective`, addResearchObjective, undefined);
+  useResultToast(state, { inlineErrors: true });
+
+  return (
+    <form action={formAction} key={state?.success} className="space-y-3 border-t border-slate-100 pt-4">
+      <DraftStatus name={`objective`} />
+      <input type="hidden" name="tenantSlug" value={tenantSlug} />
+      <input type="hidden" name="reviewId" value={reviewId} />
+      <FormMessage error={state?.message} />
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor="ro-objective" className="block text-sm font-medium text-slate-700">
+            Research objective
+          </label>
+          <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+            Auto-coded as
+            <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-semibold text-indigo-700">{nextCode}</span>
+          </span>
+        </div>
+        <input
+          id="ro-objective"
+          name="objective"
+          required
+          aria-invalid={!!state?.errors?.objective?.length}
+          aria-describedby={state?.errors?.objective?.length ? "ro-objective-error" : undefined}
+          placeholder="To classify existing methods and synthesize their reported trade-offs."
+          defaultValue={state?.values?.objective ?? ""}
+          className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+        />
+        {state?.errors?.objective?.[0] && (
+          <p id="ro-objective-error" className="text-sm text-rose-600">
+            {state.errors.objective[0]}
+          </p>
+        )}
+      </div>
+      {isLocked && (
+        <Field
+          id="ro-changeRationale"
+          label="Amendment rationale (required — protocol is locked)"
+          name="changeRationale"
+          defaultValue={state?.values?.changeRationale ?? ""}
+          required
+          placeholder="Why is this RO being added post-lock?"
+          errors={state?.errors?.changeRationale}
+        />
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Button type="submit" variant="secondary" disabled={pending}>
+          {pending ? "Adding..." : "Add research objective"}
+        </Button>
+        <details open={Boolean(state?.errors?.code?.length || state?.values?.code)} className="text-xs text-slate-500">
+          <summary className="cursor-pointer select-none hover:text-slate-700">Custom code (optional)</summary>
+          <div className="mt-2 w-44">
+            <Field
+              id="ro-code"
+              label="Code"
+              name="code"
+              placeholder={nextCode}
+              defaultValue={state?.values?.code ?? ""}
+              errors={state?.errors?.code}
+              hint={`Leave blank for ${nextCode}`}
+            />
+          </div>
+        </details>
+      </div>
+    </form>
+  );
+}
+
 export function AddResearchQuestionForm({
   tenantSlug,
   reviewId,
@@ -383,32 +467,40 @@ export function AddResearchQuestionForm({
   nextCode: string;
   isLocked: boolean;
 }) {
-  const [state, formAction, pending] = useActionState(addResearchQuestion, undefined);
+  const [state, formAction, pending] = useDraftAction(`question`, addResearchQuestion, undefined);
   useResultToast(state, { inlineErrors: true });
 
   return (
     <form action={formAction} key={state?.success} className="space-y-3 border-t border-slate-100 pt-4">
+      <DraftStatus name={`question`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <FormMessage error={state?.message} />
-      <div className="grid gap-3 sm:grid-cols-4">
-        <Field
-          label="Code"
-          name="code"
-          placeholder={nextCode}
-          defaultValue={state?.values?.code ?? ""}
-          errors={state?.errors?.code}
-        />
-        <div className="sm:col-span-3">
-          <Field
-            label="Research question"
-            name="question"
-            required
-            placeholder="What approaches are used and how are their trade-offs evaluated?"
-            defaultValue={state?.values?.question ?? ""}
-            errors={state?.errors?.question}
-          />
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor="rq-question" className="block text-sm font-medium text-slate-700">
+            Research question
+          </label>
+          <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+            Auto-coded as
+            <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-semibold text-indigo-700">{nextCode}</span>
+          </span>
         </div>
+        <input
+          id="rq-question"
+          name="question"
+          required
+          aria-invalid={!!state?.errors?.question?.length}
+          aria-describedby={state?.errors?.question?.length ? "rq-question-error" : undefined}
+          placeholder="What approaches are used and how are their trade-offs evaluated?"
+          defaultValue={state?.values?.question ?? ""}
+          className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+        />
+        {state?.errors?.question?.[0] && (
+          <p id="rq-question-error" className="text-sm text-rose-600">
+            {state.errors.question[0]}
+          </p>
+        )}
       </div>
       {isLocked && (
         <Field
@@ -420,9 +512,24 @@ export function AddResearchQuestionForm({
           errors={state?.errors?.changeRationale}
         />
       )}
-      <Button type="submit" variant="secondary" disabled={pending}>
-        {pending ? "Adding..." : "Add research question"}
-      </Button>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Button type="submit" variant="secondary" disabled={pending}>
+          {pending ? "Adding..." : "Add research question"}
+        </Button>
+        <details open={Boolean(state?.errors?.code?.length || state?.values?.code)} className="text-xs text-slate-500">
+          <summary className="cursor-pointer select-none hover:text-slate-700">Custom code (optional)</summary>
+          <div className="mt-2 w-44">
+            <Field
+              label="Code"
+              name="code"
+              placeholder={nextCode}
+              defaultValue={state?.values?.code ?? ""}
+              errors={state?.errors?.code}
+              hint={`Leave blank for ${nextCode}`}
+            />
+          </div>
+        </details>
+      </div>
     </form>
   );
 }

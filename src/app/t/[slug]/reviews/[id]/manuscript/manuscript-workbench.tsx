@@ -1,6 +1,8 @@
 "use client";
 
-import { startTransition, useEffect, useActionState, useState } from "react";
+import { useDraftAction, DraftStatus } from "../draft";
+
+import { startTransition, useEffect, useState } from "react";
 import { MANUSCRIPT_SECTIONS, TARGET_VENUE_STATUS_LABELS, VENUE_REVIEW_POLICY_LABELS } from "@/lib/review-synthesis";
 import { useToast } from "@/components/toast";
 import { Button, FormMessage } from "@/components/ui";
@@ -20,7 +22,7 @@ export function PromoteReviewForm({
   includedCount: number;
 }) {
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`venue-link`,
     async (prev: Parameters<typeof promoteReviewToSubmission>[0], fd: FormData) => {
       const res = await promoteReviewToSubmission(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -32,6 +34,7 @@ export function PromoteReviewForm({
 
   return (
     <form action={formAction} className="space-y-3 rounded-md border border-indigo-200 bg-indigo-50/50 p-3">
+      <DraftStatus name={`venue-link`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <FormMessage error={state?.message} />
@@ -83,7 +86,7 @@ export function AddTargetVenueForm({
   const prefix = target ? target.id + "-" : "";
   const toast = useToast();
   const [formKey, setFormKey] = useState(0);
-  const [state, formAction, pending] = useActionState(async (prev: Parameters<typeof addTargetVenue>[0], fd: FormData) => {
+  const [state, formAction, pending] = useDraftAction(`venue:${target?.id ?? "new"}`, async (prev: Parameters<typeof addTargetVenue>[0], fd: FormData) => {
     const res = await addTargetVenue(prev, fd);
     if (res?.message) toast.error(res.message);
     else if (res?.success) {
@@ -103,6 +106,7 @@ export function AddTargetVenueForm({
       }}
       className="space-y-3 border-t border-slate-200 pt-4"
     >
+      <DraftStatus name={`venue:${target?.id ?? "new"}`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="targetId" value={target?.id ?? ""} />
@@ -328,7 +332,7 @@ export function ManuscriptDraftForm({
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty]);
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`manuscript`,
     async (prev: Parameters<typeof saveManuscriptDraft>[0], fd: FormData) => {
       const res = await saveManuscriptDraft(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -344,6 +348,7 @@ export function ManuscriptDraftForm({
 
   return (
     <form action={formAction} className="space-y-4">
+      <DraftStatus name={`manuscript`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="version" value={baseVersion} />

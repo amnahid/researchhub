@@ -1,3 +1,4 @@
+import { storagePolicyContext } from "@/lib/drive-policy";
 // =============================================================
 // 3-SHEET PAPER TRACKER & PROGRESSIVE 4-PASS READING
 // (/t/[slug]/reviews/[id]/studies)
@@ -415,6 +416,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
           <div className="space-y-4">
             <StudyFourPassReader
               key={selectedStudy.id}
+              driveUpload={!!(await storagePolicyContext(ctx.tenant.id, review.groupId, ctx.user.id)).workspace}
               tenantSlug={ctx.tenant.slug}
               reviewId={review.id}
               currentUserId={ctx.user.id}

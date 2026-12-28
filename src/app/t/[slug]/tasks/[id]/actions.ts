@@ -23,6 +23,9 @@ import { randomToken } from "@/lib/crypto";
 import type { FormState } from "@/lib/form-state";
 import { rateLimit } from "@/lib/rate-limit";
 import { denyAccess, logSecurityEvent } from "@/lib/security-log";
+import { researchDestination } from "@/lib/drive-policy";
+import { claimDriveFile, registeredDriveFile } from "@/lib/research-drive";
+import { isResearchDriveKey, MAX_RESEARCH_UPLOAD } from "@/lib/storage-drive-key";
 import { deleteFile, inspectFile, saveFile } from "@/lib/storage";
 import { loadTenantTaskAccess } from "@/lib/tasks";
 
@@ -174,11 +177,16 @@ async function attachTarget(formData: FormData) {
 async function recordAttachment(
   ctx: { tenant: { id: string }; basePath: string; user: { id: string } },
   loaded: NonNullable<Awaited<ReturnType<typeof loadTenantTaskAccess>>>,
-  file: { name: string; path: string; mime: string; size: number },
+  file: { name: string; path: string; mime: string; size: number; connectionId?: string },
 ): Promise<FormState> {
   const saved = await db.transaction(async (tx) => {
     const [n] = await tx.select({ n: count() }).from(taskAttachments).where(eq(taskAttachments.taskId, loaded.task.id));
-    if (n.n >= MAX_ATTACHMENTS_PER_TASK) return false;
+    if (n.n >= MAX_ATTACHMENTS_PER_TASK) return "limit";
+    if (file.connectionId) {
+      const destination = await researchDestination(ctx.user.id, ctx.tenant.id, loaded.project.groupId, tx);
+      if (destination.type !== "drive" || destination.connection.id !== file.connectionId ||
+          !(await claimDriveFile(tx, file.path, ctx.user.id, file.connectionId))) return "stale";
+    }
     await tx.insert(taskAttachments).values({
       taskId: loaded.task.id,
       fileName: file.name,
@@ -201,8 +209,9 @@ async function recordAttachment(
     );
     return true;
   });
-  if (!saved) {
-    await deleteFile(file.path);
+  if (saved === "stale") return { message: "The upload is already attached or storage settings changed." };
+  if (saved === "limit") {
+    if (!file.connectionId) await deleteFile(file.path);
     return { message: `A task can have at most ${MAX_ATTACHMENTS_PER_TASK} files.` };
   }
   refresh(ctx.basePath, loaded.task.id, loaded.task.projectId);
@@ -215,6 +224,8 @@ export async function uploadAttachment(_prev: FormState, formData: FormData): Pr
   const { ctx, loaded } = await attachTarget(formData);
   if (!loaded?.canView) return { message: "That task doesn't exist." };
   if (!loaded.canAttach) return denyAccess(ctx.user, "attach file to task", ctx.tenant.id);
+  const destination = await researchDestination(ctx.user.id, ctx.tenant.id, loaded.project.groupId);
+  if (destination.type !== "legacy") return { message: "Reload to upload using Google Drive." };
   const file = formData.get("file");
   if (!(file instanceof File) || file.size === 0) return { errors: { file: ["Choose a file"] } };
   if (file.size > MAX_ATTACHMENT_BYTES) return { errors: { file: ["The file is bigger than 20 MB"] } };
@@ -241,27 +252,32 @@ export async function registerAttachment(_prev: FormState, formData: FormData): 
   }
   const [already] = await db.select({ id: taskAttachments.id }).from(taskAttachments).where(eq(taskAttachments.filePath, pathname));
   if (already) return { message: "This file was already added." };
+  if (!loaded.canAttach) return denyAccess(ctx.user, "attach file to task", ctx.tenant.id);
+  const destination = await researchDestination(ctx.user.id, ctx.tenant.id, loaded.project.groupId);
+  if (destination.type === "unavailable") return { message: destination.message };
+  const isDrive = isResearchDriveKey(pathname);
+  const connectionId = destination.type === "drive" ? destination.connection.id : undefined;
+  if (isDrive !== !!connectionId) return { message: "Storage settings changed. Reload before uploading." };
+  if (connectionId && !(await registeredDriveFile(pathname, ctx.user.id, connectionId))) {
+    return { message: "This Drive upload is unavailable." };
+  }
   const fail = async (message: string) => {
-    await deleteFile(pathname);
+    if (!isDrive) await deleteFile(pathname);
     return { message };
   };
-  if (!loaded.canAttach) {
-    await deleteFile(pathname);
-    return denyAccess(ctx.user, "attach file to task", ctx.tenant.id);
-  }
   const name = FileName.safeParse(formData.get("fileName") ?? "");
   if (!name.success) return fail("The file needs a name.");
   const limit = await rateLimit("upload", `attach:${ctx.user.id}`, ctx.user.id, { tenantId: ctx.tenant.id });
   if (!limit.ok) return fail(limit.message);
   const info = await inspectFile(pathname, TEXT_CHECK_BYTES);
   if (!info) return { message: "The upload didn't arrive. Please try again." };
-  if (info.size > MAX_ATTACHMENT_BYTES) return fail("The file is bigger than 20 MB.");
+  if (info.size > (isDrive ? MAX_RESEARCH_UPLOAD : MAX_ATTACHMENT_BYTES)) return fail("The file exceeds the upload limit.");
   const kind = detectAttachment(name.data, info.firstBytes, info.size <= TEXT_CHECK_BYTES);
   if ("error" in kind) return fail(kind.error);
   if (!pathname.toLowerCase().endsWith(`.${kind.ext}`)) {
     return fail("The file name doesn't match its type.");
   }
-  return recordAttachment(ctx, loaded, { name: name.data, path: pathname, mime: kind.mime, size: info.size });
+  return recordAttachment(ctx, loaded, { name: name.data, path: pathname, mime: kind.mime, size: info.size, connectionId });
 }
 
 export async function deleteAttachment(formData: FormData): Promise<FormState> {

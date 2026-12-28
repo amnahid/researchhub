@@ -1,3 +1,4 @@
+import { storagePolicyContext } from "@/lib/drive-policy";
 // =============================================================
 // ONE TASK — full details, status buttons, inline editing,
 // checklist, file attachments, comments, full edit form, and delete.
@@ -161,6 +162,7 @@ export default async function TaskPage(props: PageProps<"/t/[slug]/tasks/[id]">)
                 tenantId={ctx.tenant.id}
                 taskId={task.id}
                 directUpload={usesBlob()}
+                driveUpload={!!(await storagePolicyContext(ctx.tenant.id, project.groupId, ctx.user.id)).workspace}
               />
             )}
           </Card>

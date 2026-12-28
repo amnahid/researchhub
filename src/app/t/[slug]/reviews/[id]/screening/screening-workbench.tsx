@@ -1,5 +1,9 @@
 "use client";
 
+import { useSearchParams } from "next/navigation";
+import { useWorkspace } from "../workspace";
+import { useDraftAction, DraftStatus } from "../draft";
+
 import Link from "next/link";
 import { useActionState, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { normalizeDoi } from "@/lib/bibtex";
@@ -192,6 +196,8 @@ export function ScreeningVoteForm({
   existingRqIds,
   formRef,
   showShortcuts = false,
+  onRecorded,
+  candidates,
 }: {
   tenantSlug: string;
   reviewId: string;
@@ -204,13 +210,28 @@ export function ScreeningVoteForm({
   existingRqIds: string[];
   formRef?: React.RefObject<HTMLFormElement | null>;
   showShortcuts?: boolean;
+  onRecorded?: (id: string) => void;
+  candidates?: string[];
 }) {
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(
+  const [voteBase, setVoteBase] = useState(() => JSON.stringify(existingVote));
+  const [state, formAction, pending] = useDraftAction(
+    `vote:${stage}:${studyId}`,
     async (prev: Parameters<typeof castScreeningVote>[0], formData: FormData) => {
+      for (const id of candidates ?? []) formData.append("nextCandidate", id);
       const res = await castScreeningVote(prev, formData);
       if (res?.message) toast.error(res.message);
-      else if (res?.success) toast.success(res.success);
+      else if (res?.success) {
+        toast.success(res.success);
+        setVoteBase(
+          JSON.stringify({
+            vote: formData.get("vote"),
+            criterionId: formData.get("criterionId") || null,
+            reason: String(formData.get("reason") ?? "").trim() || null,
+          }),
+        );
+        if (res.nextId) onRecorded?.(res.nextId);
+      }
       return res;
     },
     undefined,
@@ -221,11 +242,17 @@ export function ScreeningVoteForm({
   const selectedRqs = new Set(existingRqIds);
 
   return (
-    <form ref={formRef} action={formAction} className="mt-3 space-y-3 rounded-md border border-slate-200 bg-slate-50/70 p-3">
+    <form
+      ref={formRef}
+      action={formAction}
+      className="mt-3 space-y-3 rounded-md border border-slate-200 bg-slate-50/70 p-3"
+    >
+      <DraftStatus name={`vote:${stage}:${studyId}`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="studyId" value={studyId} />
       <input type="hidden" name="stage" value={stage} />
+      <input type="hidden" name="voteBase" value={voteBase} />
       <FormMessage error={state?.message} />
 
       {stage === "full_text" && researchQuestions.length > 0 && (
@@ -250,11 +277,13 @@ export function ScreeningVoteForm({
         </fieldset>
       )}
 
-      {(stage === "full_text" || showExcludeFields) && (
+      <div hidden={stage === "title_abstract" && !showExcludeFields}>
         <div className="grid gap-3 sm:grid-cols-2">
           <SelectField
             id={`vote-ec-${studyId}-${stage}`}
-            label={stage === "full_text" ? "Exclusion criterion (required to exclude)" : "Exclusion criterion (optional)"}
+            label={
+              stage === "full_text" ? "Exclusion criterion (required to exclude)" : "Exclusion criterion (optional)"
+            }
             name="criterionId"
             placeholder="None selected"
             defaultValue={existingVote?.criterionId ?? ""}
@@ -274,7 +303,7 @@ export function ScreeningVoteForm({
             />
           </div>
         </div>
-      )}
+      </div>
 
       <div className="flex flex-wrap items-center gap-2">
         <Button
@@ -332,6 +361,7 @@ export function ScreeningVoteForm({
 }
 
 export function ScreeningQueueWorkbench({
+  eligibility,
   tenantSlug,
   basePath,
   reviewId,
@@ -354,20 +384,35 @@ export function ScreeningQueueWorkbench({
   items: ScreeningQueueItem[];
   exclusionCriteria: CriterionOption[];
   researchQuestions: RqOption[];
+  eligibility: React.ReactNode;
   suggestedIncludeTerms: string[];
 }) {
   const toast = useToast();
-  const [query, setQuery] = useState("");
-  const [assignedOnly, setAssignedOnly] = useState(false);
-  const [page, setPage] = useState(1);
-  const [order, setOrder] = useState("code");
-  const [unvotedOnly, setUnvotedOnly] = useState(false);
-  const [maybeOnly, setMaybeOnly] = useState(false);
-  const [missingAbstractOnly, setMissingAbstractOnly] = useState(false);
-  const [pdfFilter, setPdfFilter] = useState<"all" | "has_pdf" | "no_pdf">("all");
-  const [viewMode, setViewMode] = useState<"list" | "focus" | "pilot">("list");
-  const [pilot,setPilot]=useState<Record<string,string>>({});
-  const [focusIndex, setFocusIndex] = useState(0);
+  const params = useSearchParams();
+  const { prefs, change } = useWorkspace();
+  const queueOpen = prefs.queue ?? true;
+  const [query, setQuery] = useState(params.get("q") ?? "");
+  const [assignedOnly, setAssignedOnly] = useState(params.get("assigned") === "1");
+  const pageSize = 25;
+  const [order, setOrder] = useState(params.get("sort") ?? "code");
+  const [unvotedOnly, setUnvotedOnly] = useState(params.get("unvoted") === "1");
+  const [maybeOnly, setMaybeOnly] = useState(params.get("maybe") === "1");
+  const [missingAbstractOnly, setMissingAbstractOnly] = useState(params.get("missing") === "1");
+  const [pdfFilter, setPdfFilter] = useState<"all" | "has_pdf" | "no_pdf">(
+    params.get("pdf") === "has_pdf" ? "has_pdf" : params.get("pdf") === "no_pdf" ? "no_pdf" : "all",
+  );
+  const [viewMode, setViewMode] = useState<"list" | "focus" | "pilot">(
+    params.get("mode") === "list"
+      ? "list"
+      : params.get("mode") === "focus" || stage === "title_abstract"
+        ? "focus"
+        : "list",
+  );
+  const [pilot, setPilot] = useState<Record<string, string>>({});
+  const [cursor, setCursor] = useState<{ id?: string; index: number }>({
+    index: 0,
+    id: params.get("paper") ?? undefined,
+  });
 
   // Keyword highlighter state (persisted per review via useSyncExternalStore)
   const storageKey = `slr-highlights-${reviewId}`;
@@ -443,7 +488,38 @@ export function ScreeningQueueWorkbench({
       );
   }, [items, query, assignedOnly, order, unvotedOnly, maybeOnly, missingAbstractOnly, pdfFilter, stage]);
 
-  const safeFocusIndex = filtered.length === 0 ? 0 : Math.min(focusIndex, filtered.length - 1);
+  // Follow the paper through queue refreshes. If a vote removed it, use its successor.
+  const matchedIndex = cursor.id ? filtered.findIndex((item) => item.id === cursor.id) : -1;
+  const safeFocusIndex = matchedIndex >= 0 ? matchedIndex : Math.max(0, Math.min(cursor.index, filtered.length - 1));
+  const currentId = filtered[safeFocusIndex]?.id;
+  if (cursor.id !== currentId || cursor.index !== safeFocusIndex) {
+    setCursor({ id: currentId, index: safeFocusIndex });
+  }
+  useEffect(() => {
+    if (viewMode === "pilot") return;
+    const url = new URL(location.href);
+    const fields = {
+      mode: viewMode,
+      paper: currentId,
+      q: query,
+      sort: order !== "code" && order,
+      assigned: assignedOnly && "1",
+      unvoted: unvotedOnly && "1",
+      maybe: maybeOnly && "1",
+      missing: missingAbstractOnly && "1",
+      pdf: pdfFilter !== "all" && pdfFilter,
+    };
+    for (const [key, value] of Object.entries(fields)) {
+      if (value) url.searchParams.set(key, value);
+      else url.searchParams.delete(key);
+    }
+    if (location.href !== url.href) window.history.replaceState(null, "", url);
+  }, [viewMode, currentId, query, order, assignedOnly, unvotedOnly, maybeOnly, missingAbstractOnly, pdfFilter]);
+  function switchMode(mode: typeof viewMode) {
+    if (mode === viewMode) return;
+    setSelectedIds(new Set());
+    setViewMode(mode);
+  }
   const activeFocusItem = viewMode === "focus" ? (filtered[safeFocusIndex] ?? null) : null;
   const focusFormRef = useRef<HTMLFormElement | null>(null);
   const [openPdfIds, setOpenPdfIds] = useState<Set<string>>(() => new Set());
@@ -461,10 +537,10 @@ export function ScreeningQueueWorkbench({
       const key = e.key.toLowerCase();
       if (key === "j" || e.key === "ArrowRight") {
         e.preventDefault();
-        setFocusIndex((i) => Math.min(filtered.length - 1, i + 1));
+        setCursor({ index: safeFocusIndex + 1 });
       } else if (key === "k" || e.key === "ArrowLeft") {
         e.preventDefault();
-        setFocusIndex(Math.max(0, safeFocusIndex - 1));
+        setCursor({ index: safeFocusIndex - 1 });
       } else if (key === "p" && stage === "full_text" && activeFocusItem.pdfFileName) {
         e.preventDefault();
         setOpenPdfIds((prev) => {
@@ -502,18 +578,17 @@ export function ScreeningQueueWorkbench({
   const missingAbsCount = useMemo(() => items.filter((i) => !i.abstract?.trim()).length, [items]);
   const hasPdfCount = useMemo(() => items.filter((i) => Boolean(i.pdfFileName)).length, [items]);
 
-  const pages = Math.max(1, Math.ceil(filtered.length / 25));
-  const shownPage = Math.min(page, pages);
-  const pageRows = filtered.slice((shownPage - 1) * 25, shownPage * 25);
+  const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const shownPage = Math.floor(safeFocusIndex / pageSize) + 1;
+  const pageRows = filtered.slice((shownPage - 1) * pageSize, shownPage * pageSize);
   const visibleIds = pageRows.map((i) => i.id);
   const selectedVisible = visibleIds.filter((id) => selectedIds.has(id));
   const hasFilters = Boolean(
     query || assignedOnly || unvotedOnly || maybeOnly || missingAbstractOnly || pdfFilter !== "all",
   );
   function resetSelection() {
-    setPage(1);
+    setCursor({ index: 0 });
     setSelectedIds(new Set());
-    setFocusIndex(0);
   }
 
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
@@ -553,7 +628,7 @@ export function ScreeningQueueWorkbench({
       <Card key={study.id} className={cn(selectedIds.has(study.id) && "border-indigo-300 ring-1 ring-indigo-100")}>
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
-            {canContribute && !isFocus && (
+            {canContribute && viewMode === "list" && (
               <input
                 type="checkbox"
                 checked={selectedIds.has(study.id)}
@@ -615,7 +690,7 @@ export function ScreeningQueueWorkbench({
         </div>
 
         {study.abstract && (
-          <p className="mt-2 rounded bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-700">
+          <p className="mt-3 rounded bg-slate-50 px-3 py-2 text-sm leading-relaxed text-slate-700">
             <HighlightedText text={study.abstract} includeTerms={includeTerms} excludeTerms={excludeTerms} />
           </p>
         )}
@@ -672,7 +747,21 @@ export function ScreeningQueueWorkbench({
           </div>
         )}
 
-        {viewMode==="pilot"?<div className="mt-3 flex flex-wrap gap-2">{["Include","Maybe","Exclude"].map(choice=><button key={choice} type="button" className="rounded border p-2 text-sm aria-pressed:bg-indigo-100" aria-pressed={pilot[study.id]===choice} onClick={()=>setPilot(prev=>({...prev,[study.id]:choice}))}>{choice}</button>)}</div>:canContribute ? (
+        {viewMode === "pilot" ? (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {["Include", "Maybe", "Exclude"].map((choice) => (
+              <button
+                key={choice}
+                type="button"
+                className="rounded border p-2 text-sm aria-pressed:bg-indigo-100"
+                aria-pressed={pilot[study.id] === choice}
+                onClick={() => setPilot((prev) => ({ ...prev, [study.id]: choice }))}
+              >
+                {choice}
+              </button>
+            ))}
+          </div>
+        ) : canContribute ? (
           <ScreeningVoteForm
             tenantSlug={tenantSlug}
             reviewId={reviewId}
@@ -685,12 +774,23 @@ export function ScreeningQueueWorkbench({
             existingRqIds={study.rqIds}
             formRef={isFocus ? focusFormRef : undefined}
             showShortcuts={isFocus}
+            candidates={
+              isFocus
+                ? [...filtered.slice(safeFocusIndex + 1), ...filtered.slice(0, safeFocusIndex)]
+                    .filter((item) => !item.myVote)
+                    .slice(0, 100)
+                    .map((item) => item.id)
+                : undefined
+            }
+            onRecorded={(id) =>
+              setCursor((current) => (current.id === study.id ? { id, index: current.index } : current))
+            }
           />
         ) : (
           <p className="mt-3 text-xs text-slate-500">Read-only access — screening votes are disabled.</p>
         )}
 
-        {stage === "full_text" && canContribute && viewMode!=="pilot" && (
+        {stage === "full_text" && canContribute && viewMode !== "pilot" && (
           <ActionForm
             action={updateFullTextStatus}
             success="Updated"
@@ -734,14 +834,18 @@ export function ScreeningQueueWorkbench({
 
   if (items.length === 0) {
     return (
-      <EmptyState>
-        No formal studies pending at the {stage === "title_abstract" ? "title & abstract" : "full-text"} stage.
-      </EmptyState>
+      <>
+        {eligibility}
+        <EmptyState>
+          No formal studies pending at the {stage === "title_abstract" ? "title & abstract" : "full-text"} stage.
+        </EmptyState>
+      </>
     );
   }
 
   return (
     <div className="space-y-4">
+      {(!activeFocusItem || !queueOpen) && eligibility}
       {/* High-Velocity Toolbar: Search, Quick Filters, View Mode, Keyword Highlighter */}
       <Card className="space-y-3 p-3.5">
         <div className="flex flex-wrap items-center gap-2">
@@ -848,7 +952,7 @@ export function ScreeningQueueWorkbench({
             <button
               type="button"
               aria-pressed={viewMode === "list"}
-              onClick={() => setViewMode("list")}
+              onClick={() => switchMode("list")}
               className={cn(
                 "rounded px-2.5 py-1 font-medium",
                 viewMode === "list" ? "bg-surface text-indigo-700 shadow-xs" : "text-slate-600 hover:text-slate-900",
@@ -858,11 +962,7 @@ export function ScreeningQueueWorkbench({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setViewMode("focus");
-                setSelectedIds(new Set());
-                setFocusIndex(0);
-              }}
+              onClick={() => switchMode("focus")}
               aria-pressed={viewMode === "focus"}
               className={cn(
                 "rounded px-2.5 py-1 font-medium",
@@ -871,7 +971,14 @@ export function ScreeningQueueWorkbench({
             >
               Focus mode
             </button>
-            <button type="button" className="rounded px-2.5 py-1 font-medium aria-pressed:bg-indigo-100" aria-pressed={viewMode==="pilot"} onClick={()=>{resetSelection();setViewMode("pilot");}}>Pilot</button>
+            <button
+              type="button"
+              className="rounded px-2.5 py-1 font-medium aria-pressed:bg-indigo-100"
+              aria-pressed={viewMode === "pilot"}
+              onClick={() => switchMode("pilot")}
+            >
+              Pilot
+            </button>
           </div>
         </div>
 
@@ -911,7 +1018,7 @@ export function ScreeningQueueWorkbench({
                 disabled={shownPage === 1}
                 onClick={() => {
                   setSelectedIds(new Set());
-                  setPage(shownPage - 1);
+                  setCursor({ index: (shownPage - 2) * pageSize });
                 }}
               >
                 Previous page
@@ -923,7 +1030,7 @@ export function ScreeningQueueWorkbench({
                 disabled={shownPage === pages}
                 onClick={() => {
                   setSelectedIds(new Set());
-                  setPage(shownPage + 1);
+                  setCursor({ index: shownPage * pageSize });
                 }}
               >
                 Next page
@@ -1052,7 +1159,9 @@ export function ScreeningQueueWorkbench({
                 aria-label="Bulk screening action"
                 className="rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
               >
-                <option value="vote_include">{stage === "full_text" ? "Vote: Include" : "Vote: Include → Full-text"}</option>
+                <option value="vote_include">
+                  {stage === "full_text" ? "Vote: Include" : "Vote: Include → Full-text"}
+                </option>
                 <option value="vote_maybe">Vote: Maybe</option>
                 <option value="vote_exclude">Vote: Exclude</option>
                 {stage === "full_text" && (
@@ -1094,10 +1203,18 @@ export function ScreeningQueueWorkbench({
         )}
       </Card>
 
-      {viewMode==="pilot"&&<Card>
-        <p className="text-sm">Calibration only · {filtered.slice(0,10).filter(item=>pilot[item.id]).length} of {Math.min(filtered.length,10)} practice decisions. Compare your choices with a colleague before formal screening. Practice decisions stay in this tab and are discarded on reload.</p>
-        <button type="button" className="mt-2 text-xs underline" onClick={()=>setPilot({})}>Reset practice votes</button>
-      </Card>}
+      {viewMode === "pilot" && (
+        <Card>
+          <p className="text-sm">
+            Calibration only · {filtered.slice(0, 10).filter((item) => pilot[item.id]).length} of{" "}
+            {Math.min(filtered.length, 10)} practice decisions. Compare your choices with a colleague before formal
+            screening. Practice decisions stay in this tab and are discarded on reload.
+          </p>
+          <button type="button" className="mt-2 text-xs underline" onClick={() => setPilot({})}>
+            Reset practice votes
+          </button>
+        </Card>
+      )}
       {/* Queue Body */}
       {filtered.length === 0 ? (
         <EmptyState>No studies in this queue match your current filter.</EmptyState>
@@ -1105,13 +1222,22 @@ export function ScreeningQueueWorkbench({
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-indigo-200 bg-indigo-50/60 px-3 py-2 text-xs text-indigo-900">
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="rounded-lg border border-slate-200 bg-surface px-2 py-1.5 text-xs"
+                aria-expanded={queueOpen}
+                onClick={() => change({ queue: !queueOpen })}
+              >
+                {queueOpen ? "Hide queue" : "Show queue"}
+              </button>
               <span className="font-semibold">
                 Study {safeFocusIndex + 1} of {filtered.length}
               </span>
-              <span className="hidden text-indigo-700 sm:inline">
+              <span className="hidden text-indigo-700 xl:inline">
                 · Shortcuts: <kbd className="rounded bg-white px-1">I</kbd> Include,{" "}
-                <kbd className="rounded bg-white px-1">M</kbd> Maybe, <kbd className="rounded bg-white px-1">E</kbd> Exclude,{" "}
-                <kbd className="rounded bg-white px-1">J</kbd>/<kbd className="rounded bg-white px-1">K</kbd> Next/Prev
+                <kbd className="rounded bg-white px-1">M</kbd> Maybe, <kbd className="rounded bg-white px-1">E</kbd>{" "}
+                Exclude, <kbd className="rounded bg-white px-1">J</kbd>/<kbd className="rounded bg-white px-1">K</kbd>{" "}
+                Next/Prev
                 {stage === "full_text" && (
                   <>
                     , <kbd className="rounded bg-white px-1">P</kbd> PDF
@@ -1124,7 +1250,7 @@ export function ScreeningQueueWorkbench({
                 type="button"
                 variant="secondary"
                 disabled={safeFocusIndex <= 0}
-                onClick={() => setFocusIndex(Math.max(0, safeFocusIndex - 1))}
+                onClick={() => setCursor({ index: safeFocusIndex - 1 })}
                 className="px-2.5 py-1 text-xs"
               >
                 ← Prev
@@ -1133,17 +1259,41 @@ export function ScreeningQueueWorkbench({
                 type="button"
                 variant="secondary"
                 disabled={safeFocusIndex >= filtered.length - 1}
-                onClick={() => setFocusIndex((i) => Math.min(filtered.length - 1, i + 1))}
+                onClick={() => setCursor({ index: safeFocusIndex + 1 })}
                 className="px-2.5 py-1 text-xs"
               >
                 Next →
               </Button>
             </div>
           </div>
-          {renderCard(activeFocusItem, true)}
+          <div className={queueOpen ? "grid items-start gap-4 md:grid-cols-[minmax(10rem,25%)_minmax(0,1fr)]" : ""}>
+            {queueOpen && (
+              <div className="space-y-3 max-md:order-last">
+                <div className="max-h-64 overflow-y-auto rounded-lg border border-slate-200 bg-surface md:max-h-[38vh]">
+                  {filtered.map((item, index) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setCursor({ id: item.id, index })}
+                      aria-current={index === safeFocusIndex ? "true" : undefined}
+                      className="block w-full border-b border-slate-100 p-3 text-left text-sm hover:bg-slate-50 aria-[current]:bg-indigo-50 aria-[current]:text-indigo-800"
+                    >
+                      <span className="line-clamp-2">
+                        {item.paperCode} · {item.title}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {eligibility}
+              </div>
+            )}
+            {renderCard(activeFocusItem, true)}
+          </div>
         </div>
       ) : (
-        <div className="space-y-4">{(viewMode==="pilot"?filtered.slice(0,10):pageRows).map((study) => renderCard(study, false))}</div>
+        <div className="space-y-4">
+          {(viewMode === "pilot" ? filtered.slice(0, 10) : pageRows).map((study) => renderCard(study, false))}
+        </div>
       )}
     </div>
   );
@@ -1281,7 +1431,8 @@ export function DecidedStudiesWorkbench({
                       s.finalDecision === "included" && "bg-emerald-50 text-emerald-800",
                       s.finalDecision === "background_only" && "bg-slate-100 text-slate-700",
                       isNotRetrieved && "bg-amber-50 text-amber-800",
-                      (s.finalDecision === "excluded_ta" || s.finalDecision === "excluded_ft") && "bg-rose-50 text-rose-700",
+                      (s.finalDecision === "excluded_ta" || s.finalDecision === "excluded_ft") &&
+                        "bg-rose-50 text-rose-700",
                     )}
                   >
                     {isNotRetrieved ? "not retrieved" : s.finalDecision.replace(/_/g, " ")}
@@ -1328,7 +1479,8 @@ export function ConflictResolveForm({
   researchQuestions: RqOption[];
 }) {
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(
+    `resolution:${stage}:${studyId}`,
     async (prev: Parameters<typeof resolveScreeningConflict>[0], formData: FormData) => {
       const res = await resolveScreeningConflict(prev, formData);
       if (res?.message) toast.error(res.message);
@@ -1340,6 +1492,7 @@ export function ConflictResolveForm({
 
   return (
     <form action={formAction} className="mt-3 space-y-3 rounded-md border border-amber-200 bg-amber-50/50 p-3">
+      <DraftStatus name={`resolution:${stage}:${studyId}`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="studyId" value={studyId} />

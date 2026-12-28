@@ -1,6 +1,8 @@
 "use client";
 
-import { useActionState } from "react";
+import { useDraftAction, DraftStatus } from "../draft";
+
+
 import { useResultToast } from "@/components/toast";
 import { Button, Field, FormMessage, SelectField, TextAreaField } from "@/components/ui";
 import { SCREENING_MODE_LABELS } from "@/lib/review-templates";
@@ -8,12 +10,13 @@ import type { LiteratureReview } from "@/db/schema";
 import { addCriterion, saveProtocolDetails } from "../actions";
 
 export function ProtocolDetailsForm({ tenantSlug, review }: { tenantSlug: string; review: LiteratureReview }) {
-  const [state, formAction, pending] = useActionState(saveProtocolDetails, undefined);
+  const [state, formAction, pending] = useDraftAction(`protocol`, saveProtocolDetails, undefined);
   useResultToast(state, { inlineErrors: true });
   const v = state?.values;
 
   return (
     <form action={formAction} className="space-y-4">
+      <DraftStatus name={`protocol`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={review.id} />
       <FormMessage error={state?.message} />
@@ -115,39 +118,45 @@ export function AddCriterionForm({
   nextCode: string;
   isLocked: boolean;
 }) {
-  const [state, formAction, pending] = useActionState(addCriterion, undefined);
+  const [state, formAction, pending] = useDraftAction(`criterion:${kind}`, addCriterion, undefined);
   useResultToast(state, { inlineErrors: true });
 
   return (
     <form action={formAction} key={state?.success} className="space-y-3 border-t border-slate-100 pt-4">
+      <DraftStatus name={`criterion:${kind}`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="kind" value={kind} />
       <FormMessage error={state?.message} />
-      <div className="grid gap-3 sm:grid-cols-4">
-        <Field
-          id={`${kind}-code`}
-          label="Code"
-          name="code"
-          placeholder={nextCode}
-          defaultValue={state?.values?.code ?? ""}
-          errors={state?.errors?.code}
-        />
-        <div className="sm:col-span-3">
-          <Field
-            id={`${kind}-description`}
-            label={kind === "inclusion" ? "Inclusion criterion" : "Exclusion criterion"}
-            name="description"
-            required
-            placeholder={
-              kind === "inclusion"
-                ? "e.g. Evaluates visual-inertial state estimation for UAVs or aerial robots"
-                : "e.g. Editorials, blogs, or studies outside the predefined period"
-            }
-            defaultValue={state?.values?.description ?? ""}
-            errors={state?.errors?.description}
-          />
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={`${kind}-description`} className="block text-sm font-medium text-slate-700">
+            {kind === "inclusion" ? "Inclusion criterion" : "Exclusion criterion"}
+          </label>
+          <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+            Auto-coded as
+            <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-semibold text-indigo-700">{nextCode}</span>
+          </span>
         </div>
+        <input
+          id={`${kind}-description`}
+          name="description"
+          required
+          aria-invalid={!!state?.errors?.description?.length}
+          aria-describedby={state?.errors?.description?.length ? `${kind}-description-error` : undefined}
+          placeholder={
+            kind === "inclusion"
+              ? "e.g. Evaluates visual-inertial state estimation for UAVs or aerial robots"
+              : "e.g. Editorials, blogs, or studies outside the predefined period"
+          }
+          defaultValue={state?.values?.description ?? ""}
+          className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+        />
+        {state?.errors?.description?.[0] && (
+          <p id={`${kind}-description-error`} className="text-sm text-rose-600">
+            {state.errors.description[0]}
+          </p>
+        )}
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field
@@ -177,9 +186,25 @@ export function AddCriterionForm({
           errors={state?.errors?.changeRationale}
         />
       )}
-      <Button type="submit" variant="secondary" disabled={pending}>
-        {pending ? "Adding..." : `Add ${kind === "inclusion" ? "IC" : "EC"}`}
-      </Button>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Button type="submit" variant="secondary" disabled={pending}>
+          {pending ? "Adding..." : `Add ${kind === "inclusion" ? "IC" : "EC"}`}
+        </Button>
+        <details open={Boolean(state?.errors?.code?.length || state?.values?.code)} className="text-xs text-slate-500">
+          <summary className="cursor-pointer select-none hover:text-slate-700">Custom code (optional)</summary>
+          <div className="mt-2 w-44">
+            <Field
+              id={`${kind}-code`}
+              label="Code"
+              name="code"
+              placeholder={nextCode}
+              defaultValue={state?.values?.code ?? ""}
+              errors={state?.errors?.code}
+              hint={`Leave blank for ${nextCode}`}
+            />
+          </div>
+        </details>
+      </div>
     </form>
   );
 }

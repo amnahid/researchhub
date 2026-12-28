@@ -1,3 +1,5 @@
+import { DraftForm } from "./draft";
+import { Dashboard } from "./dashboard";
 // =============================================================
 // REVIEW OVERVIEW & TOPIC WORKBENCH (/t/[slug]/reviews/[id])
 // Part I (§1–6) + Part VII (§31–32) checklists + supervisor tools.
@@ -7,10 +9,10 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { asc, eq, getTableColumns, count } from "drizzle-orm";
 import { db } from "@/db";
-import { REVIEW_PHASES, projects, reviewChecklists, reviewStudies, reviewQuestions, users } from "@/db/schema";
+import { REVIEW_PHASES, projects, reviewChecklists, reviewObjectives, reviewStudies, reviewQuestions, users } from "@/db/schema";
 import { requireTenantAccess } from "@/lib/tenant";
 import { getTenantReviewAccess } from "@/lib/reviews";
-import { FORMAL_POST_LOCK_PHASES, REVIEW_PHASE_META, resolveReviewFeatures } from "@/lib/review-templates";
+import { FORMAL_POST_LOCK_PHASES, REVIEW_PHASE_META, nextSequenceCode, resolveReviewFeatures } from "@/lib/review-templates";
 import { ActionForm } from "@/components/action-form";
 import { CommentThread } from "@/components/comments/comment-thread";
 import { ConfirmButton } from "@/components/confirm-button";
@@ -20,6 +22,7 @@ import { deleteReview } from "../actions";
 import {
   approveTopic,
   createLinkedSlrProject,
+  deleteResearchObjective,
   deleteResearchQuestion,
   revokeTopicApproval,
   toggleChecklistItem,
@@ -28,7 +31,7 @@ import {
 } from "./actions";
 import { ReviewFeaturesConfig } from "./feature-config";
 import { ReviewHeader } from "./review-header";
-import { AddResearchQuestionForm, ScopeFrameworkForm, TopicAssessmentForm } from "./topic-workbench";
+import { AddResearchObjectiveForm, AddResearchQuestionForm, ScopeFrameworkForm, TopicAssessmentForm } from "./topic-workbench";
 
 export const metadata = { title: "Systematic review" };
 
@@ -44,7 +47,12 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
   const isLocked = !!review.protocolLockedAt;
   const canEditProtocol = isLocked ? canManage : canContribute;
 
-  const [rqs, checklistItems, [linkedProject], [approver], [locker]] = await Promise.all([
+  const [ros, rqs, checklistItems, [linkedProject], [approver], [locker]] = await Promise.all([
+    db
+      .select()
+      .from(reviewObjectives)
+      .where(eq(reviewObjectives.reviewId, review.id))
+      .orderBy(asc(reviewObjectives.position), asc(reviewObjectives.createdAt)),
     db
       .select()
       .from(reviewQuestions)
@@ -75,7 +83,8 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
   const topicItems = checklistItems.filter((i) => i.kind === "topic_selection");
   const prelimDone = prelimItems.filter((i) => i.done).length;
   const topicDone = topicItems.filter((i) => i.done).length;
-  const nextRqCode = `RQ${rqs.length + 1}`;
+  const nextRoCode = nextSequenceCode("RO", ros);
+  const nextRqCode = nextSequenceCode("RQ", rqs);
 
   return (
     <>
@@ -90,11 +99,12 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
       />
 
       <div className="space-y-6">
+        <Dashboard review={review} userId={ctx.user.id} canManage={canManage} canContribute={canContribute} questions={rqs.length} />
         {/* ---------- Supervisor actions & project link ---------- */}
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h2 className="font-semibold text-slate-900">Supervisor sign-off &amp; workflow</h2>
+              <h2 id="workflow" className="font-semibold text-slate-900">Supervisor sign-off &amp; workflow</h2>
               <p className="mt-0.5 text-xs text-slate-500">
                 Keep exploratory reading separate from formal systematic-review inclusion.
               </p>
@@ -193,7 +203,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
         </Card>
 
         {/* ---------- Topic balance + Three exploratory tests (when Topic Coaching enabled) ---------- */}
-        {canContribute && features.topicCoaching && <TopicAssessmentForm tenantSlug={ctx.tenant.slug} review={review} />}
+        <div id="topic">{canContribute && features.topicCoaching && <TopicAssessmentForm tenantSlug={ctx.tenant.slug} review={review} />}</div>
 
         {/* ---------- PICOC / PCC scope, contribution & working title ---------- */}
         <Card>
@@ -227,9 +237,67 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
           )}
         </Card>
 
+        {/* ---------- Research objectives ---------- */}
+        <Card>
+          <h2 id="objectives" className="font-semibold text-slate-900">Research objectives ({ros.length})</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Break down your overall review objective into specific, verifiable objectives (§5). Codes auto-increment as RO1, RO2, …
+          </p>
+          {ros.length === 0 ? (
+            <div className="my-4">
+              <EmptyState>No research objectives yet. Add specific ROs to pair with your research questions.</EmptyState>
+            </div>
+          ) : (
+            <ul className="my-3 divide-y divide-slate-100" aria-label="Research objectives">
+              {ros.map((ro) => (
+                <li key={ro.id} className="flex flex-wrap items-start justify-between gap-3 py-3">
+                  <div className="min-w-0 flex-1 text-sm">
+                    <span className="mr-2 inline-flex rounded bg-indigo-50 px-1.5 py-0.5 text-xs font-semibold text-indigo-700">
+                      {ro.code}
+                    </span>
+                    <span className="text-slate-900">{ro.objective}</span>
+                  </div>
+                  {canEditProtocol && (
+                    <ActionForm action={deleteResearchObjective} className="flex flex-wrap items-center gap-2">
+                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                      <input type="hidden" name="reviewId" value={review.id} />
+                      <input type="hidden" name="objectiveId" value={ro.id} />
+                      {isLocked && (
+                        <input
+                          type="text"
+                          name="changeRationale"
+                          required
+                          placeholder="Rationale to remove"
+                          aria-label={`Rationale to remove ${ro.code}`}
+                          className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                        />
+                      )}
+                      <ConfirmButton
+                        variant="ghost"
+                        className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                        message={`Remove ${ro.code}?`}
+                      >
+                        Remove
+                      </ConfirmButton>
+                    </ActionForm>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {canEditProtocol && (
+            <AddResearchObjectiveForm
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              nextCode={nextRoCode}
+              isLocked={isLocked}
+            />
+          )}
+        </Card>
+
         {/* ---------- Research questions ---------- */}
         <Card>
-          <h2 className="font-semibold text-slate-900">Research questions ({rqs.length})</h2>
+          <h2 id="questions" className="font-semibold text-slate-900">Research questions ({rqs.length})</h2>
           <p className="mt-1 text-xs text-slate-500">
             Every included primary study should contribute evidence to at least one research question (§10).
           </p>
@@ -406,7 +474,7 @@ function ChecklistCard({
             {canContribute && (
               <details className="mt-1 text-xs">
                 <summary className="cursor-pointer text-indigo-700">{item.note ? "Edit note" : "Add note"}</summary>
-                <ActionForm action={saveChecklistNote} className="mt-2 flex flex-wrap gap-2">
+                <DraftForm name={`checklist:${item.id}`} action={saveChecklistNote} className="mt-2 flex flex-wrap gap-2">
                   <input type="hidden" name="tenantSlug" value={tenantSlug} />
                   <input type="hidden" name="reviewId" value={reviewId} />
                   <input type="hidden" name="itemId" value={item.id} />
@@ -418,7 +486,7 @@ function ChecklistCard({
                     className="min-w-0 flex-1 rounded border bg-surface p-2"
                   />
                   <SubmitButton variant="secondary">Save note</SubmitButton>
-                </ActionForm>
+                </DraftForm>
               </details>
             )}
           </li>

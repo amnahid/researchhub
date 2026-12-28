@@ -23,6 +23,7 @@ import {
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { defaultQualityCriteriaRows } from "@/lib/review-synthesis";
+import { nextSequenceCode } from "@/lib/review-templates";
 import { requireReviewAccess } from "@/lib/review-access";
 import { validateReviewStudyLink, validateReviewTaxonomyNodeLink } from "@/lib/reviews";
 
@@ -68,7 +69,7 @@ export async function loadDefaultQualityCriteria(formData: FormData): Promise<Fo
 }
 
 const CriterionSchema = z.object({
-  code: z.string().trim().min(1, "Enter a short code (e.g. QA9).").max(20),
+  code: z.string().trim().max(20),
   question: z.string().trim().min(5, "Enter the appraisal question.").max(300),
   guidance: z.string().trim().max(500),
 });
@@ -87,34 +88,38 @@ export async function addQualityCriterion(_prev: FormState, formData: FormData):
   }
   const d = parsed.data;
 
-  const [existing] = await db
-    .select({ id: reviewQualityCriteria.id })
-    .from(reviewQualityCriteria)
-    .where(and(eq(reviewQualityCriteria.reviewId, review.id), eq(reviewQualityCriteria.code, d.code)));
-  if (existing) return { message: `Quality criterion code "${d.code}" already exists.` };
+  const outcome = await db.transaction(async (tx) => {
+    const existing = await tx
+      .select({ code: reviewQualityCriteria.code, position: reviewQualityCriteria.position })
+      .from(reviewQualityCriteria)
+      .where(and(eq(reviewQualityCriteria.tenantId, ctx.tenant.id), eq(reviewQualityCriteria.reviewId, review.id)));
+    const nextPos = existing.reduce((acc, item) => Math.max(acc, item.position + 1), 0);
+    const taken = new Set(existing.map((item) => item.code.toLowerCase()));
+    const code = d.code || nextSequenceCode("QA", existing);
+    if (taken.has(code.toLowerCase())) {
+      return {
+        message: `Quality criterion code "${code}" already exists.`,
+        errors: { code: ["This code is already in use."] },
+      };
+    }
 
-  const [posRow] = await db
-    .select({ maxPos: max(reviewQualityCriteria.position) })
-    .from(reviewQualityCriteria)
-    .where(and(eq(reviewQualityCriteria.tenantId, ctx.tenant.id), eq(reviewQualityCriteria.reviewId, review.id)));
-
-  await db.transaction(async (tx) => {
     await tx.insert(reviewQualityCriteria).values({
       tenantId: ctx.tenant.id,
       reviewId: review.id,
-      code: d.code,
+      code,
       question: d.question,
       guidance: d.guidance || null,
-      position: (posRow?.maxPos ?? -1) + 1,
+      position: nextPos,
     });
     await tx
       .update(literatureReviews)
       .set({ updatedAt: new Date() })
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    return { success: `Added quality criterion ${code}` };
   });
 
-  refreshSynthesis(ctx.basePath, review.id);
-  return { success: `Added quality criterion ${d.code}` };
+  if (outcome.success) refreshSynthesis(ctx.basePath, review.id);
+  return outcome;
 }
 
 export async function deleteQualityCriterion(formData: FormData): Promise<FormState> {

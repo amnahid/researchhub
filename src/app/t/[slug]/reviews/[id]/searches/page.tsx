@@ -1,3 +1,4 @@
+import { DraftForm } from "../draft";
 // =============================================================
 // SEARCHES, BATCH IMPORT & STUDY POOL (/t/[slug]/reviews/[id]/searches)
 // Part III (§9–11) + Part V (§20–21).
@@ -262,7 +263,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                       {canContribute && (
                         <details className="mt-2 text-xs">
                           <summary className="cursor-pointer font-medium text-indigo-700">Edit or repeat search</summary>
-                          <ActionForm action={editSearch} className="mt-2 grid gap-2 sm:grid-cols-2">
+                          <DraftForm name={`search:${s.id}`} action={editSearch} className="mt-2 grid gap-2 sm:grid-cols-2">
                             <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                             <input type="hidden" name="reviewId" value={review.id} />
                             <input type="hidden" name="searchId" value={s.id} />
@@ -329,7 +330,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                             <button className="rounded border p-2" name="intent" value="repeat">
                               Log as a new run
                             </button>
-                          </ActionForm>
+                          </DraftForm>
                         </details>
                       )}
                       {(s.filtersNote || s.pilotCheckNote) && (

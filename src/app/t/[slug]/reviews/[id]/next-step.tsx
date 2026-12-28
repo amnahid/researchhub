@@ -1,0 +1,99 @@
+"use client";
+
+import Link from "next/link";
+import { useState, useSyncExternalStore } from "react";
+import { useWorkspace } from "./workspace";
+
+export function NextStep({
+  priority,
+  guided,
+  done,
+  total,
+  assigned,
+  conflicts,
+}: {
+  priority: string[] | null;
+  guided: string[];
+  done: number;
+  total: number;
+  assigned: number;
+  conflicts: number;
+}) {
+  const { root, resume, store, prefs } = useWorkspace();
+  useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
+  const drafts = [...store.saved.entries()].filter(([key]) => store.pending.get(key) !== null);
+  const [expanded, setExpanded] = useState("");
+  const [label, path] = priority ?? (drafts.length ? ["Review private drafts", "#drafts"] : guided);
+  return (
+    <div className="grid gap-4 md:grid-cols-[3fr_2fr]">
+      <section className="rounded-xl border border-indigo-200 bg-surface p-5 shadow-xs">
+        <p className="text-xs font-semibold tracking-wide text-indigo-700 uppercase">Recommended next</p>
+        <h2 className="mt-2 text-xl font-semibold">{label}</h2>
+        {prefs.mode === "Beginner" && (
+          <p className="mt-2 text-sm text-slate-600">
+            Your team’s phase and your personal queue can differ. You can open any section from the sidebar.
+          </p>
+        )}
+        <div className="mt-4 flex flex-wrap items-center gap-4 text-sm font-medium">
+          <Link href={root + path} className="rounded-lg bg-indigo-600 px-4 py-2.5 text-white">
+            Continue →
+          </Link>
+          {resume && (
+            <Link className="text-indigo-700" href={root + resume}>
+              Resume {resume.slice(1).split("?")[0]}
+            </Link>
+          )}
+        </div>
+        {drafts.length > 0 && (
+          <div id="drafts" className="mt-4 space-y-2 text-sm">
+            {drafts.map(([key, draft]) => (
+              <details
+                key={key}
+                open={expanded === key}
+                onToggle={(event) => {
+                  if (event.currentTarget.open) setExpanded(key);
+                  else setExpanded((current) => (current === key ? "" : current));
+                }}
+              >
+                <summary className="cursor-pointer">Private draft · {key.split(":")[0]}</summary>
+                {expanded === key && (
+                  <pre className="my-2 whitespace-pre-wrap">
+                    {Object.entries(draft.edits)
+                      .map(([name, values]) => name + " · " + values.join(", "))
+                      .join("\n")}
+                  </pre>
+                )}
+                <Link className="text-indigo-700" href={root + draft.path + "#draft-" + key}>
+                  Open form
+                </Link>
+                <button
+                  type="button"
+                  className="ml-4 py-2 text-slate-600 underline"
+                  onClick={() => {
+                    if (window.confirm("Permanently discard this private draft?")) {
+                      store.stage(key, null);
+                      void store.flush(key);
+                    }
+                  }}
+                >
+                  Discard
+                </button>
+              </details>
+            ))}
+          </div>
+        )}
+      </section>
+      <section className="rounded-xl border border-slate-200 bg-surface p-5 text-sm shadow-xs">
+        <h2 className="font-semibold">Formal screening</h2>
+        <p className="mt-3 text-slate-600">
+          {done} of {total} decided or marked unavailable
+        </p>
+        <div className="my-3 h-1.5 rounded-full bg-slate-100">
+          <div className="h-full rounded-full bg-indigo-600" style={{ width: (100 * done) / (total || 1) + "%" }} />
+        </div>
+        <p>Assigned to you · {assigned} awaiting a vote</p>
+        <p>{conflicts} unresolved conflicts</p>
+      </section>
+    </div>
+  );
+}

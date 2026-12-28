@@ -1,3 +1,4 @@
+import { DraftForm } from "../draft";
 // =============================================================
 // MANUSCRIPT OUTLINE, HYBRID VENUES & PROMOTE TO SUBMISSION
 // (/t/[slug]/reviews/[id]/manuscript)
@@ -541,7 +542,7 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
                   )}
                 </div>
                 {canContribute ? (
-                  <ActionForm
+                  <DraftForm name={`package:${item.itemKey}`}
                     action={updateSubmissionPackageItem}
                     success="Note saved"
                     className="flex flex-wrap items-center gap-2 print:hidden"
@@ -561,7 +562,7 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
                     <SubmitButton variant="ghost" className="px-2 py-1 text-xs text-indigo-600">
                       Save note
                     </SubmitButton>
-                  </ActionForm>
+                  </DraftForm>
                 ) : (
                   item.note && <p className="text-xs text-slate-500">Note: {item.note}</p>
                 )}

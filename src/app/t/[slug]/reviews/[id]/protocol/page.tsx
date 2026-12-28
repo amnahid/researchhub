@@ -7,11 +7,11 @@
 import { notFound, redirect } from "next/navigation";
 import { asc, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { projects, reviewCriteria, reviewProtocolChanges, reviewQuestions, users } from "@/db/schema";
+import { projects, reviewCriteria, reviewObjectives, reviewProtocolChanges, reviewQuestions, users } from "@/db/schema";
 import { requireTenantAccess } from "@/lib/tenant";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { fullDateTime } from "@/lib/dates";
-import { SCREENING_MODE_LABELS } from "@/lib/review-templates";
+import { SCREENING_MODE_LABELS, nextSequenceCode } from "@/lib/review-templates";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
 import { PrintButton } from "@/components/print-button";
@@ -34,7 +34,8 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
   const isLocked = !!review.protocolLockedAt;
   const canEditProtocol = isLocked ? canManage : canContribute;
 
-  const [rqs, criteria, changes, [linkedProject], [approver], [locker]] = await Promise.all([
+  const [ros, rqs, criteria, changes, [linkedProject], [approver], [locker]] = await Promise.all([
+    db.select().from(reviewObjectives).where(eq(reviewObjectives.reviewId, review.id)).orderBy(asc(reviewObjectives.position)),
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)).orderBy(asc(reviewQuestions.position)),
     db
       .select()
@@ -128,6 +129,23 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
                 {review.frameworkType.toUpperCase()} · {SCREENING_MODE_LABELS[review.screeningMode].label}
               </dd>
             </div>
+            {ros.length > 0 && (
+              <div className="md:col-span-2">
+                <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">
+                  Research objectives ({ros.length})
+                </dt>
+                <dd className="mt-1">
+                  <ul className="space-y-1">
+                    {ros.map((ro) => (
+                      <li key={ro.id}>
+                        <span className="mr-2 font-semibold text-indigo-700">{ro.code}:</span>
+                        {ro.objective}
+                      </li>
+                    ))}
+                  </ul>
+                </dd>
+              </div>
+            )}
             <div className="md:col-span-2">
               <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">
                 Research questions ({rqs.length})
@@ -160,7 +178,7 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
             reviewId={review.id}
             isLocked={isLocked}
             canEdit={canEditProtocol}
-            nextCode={`IC${inclusion.length + 1}`}
+            nextCode={nextSequenceCode("IC", inclusion)}
           />
           <CriteriaCard
             title={`Exclusion criteria (${exclusion.length})`}
@@ -170,7 +188,7 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
             reviewId={review.id}
             isLocked={isLocked}
             canEdit={canEditProtocol}
-            nextCode={`EC${exclusion.length + 1}`}
+            nextCode={nextSequenceCode("EC", exclusion)}
           />
         </div>
 

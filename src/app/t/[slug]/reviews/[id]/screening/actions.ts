@@ -8,7 +8,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, ne } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -23,6 +23,7 @@ import {
   reviewCriteria,
   reviewQuestions,
   reviewScreeningVotes,
+  reviewWorkspaceState,
   reviewStudies,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
@@ -85,7 +86,7 @@ const VoteSchema = z.object({
   reason: z.string().trim().max(500, "Keep the decision note under 500 characters."),
 });
 
-export async function castScreeningVote(_prev: FormState, formData: FormData): Promise<FormState> {
+export async function castScreeningVote(_prev: FormState, formData: FormData): Promise<NonNullable<FormState> & { nextId?: string }> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
   if (!review.protocolLockedAt) return { message: "Lock the protocol before formal screening." };
@@ -123,7 +124,8 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
         )
       : null;
 
-  const outcome = await db.transaction(async (tx): Promise<{ ok: true; msg: string } | { ok: false; err: string }> => {
+  const candidates = formData.getAll("nextCandidate").map(String).slice(0, 100);
+  const outcome = await db.transaction(async (tx): Promise<{ ok: true; msg: string; nextId?: string } | { ok: false; err: string }> => {
     const [study] = await tx
       .select()
       .from(reviewStudies)
@@ -169,6 +171,23 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
       }
     }
 
+    const [currentVote] = await tx.select({
+      vote: reviewScreeningVotes.vote, criterionId: reviewScreeningVotes.criterionId, reason: reviewScreeningVotes.reason,
+    }).from(reviewScreeningVotes).where(and(
+      eq(reviewScreeningVotes.studyId, study.id), eq(reviewScreeningVotes.stage, d.stage),
+      eq(reviewScreeningVotes.reviewerId, ctx.user.id), eq(reviewScreeningVotes.tenantId, ctx.tenant.id),
+    ));
+    if (formData.get("voteBase") !== JSON.stringify(currentVote ?? null)) {
+      return { ok: false, err: "Your vote changed elsewhere. Reload to compare it with your private draft." };
+    }
+    const draftWhere = and(eq(reviewWorkspaceState.tenantId, ctx.tenant.id),
+      eq(reviewWorkspaceState.userId, ctx.user.id), eq(reviewWorkspaceState.reviewId, review.id),
+      eq(reviewWorkspaceState.key, `draft:vote:${d.stage}:${study.id}`));
+    const [draft] = await tx.select().from(reviewWorkspaceState).where(draftWhere);
+    if ((draft?.revision ?? null) !== formData.get("draftRevision")) {
+      return { ok: false, err: "Your draft changed elsewhere. Reload before voting." };
+    }
+    if (draft) await tx.delete(reviewWorkspaceState).where(draftWhere);
     const validRqIds = submittedRqIds ?? study.rqIds;
 
     await tx
@@ -358,13 +377,31 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
       tx,
     );
 
-    return { ok: true, msg };
+    // Preserve the user's filter order, but only advance to a still eligible record.
+    if (!candidates.length) return { ok: true, msg };
+    const eligible = await tx.select({ id: reviewStudies.id }).from(reviewStudies).where(and(
+      eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id),
+      inArray(reviewStudies.id, candidates), eq(reviewStudies.pool, "formal"),
+      eq(reviewStudies.screeningStage, d.stage), eq(reviewStudies.finalDecision, "pending"),
+      d.stage === "full_text" ? ne(reviewStudies.fullTextStatus, "not_retrieved") : undefined,
+    ));
+    const cast = await tx.select({ id: reviewScreeningVotes.studyId, reviewer: reviewScreeningVotes.reviewerId })
+      .from(reviewScreeningVotes).where(and(
+        eq(reviewScreeningVotes.tenantId, ctx.tenant.id), eq(reviewScreeningVotes.reviewId, review.id),
+        eq(reviewScreeningVotes.stage, d.stage), inArray(reviewScreeningVotes.studyId, candidates),
+      ));
+    const nextId = candidates.find(id => {
+      const votes = cast.filter(v => v.id === id);
+      return eligible.some(row => row.id === id) && !votes.some(v => v.reviewer === ctx.user.id)
+        && (review.screeningMode !== "dual_blind" || votes.length < 2);
+    });
+    return { ok: true, msg, nextId };
   });
 
   if (!outcome.ok) return { message: outcome.err };
 
   refreshScreening(ctx.basePath, review.id);
-  return { success: outcome.msg };
+  return { success: outcome.msg, nextId: outcome.nextId };
 }
 
 // ---------------- CONFLICT RESOLUTION (MANAGERS ONLY) ----------------

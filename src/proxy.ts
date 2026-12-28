@@ -58,7 +58,7 @@ function contentSecurityPolicy(nonce: string, req: NextRequest) {
 export async function proxy(req: NextRequest) {
   const path = req.nextUrl.pathname;
   const isPublic = PUBLIC_PAGES.includes(path);
-  const isOpen = OPEN_PREFIXES.some((prefix) => path.startsWith(prefix));
+  const isOpen = path === "/privacy" || OPEN_PREFIXES.some((prefix) => path.startsWith(prefix));
   const session = await decrypt(req.cookies.get(SESSION_COOKIE)?.value);
 
   if (!isPublic && !isOpen && !session) {

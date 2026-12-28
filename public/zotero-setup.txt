@@ -41,7 +41,7 @@ Drive. Changing settings does not migrate or delete existing cloud files.
      node researchhub-zotero.mjs backup
    Check errors and backup history. ResearchHub keeps versions of .zip and
    .prop files, including deleted items. Default quota is 2 GiB per user,
-   30,000 files and 128 MiB per file. Removing a copy from ResearchHub
+   30,000 files and 95 MiB per file. Removing a copy from ResearchHub
    leaves Drive unchanged. Active files may be backed up again.
    To recover the latest complete version of each file into a new folder
      node researchhub-zotero.mjs restore recovered

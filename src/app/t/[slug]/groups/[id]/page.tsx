@@ -1,3 +1,4 @@
+import { ManagedDriveSettings } from "@/components/drive/settings";
 // =============================================================
 // ONE RESEARCH GROUP — tenant-scoped.
 // Everyone who can view it: header, members, projects.
@@ -58,6 +59,7 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
   if (!effective.permissions.has("view_group")) redirect(`${ctx.basePath}/forbidden`);
 
   const canManage = effective.permissions.has("manage_group");
+  const { drive } = await props.searchParams;
   const canManageProjects = effective.permissions.has("manage_projects");
   const canCreateSubmissions = effective.permissions.has("create_submissions");
   const canContributeReviews = effective.permissions.has("contribute_reviews");
@@ -408,6 +410,8 @@ export default async function GroupPage(props: PageProps<"/t/[slug]/groups/[id]"
         {/* Right column: management tools (only for managers) */}
         {canManage && (
           <div className="space-y-6">
+            <ManagedDriveSettings slug={slug} tenantId={ctx.tenant.id} groupId={group.id} userId={ctx.user.id}
+              status={typeof drive === "string" ? drive : undefined} />
             <Card>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-semibold text-slate-900">Pending invites ({pendingInvites.length})</h2>

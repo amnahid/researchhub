@@ -26,6 +26,10 @@ export async function requireReviewAccess(
     (typeof slugOrFormData === "string" ? "" : String(slugOrFormData.get("reviewId") ?? ""));
 
   const ctx = await requireTenantAccess(slug);
+  if (typeof slugOrFormData !== "string" && slugOrFormData.has("workspaceOwner") &&
+      slugOrFormData.get("workspaceOwner") !== ctx.user.id) {
+    return denyAccess(ctx.user, "submit another researcher's workspace form", ctx.tenant.id);
+  }
   const access = await getTenantReviewAccess(ctx, reviewId);
   if (!access) notFound();
 

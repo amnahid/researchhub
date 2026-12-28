@@ -1,5 +1,7 @@
 "use client";
 
+import { useDraftAction, DraftStatus } from "../draft";
+
 import type { FormState } from "@/lib/form-state";
 import { useActionState, useMemo, useState, useTransition } from "react";
 import { useResultToast, useToast } from "@/components/toast";
@@ -176,7 +178,7 @@ export function SearchLogSection({
 }) {
   const [queryText, setQueryText] = useState("");
   const [conceptsJson, setConceptsJson] = useState("");
-  const [state, formAction, pending] = useActionState(async (prev: FormState, fd: FormData) => {
+  const [state, formAction, pending] = useDraftAction(`search`, async (prev: FormState, fd: FormData) => {
     const res = await addReviewSearch(prev, fd);
     if (res?.success) {
       setQueryText("");
@@ -203,6 +205,7 @@ export function SearchLogSection({
         </p>
 
         <form action={formAction} key={state?.success} className="mt-4 space-y-4">
+          <DraftStatus name={`search`} />
           <input type="hidden" name="tenantSlug" value={tenantSlug} />
           <input type="hidden" name="reviewId" value={reviewId} />
           <input type="hidden" name="conceptsJson" value={conceptsJson} />
@@ -680,7 +683,7 @@ export function AddFromLibraryForm({
   reviewId: string;
   availableRefs: { id: string; citationKey: string; title: string; year: number | null }[];
 }) {
-  const [state, formAction, pending] = useActionState(addStudyFromLibrary, undefined);
+  const [state, formAction, pending] = useDraftAction(`library-study`, addStudyFromLibrary, undefined);
   useResultToast(state, { inlineErrors: true });
 
   if (availableRefs.length === 0) {
@@ -693,6 +696,7 @@ export function AddFromLibraryForm({
 
   return (
     <form action={formAction} key={state?.success} className="space-y-3">
+      <DraftStatus name={`library-study`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <FormMessage error={state?.message} />

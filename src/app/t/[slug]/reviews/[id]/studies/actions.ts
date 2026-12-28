@@ -7,7 +7,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { and, eq, inArray, max } from "drizzle-orm";
+import { and, eq, inArray, isNull, max } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -29,7 +29,10 @@ import { rateLimit } from "@/lib/rate-limit";
 import { requireReviewAccess } from "@/lib/review-access";
 import { validateReviewStudyLink } from "@/lib/reviews";
 import { denyAccess } from "@/lib/security-log";
-import { deleteFile, saveFile } from "@/lib/storage";
+import { researchDestination } from "@/lib/drive-policy";
+import { claimDriveFile, registeredDriveFile } from "@/lib/research-drive";
+import { isResearchDriveKey, MAX_RESEARCH_UPLOAD } from "@/lib/storage-drive-key";
+import { deleteFile, inspectFile, saveFile } from "@/lib/storage";
 import { MAX_PDF_BYTES, safeFileName, tenantStudyPdfPrefix } from "@/lib/uploads";
 
 async function loadReview(formData: FormData, opts?: { requireManager?: boolean }) {
@@ -814,31 +817,42 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
   if (!limit.ok) return { message: limit.message };
 
   const rawFile = formData.get("file");
-  if (!(rawFile instanceof File) || rawFile.size === 0) {
-    return { message: "Choose a PDF file to upload." };
+  const pathname = String(formData.get("pathname") ?? "");
+  const destination = await researchDestination(ctx.user.id, ctx.tenant.id, review.groupId);
+  if (destination.type === "unavailable") return { message: destination.message };
+  const connectionId = destination.type === "drive" ? destination.connection.id : undefined;
+  const prefix = tenantStudyPdfPrefix(ctx.tenant.id, review.id);
+  let key: string;
+  let displayName: string;
+  if (connectionId) {
+    if (!pathname.startsWith(prefix + study.id + "/") || !isResearchDriveKey(pathname) ||
+        !(await registeredDriveFile(pathname, ctx.user.id, connectionId))) {
+      return { message: "Choose a PDF to upload to Google Drive." };
+    }
+    const info = await inspectFile(pathname, PDF_MAGIC.length);
+    if (!info || info.size > MAX_RESEARCH_UPLOAD || !PDF_MAGIC.every((byte, i) => info.firstBytes[i] === byte)) {
+      return { message: "Only valid PDF files up to 95 MiB are accepted." };
+    }
+    key = pathname;
+    displayName = String(formData.get("fileName") ?? "");
+  } else {
+    if (!(rawFile instanceof File) || rawFile.size === 0) return { message: "Choose a PDF file to upload." };
+    if (rawFile.size > MAX_PDF_BYTES) return { message: "PDF files must be 20 MB or smaller." };
+    const bytes = new Uint8Array(await rawFile.arrayBuffer());
+    if (!PDF_MAGIC.every((byte, i) => bytes[i] === byte)) return { message: "Only valid PDF files are accepted." };
+    displayName = rawFile.name;
+    key = `${prefix}${study.id}-${crypto.randomUUID()}-${safeFileName(displayName)}.pdf`;
+    await saveFile(key, bytes, "application/pdf");
   }
-  if (rawFile.size > MAX_PDF_BYTES) {
-    return { message: "PDF files must be 20 MB or smaller." };
-  }
-
-  const bytes = new Uint8Array(await rawFile.arrayBuffer());
-  const isPdf = PDF_MAGIC.every((b, idx) => bytes[idx] === b);
-  if (!isPdf) {
-    return { message: "Only valid PDF files are accepted." };
-  }
-
-  const displayName =
-    rawFile.name
-      .replace(/[\u0000-\u001f\u007f]/g, "")
-      .trim()
-      .slice(0, 200) || "study.pdf";
-  const cleanName = `${safeFileName(displayName)}.pdf`;
-  const key = `${tenantStudyPdfPrefix(ctx.tenant.id, review.id)}${study.id}-${Date.now().toString(36)}-${cleanName}`;
-  await saveFile(key, bytes, "application/pdf");
+  displayName = displayName.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200) || "study.pdf";
 
   try {
-    await db.transaction(async (tx) => {
-      await tx
+    const saved = await db.transaction(async (tx) => {
+      if (connectionId) {
+        const current = await researchDestination(ctx.user.id, ctx.tenant.id, review.groupId, tx);
+        if (current.type !== "drive" || current.connection.id !== connectionId) return false;
+      }
+      const [studyUpdate] = await tx
         .update(reviewStudies)
         .set({
           pdfFileName: displayName,
@@ -855,8 +869,13 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
             eq(reviewStudies.id, study.id),
             eq(reviewStudies.tenantId, ctx.tenant.id),
             eq(reviewStudies.reviewId, review.id),
+            study.pdfFilePath ? eq(reviewStudies.pdfFilePath, study.pdfFilePath) : isNull(reviewStudies.pdfFilePath),
           ),
-        );
+        ).returning({ id: reviewStudies.id });
+      if (!studyUpdate) return false;
+      if (connectionId && !(await claimDriveFile(tx, key, ctx.user.id, connectionId))) {
+        throw new Error("The Drive upload was already attached.");
+      }
       await tx
         .update(literatureReviews)
         .set({ updatedAt: new Date() })
@@ -872,9 +891,14 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
         },
         tx,
       );
+      return true;
     });
+    if (!saved) {
+      if (!connectionId) await deleteFile(key);
+      return { message: "The study or storage settings changed. Reload before uploading." };
+    }
   } catch (err) {
-    await deleteFile(key).catch(() => {});
+    if (!connectionId) await deleteFile(key).catch(() => {});
     throw err;
   }
 
@@ -910,8 +934,8 @@ export async function deleteStudyPdf(formData: FormData): Promise<FormState> {
     return denyAccess(ctx.user, "delete study pdf", ctx.tenant.id);
   }
 
-  await db.transaction(async (tx) => {
-    await tx
+  const deleted = await db.transaction(async (tx) => {
+    const [updated] = await tx
       .update(reviewStudies)
       .set({
         pdfFileName: null,
@@ -928,8 +952,10 @@ export async function deleteStudyPdf(formData: FormData): Promise<FormState> {
           eq(reviewStudies.id, study.id),
           eq(reviewStudies.tenantId, ctx.tenant.id),
           eq(reviewStudies.reviewId, review.id),
+          study.pdfFilePath ? eq(reviewStudies.pdfFilePath, study.pdfFilePath) : isNull(reviewStudies.pdfFilePath),
         ),
-      );
+      ).returning({ id: reviewStudies.id });
+    if (!updated) return false;
     await tx
       .update(literatureReviews)
       .set({ updatedAt: new Date() })
@@ -945,7 +971,9 @@ export async function deleteStudyPdf(formData: FormData): Promise<FormState> {
       },
       tx,
     );
+    return true;
   });
+  if (!deleted) return { message: "The PDF changed. Reload before removing it." };
 
   if (study.pdfFilePath) await deleteFile(study.pdfFilePath).catch(() => {});
 

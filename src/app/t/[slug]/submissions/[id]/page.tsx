@@ -1,3 +1,4 @@
+import { storagePolicyContext } from "@/lib/drive-policy";
 // =============================================================
 // ONE SUBMISSION — pipeline stepper, details, actions, manuscript
 // versions, review decisions, references and comment thread.
@@ -190,6 +191,7 @@ export default async function SubmissionPage(props: PageProps<"/t/[slug]/submiss
                   tenantId={ctx.tenant.id}
                   submissionId={submission.id}
                   directUpload={usesBlob()}
+                driveUpload={!!(await storagePolicyContext(ctx.tenant.id, submission.groupId, ctx.user.id)).workspace}
                 />
               </div>
             )}

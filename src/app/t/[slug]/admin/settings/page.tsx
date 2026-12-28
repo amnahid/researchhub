@@ -1,3 +1,4 @@
+import { ManagedDriveSettings } from "@/components/drive/settings";
 import { appUrl } from "@/lib/config";
 import { tenantLogoUrl } from "@/lib/settings";
 import { getPlatformSettingsCached, requireTenantPermission } from "@/lib/tenant";
@@ -8,10 +9,11 @@ import { SettingsForm } from "./settings-form";
 
 export const metadata = { title: "Settings" };
 
-export default async function SettingsPage({ params }: PageProps<"/t/[slug]/admin/settings">) {
+export default async function SettingsPage({ params, searchParams }: PageProps<"/t/[slug]/admin/settings">) {
   const { slug } = await params;
   const [ctx, platform] = await Promise.all([requireTenantPermission(slug, "manage_workspace"), getPlatformSettingsCached()]);
   const s = ctx.tenant;
+  const { drive } = await searchParams;
   const joinPath = `/join/${s.slug}`;
   const fullJoinUrl = appUrl() ? `${appUrl()}${joinPath}` : joinPath;
 
@@ -35,6 +37,8 @@ export default async function SettingsPage({ params }: PageProps<"/t/[slug]/admi
           </p>
         )}
       </Card>
+
+      <ManagedDriveSettings slug={s.slug} tenantId={s.id} userId={ctx.user.id} status={typeof drive === "string" ? drive : undefined} />
 
       <Card className="max-w-2xl">
         <SettingsForm

@@ -1,6 +1,8 @@
 "use client";
 
-import { useActionState, useState } from "react";
+import { useDraftAction, DraftStatus } from "../draft";
+
+import { useState } from "react";
 import {
   DEBATE_SIGNAL_OPTIONS,
   EXISTING_REVIEW_TYPE_LABELS,
@@ -33,7 +35,7 @@ export function MatrixConfigForm({
   proposedDimensionCells: Record<string, string>;
 }) {
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`matrix`,
     async (prev: Parameters<typeof updateExistingReviewMatrixConfig>[0], fd: FormData) => {
       const res = await updateExistingReviewMatrixConfig(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -45,6 +47,7 @@ export function MatrixConfigForm({
 
   return (
     <form action={formAction} className="space-y-3">
+      <DraftStatus name={`matrix`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <FormMessage error={state?.message} />
@@ -115,7 +118,7 @@ export function AddExistingReviewForm({
 }) {
   const toast = useToast();
   const [formKey, setFormKey] = useState(0);
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`existing-review`,
     async (prev: Parameters<typeof saveExistingReview>[0], fd: FormData) => {
       const res = await saveExistingReview(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -130,6 +133,7 @@ export function AddExistingReviewForm({
 
   return (
     <form key={formKey} action={formAction} className="space-y-3 border-t border-slate-200 pt-4">
+      <DraftStatus name={`existing-review`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <h3 className="text-sm font-semibold text-slate-900">Add existing review / survey</h3>
@@ -341,7 +345,7 @@ export function AddResearchGapForm({
 }) {
   const toast = useToast();
   const [formKey, setFormKey] = useState(0);
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`gap`,
     async (prev: Parameters<typeof createResearchGap>[0], fd: FormData) => {
       const res = await createResearchGap(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -356,6 +360,7 @@ export function AddResearchGapForm({
 
   return (
     <form key={formKey} action={formAction} className="space-y-3 border-t border-slate-200 pt-4">
+      <DraftStatus name={`gap`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <h3 className="text-sm font-semibold text-slate-900">Add candidate research gap</h3>
@@ -484,7 +489,7 @@ export function LinkStudyToGapForm({
 }) {
   const toast = useToast();
   const [formKey, setFormKey] = useState(0);
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`gap-link:${gapId}`,
     async (prev: Parameters<typeof addGapStudyLink>[0], fd: FormData) => {
       const res = await addGapStudyLink(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -499,6 +504,7 @@ export function LinkStudyToGapForm({
 
   return (
     <form key={formKey} action={formAction} className="mt-3 flex flex-wrap items-end gap-2 border-t border-slate-100 pt-3">
+      <DraftStatus name={`gap-link:${gapId}`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="gapId" value={gapId} />

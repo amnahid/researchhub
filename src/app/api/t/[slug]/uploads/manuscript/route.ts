@@ -1,3 +1,4 @@
+import { researchDestination } from "@/lib/drive-policy";
 // =============================================================
 // POST /api/t/[slug]/uploads/manuscript — Blob mode only.
 // Issues a short-lived upload token scoped strictly to
@@ -54,6 +55,9 @@ export async function POST(
     return error(403, "You can't upload to this submission.");
   }
   if (access.submission.status === "published") return error(400, "This paper is published; no more versions can be added.");
+
+  const destination = await researchDestination(ctx.user.id, ctx.tenant.id, access.submission.groupId);
+  if (destination.type !== "legacy") return error(409, "This workspace uses Google Drive. Reload before uploading.");
 
   const prefix = tenantUploadPrefix(ctx.tenant.id, submissionId);
   if (!pathname.startsWith(prefix) || !/^[a-z0-9-]{1,80}\.pdf$/.test(pathname.slice(prefix.length))) {

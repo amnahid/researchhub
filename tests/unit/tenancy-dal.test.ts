@@ -91,6 +91,7 @@ async function clearAllTables() {
   await db.delete(s.reviewChecklists);
   await db.delete(s.reviewProtocolChanges);
   await db.delete(s.reviewCriteria);
+  await db.delete(s.reviewObjectives);
   await db.delete(s.reviewQuestions);
   await db.delete(s.literatureReviews);
   await db.delete(s.libraryReferences);

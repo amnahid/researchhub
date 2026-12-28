@@ -1,3 +1,4 @@
+import { DraftForm } from "../draft";
 import { eq, and } from "drizzle-orm";
 import { db } from "@/db";
 import {
@@ -42,7 +43,7 @@ export async function Measurements(s: Scope & { studyId: string; userId: string 
     db.select().from(reviewExtractionFields).where(eq(reviewExtractionFields.reviewId, reviewId)),
   ]);
   const form = (row?: (typeof rows)[number]) => (
-    <ActionForm action={saveEvidence} className="grid gap-3 sm:grid-cols-2">
+    <DraftForm name={`outcome:${studyId}:${row?.id ?? "new"}`} action={saveEvidence} className="grid gap-3 sm:grid-cols-2">
       {ids(s, "outcome", studyId)}
       <input type="hidden" name="id" value={row?.id ?? ""} />
       <input type="hidden" name="revision" value={row?.revision ?? 0} />
@@ -62,7 +63,7 @@ export async function Measurements(s: Scope & { studyId: string; userId: string 
         </label>
       ))}
       <Button type="submit">{row ? "Update measurement" : "Add measurement"}</Button>
-    </ActionForm>
+    </DraftForm>
   );
   return (
     <Card className="space-y-3 text-sm">
@@ -114,7 +115,7 @@ export async function Measurements(s: Scope & { studyId: string; userId: string 
                   <p>Add {op === "quality" ? "quality criteria in Synthesis" : "fields on Sheet 2"} to start.</p>
                 )}
                 {available.length > 0 && (
-                  <ActionForm action={saveEvidence} className="grid gap-2 sm:grid-cols-2">
+                  <DraftForm name={`observation:${studyId}:${op}`} action={saveEvidence} className="grid gap-2 sm:grid-cols-2">
                     {ids(s, op, studyId)}
                     <select className={input} name="item" aria-label={"Independent " + op + " item"}>
                       {available.map((i) => (
@@ -148,7 +149,7 @@ export async function Measurements(s: Scope & { studyId: string; userId: string 
                     <ConfirmButton message="Submit this independent response? It cannot be edited after submission.">
                       Submit independent {op}
                     </ConfirmButton>
-                  </ActionForm>
+                  </DraftForm>
                 )}
                 {items.map((i) => {
                   const pair = observations.filter((o) => (o.fieldId ?? o.criterionId) === i.id);
@@ -251,7 +252,7 @@ export async function Answers(s: Scope) {
               <p>Map included studies to {q.code} in screening first.</p>
             ) : (
               s.canContribute && (
-                <ActionForm action={saveEvidence} className="space-y-2">
+                <DraftForm name={`answer:${q.id}`} action={saveEvidence} className="space-y-2">
                   {ids(s, "answer")}
                   <input type="hidden" name="questionId" value={q.id} />
                   <input type="hidden" name="revision" value={a?.revision ?? 0} />
@@ -292,7 +293,7 @@ export async function Answers(s: Scope) {
                     required
                   />
                   <Button type="submit">Save answer</Button>
-                </ActionForm>
+                </DraftForm>
               )
             )}
           </section>

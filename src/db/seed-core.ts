@@ -164,6 +164,7 @@ export async function seedDatabase(options: SeedOptions = {}) {
     await tx.delete(s.reviewChecklists);
     await tx.delete(s.reviewProtocolChanges);
     await tx.delete(s.reviewCriteria);
+    await tx.delete(s.reviewObjectives);
     await tx.delete(s.reviewQuestions);
     await tx.delete(s.literatureReviews);
     await tx.delete(s.libraryReferences);

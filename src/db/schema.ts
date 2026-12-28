@@ -4,7 +4,7 @@
 // to create the SQL tables (via migrations in the /drizzle folder).
 // =============================================================
 
-import { relations } from "drizzle-orm";
+import { relations, sql } from "drizzle-orm";
 import { sqliteTable, text, integer, primaryKey, index, uniqueIndex } from "drizzle-orm/sqlite-core";
 import type { PermissionKey } from "@/lib/permissions";
 
@@ -1207,6 +1207,21 @@ export const literatureReviews = sqliteTable(
   ],
 );
 
+export const reviewObjectives = sqliteTable(
+  "review_objectives",
+  {
+    id: id(),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    code: text("code").notNull(),
+    objective: text("objective").notNull(),
+    position: integer("position").notNull().default(0),
+    createdAt: createdAt(),
+  },
+  (t) => [index("review_objectives_review_idx").on(t.reviewId, t.position)],
+);
+
 export const reviewQuestions = sqliteTable(
   "review_questions",
   {
@@ -1934,6 +1949,7 @@ export const literatureReviewsRelations = relations(literatureReviews, ({ one, m
   project: one(projects, { fields: [literatureReviews.projectId], references: [projects.id] }),
   submission: one(submissions, { fields: [literatureReviews.submissionId], references: [submissions.id] }),
   createdBy: one(users, { fields: [literatureReviews.createdById], references: [users.id] }),
+  objectives: many(reviewObjectives),
   questions: many(reviewQuestions),
   criteria: many(reviewCriteria),
   protocolChanges: many(reviewProtocolChanges),
@@ -1952,6 +1968,10 @@ export const literatureReviewsRelations = relations(literatureReviews, ({ one, m
   studyTaxonomy: many(reviewStudyTaxonomy),
   targetVenues: many(reviewTargetVenues),
   comments: many(comments),
+}));
+
+export const reviewObjectivesRelations = relations(reviewObjectives, ({ one }) => ({
+  review: one(literatureReviews, { fields: [reviewObjectives.reviewId], references: [literatureReviews.id] }),
 }));
 
 export const reviewQuestionsRelations = relations(reviewQuestions, ({ one }) => ({
@@ -2088,6 +2108,7 @@ export type Task = typeof tasks.$inferSelect;
 export type Submission = typeof submissions.$inferSelect;
 export type Venue = typeof venues.$inferSelect;
 export type LiteratureReview = typeof literatureReviews.$inferSelect;
+export type ReviewObjective = typeof reviewObjectives.$inferSelect;
 export type ReviewQuestion = typeof reviewQuestions.$inferSelect;
 export type ReviewCriterion = typeof reviewCriteria.$inferSelect;
 export type ReviewProtocolChange = typeof reviewProtocolChanges.$inferSelect;
@@ -2172,9 +2193,143 @@ export const zoteroFiles = sqliteTable("zotero_files", {
   owner:text("owner").notNull().references(()=>users.id,{onDelete:"cascade"}),
   groupId:text("group_id").references(()=>researchGroups.id,{onDelete:"cascade"}),
   name:text("name").notNull(),
+  personalLibrary: integer("personal_library", { mode: "boolean" }).notNull().default(false),
   size:integer("size").notNull(),
   digest:text("digest").notNull(),
   parts:text("parts",{mode:"json"}).$type<string[]>().notNull().default([]),
   received:integer("received").notNull().default(0),
   createdAt:createdAt(),
 },t=>[index("zotero_owner_files").on(t.owner,t.groupId,t.createdAt),index("zotero_group_files").on(t.groupId)]);
+
+// Single platform storage account. Credentials and the file encryption key
+// are wrapped separately from the Drive files. Activation is explicit.
+export const driveStorage = sqliteTable("drive_storage", {
+  id: integer("id").primaryKey(),
+  sealed: text("sealed").notNull(),
+  active: integer("active", { mode: "boolean" }).notNull().default(false),
+});
+
+export const driveObjects = sqliteTable("drive_objects", {
+  path: text("path").primaryKey(),
+  fileId: text("file_id").notNull().unique(),
+  size: integer("size").notNull(),
+  createdAt: createdAt(),
+});
+
+export const driveConnections = sqliteTable("drive_connections", {
+  id: id(),
+  scope: text("scope", { enum: ["individual", "group", "workspace"] }).notNull(),
+  scopeId: text("scope_id").notNull(),
+  connectedBy: text("connected_by").references(() => users.id, { onDelete: "set null" }),
+  googleSubject: text("google_subject").notNull(),
+  folderId: text("folder_id").notNull(),
+  sealedToken: text("sealed_token"),
+  createdAt: createdAt(),
+}, (table) => [uniqueIndex("drive_connection_scope").on(table.scope, table.scopeId)]);
+
+export const davEntries = sqliteTable("dav_entries", {
+  connectionId: text("connection_id").notNull().references(() => driveConnections.id),
+  name: text("name").notNull(),
+  fileId: text("file_id").notNull(),
+  size: integer("size").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+}, (table) => [primaryKey({ columns: [table.connectionId, table.name] })]);
+
+export const STORAGE_MODES = ["individual", "group", "workspace"] as const;
+
+export const workspaceStoragePolicies = sqliteTable("workspace_storage_policies", {
+  tenantId: text("tenant_id").primaryKey().references(() => tenants.id, { onDelete: "cascade" }),
+  mode: text("mode", { enum: STORAGE_MODES }).notNull(),
+  allowGroupOverride: integer("allow_group_override", { mode: "boolean" }).notNull().default(false),
+  allowIndividualOverride: integer("allow_individual_override", { mode: "boolean" }).notNull().default(false),
+});
+
+export const groupStoragePolicies = sqliteTable("group_storage_policies", {
+  groupId: text("group_id").primaryKey().references(() => researchGroups.id, { onDelete: "cascade" }),
+  mode: text("mode", { enum: STORAGE_MODES }).notNull(),
+});
+
+export const individualStorageOverrides = sqliteTable("individual_storage_overrides", {
+  tenantId: text("tenant_id").notNull().references(() => tenants.id, { onDelete: "cascade" }),
+  userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+}, (table) => [primaryKey({ columns: [table.tenantId, table.userId] })]);
+
+export const researchDriveFiles = sqliteTable("research_drive_files", {
+  key: text("key").primaryKey(),
+  connectionId: text("connection_id").notNull().references(() => driveConnections.id),
+  uploadedBy: text("uploaded_by").references(() => users.id, { onDelete: "set null" }),
+  fileId: text("file_id").notNull().unique(),
+  size: integer("size").notNull(),
+  contentType: text("content_type").notNull(),
+  createdAt: createdAt(),
+  claimedAt: integer("claimed_at", { mode: "timestamp" }),
+}, (table) => [index("research_drive_files_connection").on(table.connectionId)]);
+
+export const zoteroDriveUploads = sqliteTable("zotero_drive_uploads", {
+  zoteroFileId: text("zotero_file_id").primaryKey().references(() => zoteroFiles.id, { onDelete: "cascade" }),
+  connectionId: text("connection_id").notNull().references(() => driveConnections.id),
+  session: text("session").notNull(),
+});
+
+export const groupPdfPublications = sqliteTable("group_pdf_publications", {
+  fileId: text("file_id").primaryKey().references(() => zoteroFiles.id, { onDelete: "cascade" }),
+  requestedAudience: text("requested_audience", { enum: ["registered", "public"] }),
+  requestId: text("request_id"),
+  audience: text("audience", { enum: ["registered", "public"] }),
+  approvedBy: text("approved_by").references(() => users.id, { onDelete: "set null" }),
+  driveKey: text("drive_key"),
+  driveFileId: text("drive_file_id"),
+  driveRevisionId: text("drive_revision_id"),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+});
+
+export const groupPdfTransfers = sqliteTable("group_pdf_transfers", {
+  fileId: text("file_id").primaryKey().references(() => zoteroFiles.id, { onDelete: "cascade" }),
+  transferId: text("transfer_id").notNull().unique(),
+  kind: text("kind", { enum: ["ownership", "policy"] }).notNull().default("ownership"),
+  requestedBy: text("requested_by").references(() => users.id, { onDelete: "cascade" }),
+  uploaderId: text("uploader_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  recipientId: text("recipient_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  sourceFileId: text("source_file_id").notNull(),
+  sourceConnectionId: text("source_connection_id").notNull().references(() => driveConnections.id),
+  destinationConnectionId: text("destination_connection_id").references(() => driveConnections.id),
+  session: text("session"),
+  received: integer("received").notNull().default(0),
+  expiresAt: integer("expires_at", { mode: "timestamp" }).notNull(),
+});
+
+export const zoteroBlobMigrations = sqliteTable("zotero_blob_migrations", {
+  fileId: text("file_id").primaryKey().references(() => zoteroFiles.id, { onDelete: "cascade" }),
+  connectionId: text("connection_id").notNull().references(() => driveConnections.id),
+  sourceParts: text("source_parts", { mode: "json" }).$type<string[]>().notNull(),
+  session: text("session"),
+  received: integer("received").notNull().default(0),
+  verifiedAt: integer("verified_at", { mode: "timestamp" }),
+});
+
+export const researchFileMigrations = sqliteTable("research_file_migrations", {
+  key: text("key").primaryKey(),
+  uploadedBy: text("uploaded_by").notNull().references(() => users.id, { onDelete: "cascade" }),
+  connectionId: text("connection_id").notNull().references(() => driveConnections.id),
+  size: integer("size").notNull(),
+  session: text("session"),
+  driveFileId: text("drive_file_id"),
+  uploadedBytes: integer("uploaded_bytes").notNull().default(0),
+  verifiedBytes: integer("verified_bytes").notNull().default(0),
+  completedAt: integer("completed_at", { mode: "timestamp" }),
+});
+
+// Personal Studio settings have no review. Resume positions and private drafts
+// belong to a review and are deleted with it.
+export const reviewWorkspaceState = sqliteTable("review_workspace_state", {
+  tenantId: text("tenant_id").notNull().references(() => tenants.id, { onDelete: "cascade" }),
+  userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  reviewId: text("review_id").references(() => literatureReviews.id, { onDelete: "cascade" }),
+  key: text("key").notNull(),
+  value: text("value").notNull(),
+  revision: text("revision").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+}, (t) => [
+  uniqueIndex("review_workspace_record").on(t.tenantId, t.userId, t.reviewId, t.key),
+  uniqueIndex("review_workspace_preference").on(t.tenantId, t.userId, t.key).where(sql`${t.reviewId} is null`),
+]);

@@ -1,3 +1,4 @@
+import { TenantFrame } from "./tenant-frame";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { logout } from "@/app/(auth)/actions";
@@ -61,6 +62,7 @@ export default async function TenantLayout({ children, params }: LayoutProps<"/t
     <ToastProvider>
       <LiveProvider tenantSlug={ctx.tenant.slug}>
         <ServiceWorker />
+        <TenantFrame workspace={children}>
         <div className="flex min-h-screen flex-col md:flex-row">
           <aside className="border-b border-slate-200 bg-surface print:hidden md:sticky md:top-0 md:h-screen md:w-64 md:shrink-0 md:border-r md:border-b-0">
             <div className="flex h-full flex-col gap-4 p-4">
@@ -113,6 +115,7 @@ export default async function TenantLayout({ children, params }: LayoutProps<"/t
             <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-6 lg:px-8">{children}</main>
           </div>
         </div>
+        </TenantFrame>
       </LiveProvider>
     </ToastProvider>
   );

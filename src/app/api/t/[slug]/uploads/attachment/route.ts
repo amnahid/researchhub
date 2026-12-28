@@ -1,3 +1,4 @@
+import { researchDestination } from "@/lib/drive-policy";
 // =============================================================
 // POST /api/t/[slug]/uploads/attachment — Blob mode only.
 // Issues a short-lived upload token scoped strictly to
@@ -52,6 +53,9 @@ export async function POST(
     });
     return error(403, "You can't attach files to this task.");
   }
+  const destination = await researchDestination(ctx.user.id, ctx.tenant.id, loaded.project.groupId);
+  if (destination.type !== "legacy") return error(409, "This workspace uses Google Drive. Reload before uploading.");
+
   const prefix = tenantAttachmentPrefix(ctx.tenant.id, loaded.task.id);
   const ext = extensionOf(pathname);
   if (!ext || !pathname.startsWith(prefix) || !/^[a-z0-9-]{1,80}\.[a-z0-9]{2,5}$/.test(pathname.slice(prefix.length))) {

@@ -62,6 +62,14 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
 
       {memberships.length>0 && !user.gate && <Link className="mb-4 inline-block text-sm font-medium text-indigo-700 underline" href="/account/zotero">Zotero storage &amp; Google Drive</Link>}
 
+      {!user.gate && memberships.length > 0 && (
+        <ul className="mb-4 space-y-1 text-sm">
+          {memberships.map(({ tenant }) => (
+            <li key={tenant.id}><Link className="underline" href={`/t/${tenant.slug}/storage`}>{tenant.name} Drive storage</Link></li>
+          ))}
+        </ul>
+      )}
+
       {user.mustChangePassword && (
         <div role="alert" className="mb-6 rounded-md bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200 ring-inset">
           An admin reset your password. Please choose a new password below before you continue.

@@ -1,7 +1,10 @@
 "use client";
 
+import { useDraftAction, DraftStatus } from "../draft";
+
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { uploadResearchDrive } from "@/lib/upload-research-drive";
 import { startTransition, useActionState, useEffect, useRef, useState } from "react";
 import { normalizeDoi } from "@/lib/bibtex";
 import {
@@ -122,7 +125,7 @@ export function ExtractionTemplateForm({
   currentTemplate: string | null;
 }) {
   const toast = useToast();
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`template`,
     async (prev: Parameters<typeof applyExtractionTemplate>[0], fd: FormData) => {
       const res = await applyExtractionTemplate(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -134,6 +137,7 @@ export function ExtractionTemplateForm({
 
   return (
     <form action={formAction} className="space-y-3">
+      <DraftStatus name={`template`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <FormMessage error={state?.message} />
@@ -177,7 +181,7 @@ export function AddExtractionFieldForm({
 }) {
   const toast = useToast();
   const [fieldType, setFieldType] = useState<ExtractionFieldType>("text");
-  const [state, formAction, pending] = useActionState(
+  const [state, formAction, pending] = useDraftAction(`field`,
     async (prev: Parameters<typeof addExtractionField>[0], fd: FormData) => {
       const res = await addExtractionField(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -189,6 +193,7 @@ export function AddExtractionFieldForm({
 
   return (
     <form action={formAction} className="space-y-3 border-t border-slate-200 pt-4">
+      <DraftStatus name={`field`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <h3 className="text-sm font-semibold text-slate-900">Add custom extraction field</h3>
@@ -308,6 +313,7 @@ export function StudyFourPassReader({
   currentUserId,
   canManage,
   canContribute = true,
+  driveUpload = false,
   closeHref,
   prevStudy,
   nextStudy,
@@ -325,6 +331,7 @@ export function StudyFourPassReader({
   currentUserId: string;
   canManage: boolean;
   canContribute?: boolean;
+  driveUpload?: boolean;
   closeHref: string;
   prevStudy?: { id: string; paperCode: string; href: string } | null;
   nextStudy?: { id: string; paperCode: string; href: string } | null;
@@ -344,6 +351,21 @@ export function StudyFourPassReader({
 
   const [pdfState, pdfAction, pdfPending] = useActionState(
     async (prev: Parameters<typeof uploadStudyPdf>[0], fd: FormData) => {
+      if (driveUpload) {
+        const file = fd.get("file");
+        if (file instanceof File && file.size) {
+          try {
+            const pathname = await uploadResearchDrive(tenantSlug, "study", reviewId, file, { studyId: study.id });
+            fd.delete("file");
+            fd.set("pathname", pathname);
+            fd.set("fileName", file.name);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "The Drive upload failed.";
+            toast.error(message);
+            return { message };
+          }
+        }
+      }
       const res = await uploadStudyPdf(prev, fd);
       if (res?.message) toast.error(res.message);
       else if (res?.success) toast.success(res.success);
@@ -365,7 +387,7 @@ export function StudyFourPassReader({
   const [splitPdf, setSplitPdf] = useState(false);
   const [isMetaDirty, setIsMetaDirty] = useState(false);
 
-  const [metaState, metaAction, metaPending] = useActionState(
+  const [metaState, metaAction, metaPending] = useDraftAction(`reading:${study.id}`,
     async (prev: Parameters<typeof updateStudyReadingAndGaps>[0], fd: FormData) => {
       const res = await updateStudyReadingAndGaps(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -383,7 +405,7 @@ export function StudyFourPassReader({
   const [revisions, setRevisions] = useState(() => new Map(values.map((v) => [v.fieldId, v.revision])));
   const [isExtractionDirty, setIsExtractionDirty] = useState(false);
 
-  const [extState, extAction, extPending] = useActionState(
+  const [extState, extAction, extPending] = useDraftAction(`extraction:${study.id}`,
     async (prev: Parameters<typeof saveStudyExtractionBatch>[0], fd: FormData) => {
       const res = await saveStudyExtractionBatch(prev, fd);
       if (res?.message) toast.error(res.message);
@@ -401,24 +423,7 @@ export function StudyFourPassReader({
     undefined,
   );
 
-  const [autosave, setAutosave] = useState(false);
-  const [edits, setEdits] = useState(0);
-  useEffect(() => {
-    if (
-      !autosave ||
-      (!isMetaDirty && !isExtractionDirty) ||
-      extPending ||
-      metaPending ||
-      extState?.message ||
-      metaState?.message
-    )
-      return;
-    const timer = setTimeout(() => {
-      if (isExtractionDirty) extFormRef.current?.requestSubmit();
-      if (isMetaDirty) metaFormRef.current?.requestSubmit();
-    }, 3000);
-    return () => clearTimeout(timer);
-  }, [autosave, edits, isExtractionDirty, isMetaDirty, extPending, metaPending, extState, metaState]);
+
   const isDirty = isExtractionDirty || isMetaDirty;
 
   // Warn on browser reload/tab close when unsaved edits exist
@@ -709,12 +714,6 @@ export function StudyFourPassReader({
             </div>
           )}
 
-          {canContribute && (
-            <label className="inline-flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={autosave} onChange={(e) => setAutosave(e.target.checked)} />
-              Autosave extraction and notes after 3 seconds of inactivity
-            </label>
-          )}
           {/* Form 1: Technical extraction values (Sheet 2) */}
           <form
             ref={extFormRef}
@@ -726,10 +725,10 @@ export function StudyFourPassReader({
             }}
             onChange={() => {
               setIsExtractionDirty(true);
-              setEdits((n) => n + 1);
             }}
             className="mt-5 space-y-3 rounded-md border border-slate-200 bg-surface p-4"
           >
+            <DraftStatus name={`extraction:${study.id}`} />
             <input type="hidden" name="tenantSlug" value={tenantSlug} />
             <input type="hidden" name="reviewId" value={reviewId} />
             <input type="hidden" name="studyId" value={study.id} />
@@ -1062,10 +1061,10 @@ export function StudyFourPassReader({
             }}
             onChange={() => {
               setIsMetaDirty(true);
-              setEdits((n) => n + 1);
             }}
             className="mt-5 space-y-4 rounded-md border border-slate-200 bg-surface p-4"
           >
+            <DraftStatus name={`reading:${study.id}`} />
             <input type="hidden" name="tenantSlug" value={tenantSlug} />
             <input type="hidden" name="reviewId" value={reviewId} />
             <input type="hidden" name="studyId" value={study.id} />

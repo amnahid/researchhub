@@ -7,6 +7,7 @@ import { db } from "@/db";
 import {
   literatureReviews,
   reviewCriteria,
+  reviewObjectives,
   reviewQuestions,
   reviewStudies,
   reviewProtocolChanges,
@@ -188,7 +189,7 @@ export async function manageReview(fd: FormData) {
           createdById: ctx.user.id,
         });
       await tx.insert(reviewChecklists).values([...initialChecklistRows(id), ...prismaChecklistRows(id)]);
-      for (const table of [reviewQuestions, reviewCriteria]) {
+      for (const table of [reviewObjectives, reviewQuestions, reviewCriteria]) {
         const items = await tx.select().from(table).where(eq(table.reviewId, source.id));
         for (const item of items)
           await tx.insert(table).values({ ...item, id: crypto.randomUUID(), reviewId: id, createdAt: new Date() });
