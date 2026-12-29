@@ -19,10 +19,17 @@ import {
   type ExtractionValueStatus,
   type StudyRelevanceLevel,
 } from "@/lib/extraction-templates";
+import {
+  EXTRACTION_VERIFICATION_STATUS_LABELS,
+  STUDY_DESIGN_LABELS,
+  type ExtractionVerificationStatus,
+  type StudyDesignType,
+} from "@/lib/extraction-verification";
 import { isProseExtractionField } from "@/lib/slr-ux";
 import { useToast } from "@/components/toast";
 import { Button, Card, FormMessage, cn } from "@/components/ui";
 import { StudyPdfPreview } from "../study-pdf-preview";
+import type { PdfVersionOption } from "./extraction-verification";
 import {
   addExtractionField,
   applyExtractionTemplate,
@@ -47,6 +54,7 @@ export type FieldRow = {
 };
 
 export type ExtractionValueRow = {
+  id?: string;
   revision: number;
   fieldId: string;
   status: ExtractionValueStatus;
@@ -54,7 +62,12 @@ export type ExtractionValueRow = {
   unit: string | null;
   conditionNote: string | null;
   sourceLocation: string | null;
+  pdfVersionId?: string | null;
   isPilot: boolean;
+  verificationStatus?: ExtractionVerificationStatus;
+  verifiedById?: string | null;
+  verificationNote?: string | null;
+  updatedById?: string | null;
 };
 
 export type StudyOption = {
@@ -77,6 +90,7 @@ export type StudyDetail = {
   readingStatus: string;
   passCompleted: number;
   discoveryMethod: string;
+  studyDesign?: StudyDesignType | null;
   seededFromStudyId: string | null;
   relevance: StudyRelevanceLevel | null;
   relevanceReason: string | null;
@@ -320,6 +334,9 @@ export function StudyFourPassReader({
   initialStarterOnly = false,
   advancedExtraction = false,
   extractionTemplate = null,
+  extractionVerificationMode = "single",
+  pdfVersions = [],
+  citedValueIds = [],
   study,
   otherStudies,
   researchQuestions,
@@ -338,6 +355,9 @@ export function StudyFourPassReader({
   initialStarterOnly?: boolean;
   advancedExtraction?: boolean;
   extractionTemplate?: string | null;
+  extractionVerificationMode?: "single" | "second_reviewer" | "dual_independent";
+  pdfVersions?: PdfVersionOption[];
+  citedValueIds?: string[];
   study: StudyDetail;
   otherStudies: StudyOption[];
   researchQuestions: { id: string; code: string; question: string }[];
@@ -384,6 +404,7 @@ export function StudyFourPassReader({
   );
   const [showAllFields, setShowAllFields] = useState(!advancedExtraction);
   const [starterOnly, setStarterOnly] = useState(advancedExtraction ? initialStarterOnly : false);
+  const [groupByRq, setGroupByRq] = useState(false);
   const [splitPdf, setSplitPdf] = useState(false);
   const [isMetaDirty, setIsMetaDirty] = useState(false);
 
@@ -413,7 +434,13 @@ export function StudyFourPassReader({
         toast.success(res.success);
         setRevisions((current) => {
           const next = new Map(current);
-          for (const id of fd.getAll("fieldIds").map(String)) next.set(id, (current.get(id) ?? 0) + 1);
+          if (res.revisions) {
+            for (const [fid, rev] of Object.entries(res.revisions)) {
+              next.set(fid, rev);
+            }
+          } else {
+            for (const id of fd.getAll("fieldIds").map(String)) next.set(id, (current.get(id) ?? 0) + 1);
+          }
           return next;
         });
         setIsExtractionDirty(false);
@@ -467,6 +494,7 @@ export function StudyFourPassReader({
   };
 
   const valueByField = new Map(values.map((v) => [v.fieldId, v]));
+  const citedValueIdSet = new Set(citedValueIds);
   const rqCodeById = new Map(researchQuestions.map((r) => [r.id, r.code]));
   const selectedRqs = new Set(study.rqIds);
   const passMeta = READING_PASS_META[activePass];
@@ -508,6 +536,18 @@ export function StudyFourPassReader({
           <div className="flex flex-wrap items-center gap-2">
             <code className="rounded bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">{study.paperCode}</code>
             <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">{study.pool}</span>
+            {study.studyDesign && (
+              <span className="rounded-full bg-sky-50 px-2 py-0.5 text-xs font-medium text-sky-800">
+                {STUDY_DESIGN_LABELS[study.studyDesign]}
+              </span>
+            )}
+            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">
+              {extractionVerificationMode === "dual_independent"
+                ? "Dual independent verification"
+                : extractionVerificationMode === "second_reviewer"
+                  ? "Second-reviewer verification"
+                  : "Single-reviewer extraction"}
+            </span>
             {advancedExtraction && (
               <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
                 Pass {study.passCompleted}/4
@@ -745,9 +785,20 @@ export function StudyFourPassReader({
                   <kbd className="rounded bg-slate-100 px-1">Ctrl/Cmd+S</kbd> to save.
                 </p>
               </div>
-              {advancedExtraction && fields.length > 0 && (
+              {fields.length > 0 && (
                 <div className="flex flex-wrap items-center gap-3 text-xs text-slate-700">
-                  {hasStarterFields && (
+                  {researchQuestions.length > 0 && (
+                    <label className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={groupByRq}
+                        onChange={(e) => setGroupByRq(e.target.checked)}
+                        className="size-3.5 accent-indigo-600"
+                      />
+                      Group by RQ
+                    </label>
+                  )}
+                  {advancedExtraction && hasStarterFields && (
                     <label className="flex items-center gap-1.5">
                       <input
                         type="checkbox"
@@ -758,15 +809,17 @@ export function StudyFourPassReader({
                       Starter fields only
                     </label>
                   )}
-                  <label className="flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={showAllFields}
-                      onChange={(e) => setShowAllFields(e.target.checked)}
-                      className="size-3.5 accent-indigo-600"
-                    />
-                    Show all passes
-                  </label>
+                  {advancedExtraction && (
+                    <label className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={showAllFields}
+                        onChange={(e) => setShowAllFields(e.target.checked)}
+                        className="size-3.5 accent-indigo-600"
+                      />
+                      Show all passes
+                    </label>
+                  )}
                 </div>
               )}
             </div>
@@ -786,9 +839,26 @@ export function StudyFourPassReader({
                       : `No ${starterOnly ? "starter " : ""}extraction fields are assigned to Pass ${activePass}. Toggle “Show all passes” or switch passes above.`}
                   </p>
                 )}
-                {fields.map((field) => {
+                {(groupByRq
+                  ? [...fields].sort((a, b) => {
+                      const idxA = a.rqId ? researchQuestions.findIndex((q) => q.id === a.rqId) : 999;
+                      const idxB = b.rqId ? researchQuestions.findIndex((q) => q.id === b.rqId) : 999;
+                      return (idxA === -1 ? 999 : idxA) - (idxB === -1 ? 999 : idxB) || a.position - b.position;
+                    })
+                  : fields
+                ).map((field, idx, arr) => {
                   const inScope = !starterOnly || field.isStarter;
                   const isVisible = inScope && (showAllFields || field.readingPass === activePass);
+                  const prevVisible =
+                    groupByRq && isVisible
+                      ? arr
+                          .slice(0, idx)
+                          .reverse()
+                          .find((f) => (!starterOnly || f.isStarter) && (showAllFields || f.readingPass === activePass))
+                      : undefined;
+                  const rqGroupKey = field.rqId ?? "__general__";
+                  const showRqHeading = groupByRq && isVisible && (prevVisible?.rqId ?? "__none__") !== rqGroupKey;
+                  const rqMeta = field.rqId ? researchQuestions.find((q) => q.id === field.rqId) : null;
                   const existing = valueByField.get(field.id);
                   const currentStatus = statuses[field.id] ?? existing?.status ?? "empty";
                   const selectedMulti = new Set(
@@ -806,10 +876,13 @@ export function StudyFourPassReader({
                   const pilotId = `ext-pilot-${field.id}`;
 
                   return (
-                    <div
-                      key={field.id}
-                      className={cn("rounded-md border border-slate-200 bg-slate-50/50 p-3", !isVisible && "hidden")}
-                    >
+                    <div key={field.id} className={cn(!isVisible && "hidden")}>
+                      {showRqHeading && (
+                        <h4 className="mb-2 mt-1 border-b border-indigo-100 pb-1 text-xs font-semibold text-indigo-800">
+                          {rqMeta ? `${rqMeta.code}: ${rqMeta.question}` : "General / cross-RQ fields"}
+                        </h4>
+                      )}
+                      <div className="rounded-md border border-slate-200 bg-slate-50/50 p-3">
                       <input type="hidden" name="fieldIds" value={field.id} />
                       <input type="hidden" name={"revision__" + field.id} value={revisions.get(field.id) ?? 0} />
                       {field.instructions && <p className="text-xs">{field.instructions}</p>}
@@ -834,6 +907,25 @@ export function StudyFourPassReader({
                           {field.rqId && rqCodeById.has(field.rqId) && (
                             <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
                               {rqCodeById.get(field.rqId)}
+                            </span>
+                          )}
+                          {existing?.id && citedValueIdSet.has(existing.id) && (
+                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
+                              Cited in findings (rev {revisions.get(field.id) ?? existing.revision})
+                            </span>
+                          )}
+                          {extractionVerificationMode !== "single" && existing && existing.status !== "empty" && existing.verificationStatus && (
+                            <span
+                              className={cn(
+                                "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                                existing.verificationStatus === "verified"
+                                  ? "bg-emerald-100 text-emerald-800"
+                                  : existing.verificationStatus === "needs_revision"
+                                    ? "bg-rose-100 text-rose-800"
+                                    : "bg-slate-200 text-slate-700",
+                              )}
+                            >
+                              {EXTRACTION_VERIFICATION_STATUS_LABELS[existing.verificationStatus]}
                             </span>
                           )}
                         </div>
@@ -1010,6 +1102,26 @@ export function StudyFourPassReader({
                               className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
                             />
                           </div>
+                          {pdfVersions.length > 0 && (
+                            <div>
+                              <label htmlFor={`ext-pdf-${field.id}`} className="block text-[11px] font-medium text-slate-600">
+                                PDF version
+                              </label>
+                              <select
+                                id={`ext-pdf-${field.id}`}
+                                name={`pdfVersion__${field.id}`}
+                                defaultValue={existing?.pdfVersionId ?? ""}
+                                className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                              >
+                                <option value="">Current PDF</option>
+                                {pdfVersions.map((pv) => (
+                                  <option key={pv.id} value={pv.id}>
+                                    {pv.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -1032,6 +1144,7 @@ export function StudyFourPassReader({
                           />
                         </div>
                       )}
+                      </div>
                     </div>
                   );
                 })}
@@ -1150,7 +1263,25 @@ export function StudyFourPassReader({
                 </div>
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-3">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label htmlFor="study-meta-design" className="block text-xs font-medium text-slate-700">
+                    Study design (quality scope)
+                  </label>
+                  <select
+                    id="study-meta-design"
+                    name="studyDesign"
+                    defaultValue={study.studyDesign ?? ""}
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-sm text-slate-900"
+                  >
+                    <option value="">Unspecified (shared criteria only)</option>
+                    {Object.entries(STUDY_DESIGN_LABELS).map(([val, lbl]) => (
+                      <option key={val} value={val}>
+                        {lbl}
+                      </option>
+                    ))}
+                  </select>
+                </div>
                 <div>
                   <label htmlFor="study-meta-relevance" className="block text-xs font-medium text-slate-700">
                     Relevance to review
@@ -1169,7 +1300,7 @@ export function StudyFourPassReader({
                     ))}
                   </select>
                 </div>
-                <div className="sm:col-span-2">
+                <div className="lg:col-span-2">
                   <label htmlFor="study-meta-relevance-reason" className="block text-xs font-medium text-slate-700">
                     Relevance reason
                   </label>

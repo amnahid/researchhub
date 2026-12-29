@@ -14,6 +14,7 @@ import {
 } from "@/db/schema";
 import { requireReviewAccess } from "@/lib/review-access";
 import { logActivity } from "@/lib/activity";
+import { flagImpactedFindingsForOutcome } from "@/lib/review-impact";
 import { rubrics } from "./methods";
 
 export async function saveEvidence(fd: FormData) {
@@ -81,7 +82,17 @@ export async function saveEvidence(fd: FormData) {
         !/^(GRADE|CERQual) · (High|Moderate|Low|Very low)$/.test(certainty)
       )
         return "Enter an answer, certainty and rationale.";
-      const row = { reviewId, questionId, answer, certainty, rationale, studyIds };
+      const row = {
+        reviewId,
+        questionId,
+        answer,
+        certainty,
+        rationale,
+        studyIds,
+        impactStatus: "current" as const,
+        impactReviewedById: ctx.user.id,
+        impactReviewedAt: new Date(),
+      };
       const saved = revision
         ? await tx
             .update(reviewAnswers)
@@ -150,6 +161,17 @@ export async function saveEvidence(fd: FormData) {
                   .returning()
               : await tx.insert(reviewOutcomes).values(row).returning();
         if (!saved.length) return "This measurement changed. Reload and compare before saving.";
+        if (op === "remove" || get("id")) {
+          await flagImpactedFindingsForOutcome(tx, {
+            tenantId: ctx.tenant.id,
+            reviewId,
+            outcomeId: saved[0].id,
+            reason:
+              op === "remove"
+                ? `${study.paperCode} outcome "${saved[0].metric}" was removed`
+                : `${study.paperCode} outcome "${saved[0].metric}" amended (rev ${saved[0].revision})`,
+          });
+        }
       } else if (op === "quality" || op === "extraction") {
         const key = get("item");
         const table = op === "quality" ? reviewQualityCriteria : reviewExtractionFields;

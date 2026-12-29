@@ -12,8 +12,11 @@ import { db } from "@/db";
 import {
   libraryReferences,
   projects,
+  reviewAnswers,
   reviewExtractionFields,
   reviewExtractionValues,
+  reviewFindings,
+  reviewFindingSources,
   reviewQualityAssessments,
   reviewQualityCriteria,
   reviewStudies,
@@ -24,6 +27,11 @@ import {
   venues,
 } from "@/db/schema";
 import { formatExtractionCell } from "@/lib/extraction-templates";
+import {
+  STUDY_DESIGN_LABELS,
+  isQualityCriterionApplicable,
+  type StudyDesignType,
+} from "@/lib/extraction-verification";
 import { nextSequenceCode, resolveReviewFeatures } from "@/lib/review-templates";
 import {
   checkComparisonComparability,
@@ -46,6 +54,7 @@ import { deleteQualityCriterion, deleteTaxonomyNode, loadDefaultQualityCriteria 
 import {
   AddQualityCriterionForm,
   AddTaxonomyNodeForm,
+  StudyDesignSelectForm,
   StudyQualityForm,
   StudyTaxonomyForm,
   SynthesisApproachForm,
@@ -66,7 +75,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
   const viewParam = textParam(sp.view);
   const allowedViews = features.qualityAppraisal
     ? ["quality", "answers", "taxonomy", "compare", "charts"]
-    : ["taxonomy", "compare", "charts"];
+    : ["answers", "taxonomy", "compare", "charts"];
   const defaultView = features.qualityAppraisal ? "quality" : "taxonomy";
   const activeView = allowedViews.includes(viewParam) ? viewParam : defaultView;
   const scopeParam = textParam(sp.scope) === "all" ? "all" : "included";
@@ -88,6 +97,9 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
       .select({
         id: reviewStudies.id,
         paperCode: reviewStudies.paperCode,
+        referenceId: reviewStudies.referenceId,
+        studyDesign: reviewStudies.studyDesign,
+        pdfFileName: reviewStudies.pdfFileName,
         rqIds: reviewStudies.rqIds,
         pool: reviewStudies.pool,
         finalDecision: reviewStudies.finalDecision,
@@ -148,10 +160,13 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
 
   const scope = synthesisScope(scopeParam === "all", allStudies);
   const includedStudies = allStudies.filter((s) => s.pool === "formal" && s.finalDecision === "included");
-  const [questions, outcomes, ratings, tenantVenues] = await Promise.all([
+  const [questions, outcomes, ratings, findingsAll, findingSourcesAll, answersAll, tenantVenues] = await Promise.all([
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)),
     db.select().from(reviewOutcomes).where(eq(reviewOutcomes.reviewId, review.id)),
     db.select().from(reviewObservations).where(eq(reviewObservations.reviewId, review.id)),
+    db.select().from(reviewFindings).where(eq(reviewFindings.reviewId, review.id)),
+    db.select().from(reviewFindingSources).where(eq(reviewFindingSources.reviewId, review.id)),
+    db.select({ questionId: reviewAnswers.questionId, impactStatus: reviewAnswers.impactStatus }).from(reviewAnswers).where(eq(reviewAnswers.reviewId, review.id)),
     !features.manuscriptWorkspace && !linkedSubmission
       ? db
           .select({ id: venues.id, name: venues.name })
@@ -160,6 +175,9 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
           .orderBy(asc(venues.name))
       : Promise.resolve([]),
   ]);
+  const unresolvedImpactFindingsCount = findingsAll.filter((f) => f.impactStatus === "needs_review").length;
+  const unresolvedImpactAnswersCount = answersAll.filter((a) => a.impactStatus === "needs_review").length;
+  const totalUnresolvedImpact = unresolvedImpactFindingsCount + unresolvedImpactAnswersCount;
   const qualityPairs = new Map<string, string[]>();
   for (const r of ratings)
     if (r.criterionId) {
@@ -177,17 +195,20 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
         (!sp.theme || taxLinks.some((l) => l.nodeId === sp.theme && l.studyId === st.id)) &&
         (sp.sensitivity !== "yes" ||
           (criteria.length > 0 &&
-            criteria.every((c) =>
-              assessments.some(
-                (a) => a.studyId === st.id && a.criterionId === c.id && (a.judgment === "yes" || a.judgment === "na"),
-              ),
-            ) &&
+            criteria
+              .filter((c) => isQualityCriterionApplicable(c.applicableDesigns, st.studyDesign))
+              .every((c) =>
+                assessments.some(
+                  (a) => a.studyId === st.id && a.criterionId === c.id && (a.judgment === "yes" || a.judgment === "na"),
+                ),
+              ) &&
             assessments.some((a) => a.studyId === st.id && a.judgment === "yes")))),
   );
   const evidenceScope = { tenantSlug: slug, reviewId: review.id, canContribute };
   const studyIds = studies.map((s) => s.id);
+  const studyDesignsById = new Map<string, string | null>(studies.map((s) => [s.id, s.studyDesign]));
 
-  const qualitySummary = summarizeQualityAssessments(criteria, studyIds, assessments);
+  const qualitySummary = summarizeQualityAssessments(criteria, studyIds, assessments, studyDesignsById);
   const valueMap = new Map(extValues.map((v) => [`${v.studyId}:${v.fieldId}`, v]));
   const contextFields = extFields.filter((f) => f.isComparisonContext);
   const comparability = checkComparisonComparability(studyIds, contextFields, valueMap);
@@ -252,9 +273,13 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                       label: `Quality Appraisal (${criteria.length})`,
                       active: activeView === "quality",
                     },
-                    { href: viewHref("answers"), label: "RQ answers", active: activeView === "answers" },
                   ]
                 : []),
+              {
+                href: viewHref("answers"),
+                label: totalUnresolvedImpact > 0 ? `RQ answers (${totalUnresolvedImpact}!)` : "RQ answers",
+                active: activeView === "answers",
+              },
               { href: viewHref("taxonomy"), label: `Taxonomy (${taxNodes.length})`, active: activeView === "taxonomy" },
               { href: viewHref("compare"), label: "Comparison Matrix", active: activeView === "compare" },
               {
@@ -285,6 +310,22 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
             </Link>
           </div>
         </div>
+
+        {totalUnresolvedImpact > 0 && activeView !== "answers" && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+            <span>
+              <strong>Impact review required:</strong> {unresolvedImpactFindingsCount} finding
+              {unresolvedImpactFindingsCount === 1 ? "" : "s"}
+              {unresolvedImpactAnswersCount > 0
+                ? ` and ${unresolvedImpactAnswersCount} overall answer${unresolvedImpactAnswersCount === 1 ? "" : "s"}`
+                : ""}{" "}
+              need review after upstream changes. Final export is paused until reviewed.
+            </span>
+            <Link href={`${baseUrl}?view=answers#impact-review`} className="font-semibold text-amber-900 underline">
+              Review affected findings →
+            </Link>
+          </div>
+        )}
 
         {scope.suffix && (
           <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
@@ -343,8 +384,22 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                   {criteria.map((c) => (
                     <li key={c.id} className="flex items-start justify-between gap-2 px-3 py-2 text-xs">
                       <div>
-                        <span className="font-semibold text-slate-900">{c.code}:</span>{" "}
-                        <span className="text-slate-700">{c.question}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-slate-900">{c.code}:</span>{" "}
+                          <span className="text-slate-700">{c.question}</span>
+                          {c.applicableDesigns && c.applicableDesigns.length > 0 ? (
+                            <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                              Design-specific:{" "}
+                              {c.applicableDesigns
+                                .map((d) => STUDY_DESIGN_LABELS[d as StudyDesignType] ?? d)
+                                .join(", ")}
+                            </span>
+                          ) : (
+                            <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                              Shared (all designs)
+                            </span>
+                          )}
+                        </div>
                         {c.guidance && <div className="mt-0.5 text-[11px] text-slate-500">{c.guidance}</div>}
                       </div>
                       {canContribute && (
@@ -439,7 +494,16 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                           )}
                         </div>
                         <div className="text-right text-slate-600 sm:col-span-3">
-                          {pctYes !== null ? `${pctYes}% Yes (${applicable}/${row.total})` : `Unassessed (0/${row.total})`}
+                          {row.total === 0
+                            ? "No applicable studies"
+                            : pctYes !== null
+                              ? `${pctYes}% Yes (${applicable}/${row.total}${row.notApplicableByDesign ? " appl." : ""})`
+                              : `Unassessed (0/${row.total}${row.notApplicableByDesign ? " appl." : ""})`}
+                          {row.notApplicableByDesign ? (
+                            <span className="block text-[10px] text-slate-400">
+                              {row.notApplicableByDesign} N/A by design
+                            </span>
+                          ) : null}
                         </div>
                       </div>
                     );
@@ -495,6 +559,14 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                           <tr key={st.id}>
                             <th>{st.paperCode}</th>
                             {criteria.map((c) => {
+                              const applicable = isQualityCriterionApplicable(c.applicableDesigns, st.studyDesign);
+                              if (!applicable) {
+                                return (
+                                  <td key={c.id} className="bg-slate-50 p-1 text-center text-[11px] text-slate-400">
+                                    N/A (design)
+                                  </td>
+                                );
+                              }
                               const a = assessments.find((a) => a.criterionId === c.id && a.studyId === st.id);
                               return (
                                 <td
@@ -520,22 +592,110 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                     </table>
                   </Card>
                 )}
+                {(() => {
+                  const concernRows = criteria
+                    .map((c) => {
+                      const flaggedStudies = studies.filter((st) =>
+                        assessments.some(
+                          (a) =>
+                            a.criterionId === c.id &&
+                            a.studyId === st.id &&
+                            (a.judgment === "no" || a.judgment === "unclear"),
+                        ),
+                      );
+                      if (flaggedStudies.length === 0) return null;
+                      const flaggedStudyIds = new Set(flaggedStudies.map((s) => s.id));
+                      const linkedFindings = findingsAll.filter((f) =>
+                        findingSourcesAll.some((src) => src.findingId === f.id && flaggedStudyIds.has(src.studyId)),
+                      );
+                      return { criterion: c, flaggedStudies, linkedFindings };
+                    })
+                    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+                  if (concernRows.length === 0) return null;
+                  return (
+                    <Card className="space-y-2 border-rose-200 bg-rose-50/40">
+                      <h3 className="text-sm font-semibold text-rose-950">Quality concerns &amp; affected findings</h3>
+                      <p className="text-xs text-rose-900">
+                        Criteria scored <strong>No</strong> or <strong>Unclear</strong> are traced to any structured findings citing those studies.
+                      </p>
+                      <ul className="space-y-1.5 text-xs">
+                        {concernRows.map(({ criterion, flaggedStudies, linkedFindings }) => (
+                          <li key={criterion.id} className="rounded border border-rose-200 bg-surface px-3 py-2">
+                            <div>
+                              <strong className="text-slate-900">{criterion.code}:</strong> {criterion.question} —{" "}
+                              <span className="text-rose-800">
+                                {flaggedStudies.map((s) => s.paperCode).join(", ")}
+                              </span>
+                            </div>
+                            {linkedFindings.length > 0 && (
+                              <div className="mt-1 flex flex-wrap gap-2 text-[11px]">
+                                <span className="text-slate-500">Affected findings:</span>
+                                {linkedFindings.map((f) => (
+                                  <Link
+                                    key={f.id}
+                                    href={`${baseUrl}?view=answers#finding-${f.id}`}
+                                    className="font-medium text-indigo-700 underline"
+                                  >
+                                    {f.title}
+                                  </Link>
+                                ))}
+                              </div>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </Card>
+                  );
+                })()}
                 {studies.map((st) => {
-                  const existingMap: Record<string, { judgment: QualityJudgment; note: string | null }> = {};
+                  const existingMap: Record<
+                    string,
+                    { judgment: QualityJudgment; note: string | null; evidenceLocation?: string | null }
+                  > = {};
                   for (const a of assessments) {
                     if (a.studyId === st.id) {
-                      existingMap[a.criterionId] = { judgment: a.judgment, note: a.note };
+                      existingMap[a.criterionId] = {
+                        judgment: a.judgment,
+                        note: a.note,
+                        evidenceLocation: a.evidenceLocation,
+                      };
                     }
                   }
                   return (
                     <Card key={st.id}>
                       <details id={"quality-" + st.id} open={studies.length <= 3}>
-                        <summary className="cursor-pointer">Appraise {st.paperCode}</summary>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
-                            {st.paperCode}
-                          </code>
-                          <h3 className="font-semibold text-slate-900">{st.title}</h3>
+                        <summary className="cursor-pointer">
+                          Appraise {st.paperCode}
+                          {st.studyDesign ? (
+                            <span className="ml-2 rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-800">
+                              {STUDY_DESIGN_LABELS[st.studyDesign]}
+                            </span>
+                          ) : null}
+                        </summary>
+                        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
+                              {st.paperCode}
+                            </code>
+                            <h3 className="font-semibold text-slate-900">{st.title}</h3>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3">
+                            <Link
+                              href={`${ctx.basePath}/library/${st.referenceId}?study=${st.id}`}
+                              className="text-xs font-medium text-indigo-700 underline"
+                            >
+                              Open PDF reader
+                            </Link>
+                            {canContribute && (
+                              <StudyDesignSelectForm
+                                tenantSlug={ctx.tenant.slug}
+                                reviewId={review.id}
+                                studyId={st.id}
+                                paperCode={st.paperCode}
+                                studyDesign={st.studyDesign}
+                              />
+                            )}
+                          </div>
                         </div>
                         {canContribute ? (
                           <StudyQualityForm
@@ -543,19 +703,22 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                             reviewId={review.id}
                             studyId={st.id}
                             paperCode={st.paperCode}
+                            studyDesign={st.studyDesign}
                             criteria={criteria}
                             existingMap={existingMap}
                           />
                         ) : (
                           <div className="mt-2 flex flex-wrap gap-1.5 text-xs">
-                            {criteria.map((c) => {
-                              const ex = existingMap[c.id];
-                              return (
-                                <span key={c.id} className="rounded bg-slate-100 px-2 py-0.5 text-slate-700">
-                                  <strong>{c.code}:</strong> {ex ? ex.judgment.toUpperCase() : "Unassessed"}
-                                </span>
-                              );
-                            })}
+                            {criteria
+                              .filter((c) => isQualityCriterionApplicable(c.applicableDesigns, st.studyDesign))
+                              .map((c) => {
+                                const ex = existingMap[c.id];
+                                return (
+                                  <span key={c.id} className="rounded bg-slate-100 px-2 py-0.5 text-slate-700">
+                                    <strong>{c.code}:</strong> {ex ? ex.judgment.toUpperCase() : "Unassessed"}
+                                  </span>
+                                );
+                              })}
                           </div>
                         )}
                       </details>

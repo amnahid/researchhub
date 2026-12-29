@@ -4,6 +4,9 @@ import {
   reviewCriteria,
   reviewDirections,
   reviewExtractionFields,
+  reviewExtractionValues,
+  reviewFindings,
+  reviewAnswers,
   reviewImportBatches,
   reviewObjectives,
   reviewProtocolImports,
@@ -44,6 +47,9 @@ export async function Dashboard({
     objectives,
     extFields,
     searches,
+    extValues,
+    flaggedFindings,
+    flaggedAnswers,
   ] = await Promise.all([
     db
       .select({
@@ -108,7 +114,30 @@ export async function Dashboard({
       .select({ id: reviewSearches.id })
       .from(reviewSearches)
       .where(and(eq(reviewSearches.reviewId, review.id), eq(reviewSearches.tenantId, review.tenantId))),
+    db
+      .select({ status: reviewExtractionValues.status, verificationStatus: reviewExtractionValues.verificationStatus })
+      .from(reviewExtractionValues)
+      .where(and(eq(reviewExtractionValues.reviewId, review.id), eq(reviewExtractionValues.tenantId, review.tenantId))),
+    db
+      .select({ id: reviewFindings.id })
+      .from(reviewFindings)
+      .where(
+        and(
+          eq(reviewFindings.reviewId, review.id),
+          eq(reviewFindings.tenantId, review.tenantId),
+          eq(reviewFindings.impactStatus, "needs_review"),
+        ),
+      ),
+    db
+      .select({ id: reviewAnswers.id })
+      .from(reviewAnswers)
+      .where(and(eq(reviewAnswers.reviewId, review.id), eq(reviewAnswers.impactStatus, "needs_review"))),
   ]);
+  const unresolvedImpactCount = flaggedFindings.length + flaggedAnswers.length;
+  const pendingVerificationCount =
+    review.extractionVerificationMode === "second_reviewer"
+      ? extValues.filter((v) => v.status !== "empty" && v.verificationStatus !== "verified").length
+      : 0;
   const activeImport = draftImports.find((d) => d.status !== "applied");
   const unverifiedCriticalImportCount = draftImports
     .filter((d) => d.status !== "applied")
@@ -193,9 +222,11 @@ export async function Dashboard({
                     ? ["Review disagreements", "/screening?view=conflicts"]
                     : done < papers.length
                       ? ["Check pending votes", "/screening"]
-                      : papers.some((p) => p.decision === "included")
-                        ? ["Review included studies", "/studies?pool=included"]
-                        : ["Check screening outcomes", "/screening?view=decided"];
+                      : unresolvedImpactCount > 0
+                        ? ["Review synthesis impact", "/synthesis?view=answers#impact-review"]
+                        : papers.some((p) => p.decision === "included")
+                          ? ["Review included studies", "/studies?pool=included"]
+                          : ["Check screening outcomes", "/screening?view=decided"];
   const missingFullTextCount = papers.filter(
     (p) => p.decision === "pending" && p.stage === "full_text" && p.retrieval !== "not_retrieved" && !p.pdfFileName,
   ).length;
@@ -210,6 +241,8 @@ export async function Dashboard({
       draftImportBatches={draftSearchBatches.length}
       openEscalations={openEscalations.length}
       missingFullText={missingFullTextCount}
+      unresolvedImpactCount={unresolvedImpactCount}
+      pendingVerificationCount={pendingVerificationCount}
     />
   );
 }

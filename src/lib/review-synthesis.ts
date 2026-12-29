@@ -7,6 +7,7 @@
 
 import { cleanCitationKey } from "./bibtex";
 import { toCsv } from "./csv";
+import { isQualityCriterionApplicable } from "./extraction-verification";
 import type { ExtractableValueShape } from "./extraction-templates";
 
 export type VenueReviewPolicy = "yes" | "conditional" | "no" | "unknown";
@@ -225,12 +226,15 @@ export type QualitySummaryRow = {
   na: number;
   unassessed: number;
   total: number;
+  applicableDesigns?: string[];
+  notApplicableByDesign?: number;
 };
 
 export function summarizeQualityAssessments(
-  criteria: { id: string; code: string; question: string }[],
+  criteria: { id: string; code: string; question: string; applicableDesigns?: readonly string[] | null }[],
   studyIds: string[],
   assessments: { studyId: string; criterionId: string; judgment: QualityJudgment }[],
+  studyDesignsById?: Map<string, string | null | undefined>,
 ): QualitySummaryRow[] {
   const studySet = new Set(studyIds);
   const byKey = new Map<string, QualityJudgment>();
@@ -240,13 +244,19 @@ export function summarizeQualityAssessments(
     }
   }
   return criteria.map((c) => {
+    const designs = c.applicableDesigns ? [...c.applicableDesigns] : [];
+    const applicableIds =
+      designs.length > 0 && studyDesignsById
+        ? studyIds.filter((sid) => isQualityCriterionApplicable(designs, studyDesignsById.get(sid)))
+        : studyIds;
+    const notApplicableByDesign = studyIds.length - applicableIds.length;
     let yes = 0;
     let partial = 0;
     let no = 0;
     let unclear = 0;
     let na = 0;
     let unassessed = 0;
-    for (const sid of studyIds) {
+    for (const sid of applicableIds) {
       const j = byKey.get(`${sid}:${c.id}`);
       if (!j) unassessed += 1;
       else if (j === "yes") yes += 1;
@@ -265,7 +275,9 @@ export function summarizeQualityAssessments(
       unclear,
       na,
       unassessed,
-      total: studyIds.length,
+      total: applicableIds.length,
+      applicableDesigns: designs,
+      notApplicableByDesign,
     };
   });
 }
@@ -326,7 +338,13 @@ export function renderQualitySvg(summary: QualitySummaryRow[], scope = ""): stri
         .join("");
       const applicable = r.yes + r.partial + r.no + r.unclear;
       const pct = applicable > 0 ? Math.round((r.yes / applicable) * 100) : 0;
-      const statLabel = applicable > 0 ? `${pct}% Yes (${applicable}/${r.total})` : `Unassessed (0/${r.total})`;
+      const designSuffix = r.notApplicableByDesign && r.notApplicableByDesign > 0 ? " appl." : "";
+      const statLabel =
+        r.total === 0
+          ? "No applicable studies"
+          : applicable > 0
+            ? `${pct}% Yes (${applicable}/${r.total}${designSuffix})`
+            : `Unassessed (0/${r.total}${designSuffix})`;
       return `<text x="16" y="${y + 14}" font-size="12" font-weight="600" fill="#1e293b">${escapeXml(r.code)}</text><rect x="${barX}" y="${y}" width="${barW}" height="20" fill="#f1f5f9" />${rects}<text x="${barX + barW + 10}" y="${y + 14}" font-size="11" fill="#475569">${escapeXml(statLabel)}</text>`;
     })
     .join("\n");

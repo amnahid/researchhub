@@ -12,6 +12,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import {
   QUALITY_JUDGMENTS,
+  STUDY_DESIGN_TYPES,
   SYNTHESIS_APPROACHES,
   literatureReviews,
   reviewStudies,
@@ -19,9 +20,11 @@ import {
   reviewQualityCriteria,
   reviewStudyTaxonomy,
   reviewTaxonomyNodes,
+  studyPdfHistory,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
+import { flagImpactedFindingsForStudy } from "@/lib/review-impact";
 import { defaultQualityCriteriaRows } from "@/lib/review-synthesis";
 import { nextSequenceCode } from "@/lib/review-templates";
 import { requireReviewAccess } from "@/lib/review-access";
@@ -87,6 +90,15 @@ export async function addQualityCriterion(_prev: FormState, formData: FormData):
     return { message: "Please check the criterion fields.", errors: z.flattenError(parsed.error).fieldErrors };
   }
   const d = parsed.data;
+  const validDesignSet = new Set<string>(STUDY_DESIGN_TYPES);
+  const applicableDesigns = [
+    ...new Set(
+      formData
+        .getAll("applicableDesigns")
+        .map((v) => String(v).trim())
+        .filter((v) => validDesignSet.has(v)),
+    ),
+  ];
 
   const outcome = await db.transaction(async (tx) => {
     const existing = await tx
@@ -109,6 +121,7 @@ export async function addQualityCriterion(_prev: FormState, formData: FormData):
       code,
       question: d.question,
       guidance: d.guidance || null,
+      applicableDesigns,
       position: nextPos,
     });
     await tx
@@ -143,6 +156,45 @@ export async function deleteQualityCriterion(formData: FormData): Promise<FormSt
   return { success: `Removed ${deleted.code}` };
 }
 
+export async function updateStudyDesign(_prev: FormState, formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const studyId = String(formData.get("studyId") ?? "").trim();
+  const rawDesign = String(formData.get("studyDesign") ?? "").trim();
+
+  const parsedDesign = z.enum(["", ...STUDY_DESIGN_TYPES]).safeParse(rawDesign);
+  if (!parsedDesign.success) return { message: "Choose a valid study design." };
+
+  const [study] = await db
+    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+    .from(reviewStudies)
+    .where(
+      and(eq(reviewStudies.id, studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)),
+    );
+  if (!study) return { message: "Study not found in this review." };
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(reviewStudies)
+      .set({ studyDesign: parsedDesign.data === "" ? null : parsedDesign.data, updatedAt: new Date() })
+      .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `set study design for ${study.paperCode} to ${parsedDesign.data || "unspecified"}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshSynthesis(ctx.basePath, review.id);
+  return { success: `Updated study design for ${study.paperCode}` };
+}
+
 export async function saveStudyQualityBatch(_prev: FormState, formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
@@ -165,7 +217,7 @@ export async function saveStudyQualityBatch(_prev: FormState, formData: FormData
   if (submittedIds.length === 0) return { message: "No quality criteria submitted." };
 
   const validCriteria = await db
-    .select({ id: reviewQualityCriteria.id })
+    .select({ id: reviewQualityCriteria.id, code: reviewQualityCriteria.code })
     .from(reviewQualityCriteria)
     .where(
       and(
@@ -176,14 +228,23 @@ export async function saveStudyQualityBatch(_prev: FormState, formData: FormData
     );
   if (validCriteria.length === 0) return { message: "No valid quality criteria found." };
 
+  const validPdfVersions = await db
+    .select({ id: studyPdfHistory.id })
+    .from(studyPdfHistory)
+    .where(eq(studyPdfHistory.studyId, studyId));
+  const validPdfVersionIds = new Set(validPdfVersions.map((v) => v.id));
+
   const judgmentSchema = z.enum(QUALITY_JUDGMENTS);
   const upserts: {
     tenantId: string;
     reviewId: string;
     studyId: string;
     criterionId: string;
+    code: string;
     judgment: (typeof QUALITY_JUDGMENTS)[number];
     note: string | null;
+    evidenceLocation: string | null;
+    pdfVersionId: string | null;
     assessedById: string;
     updatedAt: Date;
   }[] = [];
@@ -199,22 +260,53 @@ export async function saveStudyQualityBatch(_prev: FormState, formData: FormData
     if (!parsed.success) {
       return { message: "Choose a valid quality judgment." };
     }
+    const pvRaw = String(formData.get(`pdfVersion__${c.id}`) ?? "").trim();
     upserts.push({
       tenantId: ctx.tenant.id,
       reviewId: review.id,
       studyId,
       criterionId: c.id,
+      code: c.code,
       judgment: parsed.data,
       note:
         String(formData.get(`note__${c.id}`) ?? "")
           .trim()
           .slice(0, 500) || null,
+      evidenceLocation:
+        String(formData.get(`evidence__${c.id}`) ?? "")
+          .trim()
+          .slice(0, 300) || null,
+      pdfVersionId: pvRaw && validPdfVersionIds.has(pvRaw) ? pvRaw : null,
       assessedById: ctx.user.id,
       updatedAt: new Date(),
     });
   }
 
+  let flaggedCount = 0;
   await db.transaction(async (tx) => {
+    const prior = await tx
+      .select({ criterionId: reviewQualityAssessments.criterionId, judgment: reviewQualityAssessments.judgment })
+      .from(reviewQualityAssessments)
+      .where(
+        and(
+          eq(reviewQualityAssessments.tenantId, ctx.tenant.id),
+          eq(reviewQualityAssessments.reviewId, review.id),
+          eq(reviewQualityAssessments.studyId, studyId),
+        ),
+      );
+    const priorByCrit = new Map(prior.map((p) => [p.criterionId, p.judgment]));
+    const changedCodes: string[] = [];
+    for (const row of upserts) {
+      const prevJ = priorByCrit.get(row.criterionId);
+      if (prevJ && prevJ !== row.judgment) changedCodes.push(row.code);
+    }
+    for (const cid of clearedIds) {
+      if (priorByCrit.has(cid)) {
+        const crit = validCriteria.find((vc) => vc.id === cid);
+        if (crit) changedCodes.push(crit.code);
+      }
+    }
+
     if (clearedIds.length > 0) {
       await tx
         .delete(reviewQualityAssessments)
@@ -228,18 +320,31 @@ export async function saveStudyQualityBatch(_prev: FormState, formData: FormData
         );
     }
     for (const row of upserts) {
+      const { code: _code, ...dbRow } = row;
+      void _code;
       await tx
         .insert(reviewQualityAssessments)
-        .values(row)
+        .values(dbRow)
         .onConflictDoUpdate({
           target: [reviewQualityAssessments.studyId, reviewQualityAssessments.criterionId],
           set: {
-            judgment: row.judgment,
-            note: row.note,
-            assessedById: row.assessedById,
-            updatedAt: row.updatedAt,
+            judgment: dbRow.judgment,
+            note: dbRow.note,
+            evidenceLocation: dbRow.evidenceLocation,
+            pdfVersionId: dbRow.pdfVersionId,
+            assessedById: dbRow.assessedById,
+            updatedAt: dbRow.updatedAt,
           },
         });
+    }
+    if (changedCodes.length > 0 && study) {
+      const impact = await flagImpactedFindingsForStudy(tx, {
+        tenantId: ctx.tenant.id,
+        reviewId: review.id,
+        studyId,
+        reason: `${study.paperCode} quality assessment changed (${changedCodes.join(", ")})`,
+      });
+      flaggedCount = impact.flaggedFindingIds.length;
     }
     await tx
       .update(literatureReviews)
@@ -249,7 +354,7 @@ export async function saveStudyQualityBatch(_prev: FormState, formData: FormData
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `updated quality appraisal (${upserts.length} scored)`,
+        action: `updated quality appraisal (${upserts.length} scored)${flaggedCount > 0 ? ` — ${flaggedCount} finding${flaggedCount === 1 ? "" : "s"} flagged for impact review` : ""}`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
@@ -259,7 +364,12 @@ export async function saveStudyQualityBatch(_prev: FormState, formData: FormData
   });
 
   refreshSynthesis(ctx.basePath, review.id);
-  return { success: "Quality appraisal saved" };
+  return {
+    success:
+      flaggedCount > 0
+        ? `Quality appraisal saved (${flaggedCount} finding${flaggedCount === 1 ? "" : "s"} flagged for impact review)`
+        : "Quality appraisal saved",
+  };
 }
 
 // ---------------- INTERACTIVE TAXONOMY (§26) ----------------

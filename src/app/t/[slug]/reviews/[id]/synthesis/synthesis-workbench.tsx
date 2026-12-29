@@ -2,7 +2,12 @@
 
 import { useDraftAction, DraftStatus } from "../draft";
 
-import { useState } from "react";
+import { useActionState, useState } from "react";
+import {
+  STUDY_DESIGN_LABELS,
+  isQualityCriterionApplicable,
+  type StudyDesignType,
+} from "@/lib/extraction-verification";
 import {
   QUALITY_JUDGMENT_LABELS,
   SYNTHESIS_APPROACH_META,
@@ -17,7 +22,62 @@ import {
   saveStudyQualityBatch,
   saveStudyTaxonomy,
   saveSynthesisApproach,
+  updateStudyDesign,
 } from "./actions";
+
+export function StudyDesignSelectForm({
+  tenantSlug,
+  reviewId,
+  studyId,
+  paperCode,
+  studyDesign,
+}: {
+  tenantSlug: string;
+  reviewId: string;
+  studyId: string;
+  paperCode: string;
+  studyDesign: StudyDesignType | null;
+}) {
+  const toast = useToast();
+  const [state, formAction, pending] = useActionState(
+    async (prev: Parameters<typeof updateStudyDesign>[0], fd: FormData) => {
+      const res = await updateStudyDesign(prev, fd);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) toast.success(res.success);
+      return res;
+    },
+    undefined,
+  );
+
+  return (
+    <form action={formAction} className="flex flex-wrap items-center gap-2 text-xs">
+      <input type="hidden" name="tenantSlug" value={tenantSlug} />
+      <input type="hidden" name="reviewId" value={reviewId} />
+      <input type="hidden" name="studyId" value={studyId} />
+      <label htmlFor={`study-design-${studyId}`} className="font-medium text-slate-600">
+        Design:
+      </label>
+      <select
+        id={`study-design-${studyId}`}
+        name="studyDesign"
+        aria-label={`Study design for ${paperCode}`}
+        defaultValue={studyDesign ?? ""}
+        className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+      >
+        <option value="">Unspecified (shared criteria only)</option>
+        {Object.entries(STUDY_DESIGN_LABELS).map(([val, lbl]) => (
+          <option key={val} value={val}>
+            {lbl}
+          </option>
+        ))}
+      </select>
+      <Button type="submit" variant="secondary" disabled={pending} className="px-2 py-1 text-xs">
+        {pending ? "Saving…" : "Save design"}
+      </Button>
+      {state?.message && <span className="text-rose-600">{state.message}</span>}
+    </form>
+  );
+}
 
 export function AddQualityCriterionForm({
   tenantSlug,
@@ -83,6 +143,24 @@ export function AddQualityCriterionForm({
           />
         </div>
       </div>
+      <fieldset className="space-y-1.5">
+        <legend className="text-xs font-medium text-slate-700">
+          Applies to study designs (leave unchecked for shared criteria across all studies)
+        </legend>
+        <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs text-slate-700">
+          {Object.entries(STUDY_DESIGN_LABELS).map(([val, lbl]) => (
+            <label key={val} className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                name="applicableDesigns"
+                value={val}
+                className="size-3.5 accent-indigo-600"
+              />
+              {lbl}
+            </label>
+          ))}
+        </div>
+      </fieldset>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <details open={Boolean(state?.errors?.code?.length)} className="text-xs text-slate-500">
           <summary className="cursor-pointer select-none hover:text-slate-700">Custom code (optional)</summary>
@@ -113,6 +191,7 @@ export function StudyQualityForm({
   reviewId,
   studyId,
   paperCode,
+  studyDesign = null,
   criteria,
   existingMap,
 }: {
@@ -120,8 +199,15 @@ export function StudyQualityForm({
   reviewId: string;
   studyId: string;
   paperCode: string;
-  criteria: { id: string; code: string; question: string; guidance: string | null }[];
-  existingMap: Record<string, { judgment: QualityJudgment; note: string | null }>;
+  studyDesign?: StudyDesignType | null;
+  criteria: {
+    id: string;
+    code: string;
+    question: string;
+    guidance: string | null;
+    applicableDesigns?: string[];
+  }[];
+  existingMap: Record<string, { judgment: QualityJudgment; note: string | null; evidenceLocation?: string | null }>;
 }) {
   const toast = useToast();
   const [state, formAction, pending] = useDraftAction(`quality:${studyId}`,
@@ -134,58 +220,107 @@ export function StudyQualityForm({
     undefined,
   );
 
+  const sharedCriteria = criteria.filter((c) => !c.applicableDesigns || c.applicableDesigns.length === 0);
+  const designApplicableCriteria = criteria.filter(
+    (c) => c.applicableDesigns && c.applicableDesigns.length > 0 && isQualityCriterionApplicable(c.applicableDesigns, studyDesign),
+  );
+  const skippedCriteria = criteria.filter(
+    (c) => c.applicableDesigns && c.applicableDesigns.length > 0 && !isQualityCriterionApplicable(c.applicableDesigns, studyDesign),
+  );
+
+  const renderRows = (rows: typeof criteria) => (
+    <div className="divide-y divide-slate-100 rounded-md border border-slate-200">
+      {rows.map((c) => {
+        const ex = existingMap[c.id];
+        return (
+          <div key={c.id} className="grid items-start gap-2 p-2.5 text-xs sm:grid-cols-12">
+            <input type="hidden" name="criterionIds" value={c.id} />
+            <div className="sm:col-span-5">
+              <span className="font-semibold text-slate-900">{c.code}</span>{" "}
+              <span className="text-slate-700">{c.question}</span>
+              {c.guidance && <div className="mt-0.5 text-[11px] text-slate-500">{c.guidance}</div>}
+            </div>
+            <div className="sm:col-span-2">
+              <label htmlFor={`qa-${studyId}-${c.id}`} className="sr-only">
+                Judgment for {paperCode} {c.code}
+              </label>
+              <select
+                id={`qa-${studyId}-${c.id}`}
+                name={`judgment__${c.id}`}
+                defaultValue={ex?.judgment ?? ""}
+                className="block w-full rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+              >
+                <option value="">Not assessed</option>
+                {Object.entries(QUALITY_JUDGMENT_LABELS).map(([val, lbl]) => (
+                  <option key={val} value={val}>
+                    {lbl}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <label htmlFor={`qa-ev-${studyId}-${c.id}`} className="sr-only">
+                Supporting passage for {paperCode} {c.code}
+              </label>
+              <input
+                id={`qa-ev-${studyId}-${c.id}`}
+                type="text"
+                name={`evidence__${c.id}`}
+                defaultValue={ex?.evidenceLocation ?? ""}
+                placeholder="Page / section / passage"
+                className="block w-full rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label htmlFor={`qa-note-${studyId}-${c.id}`} className="sr-only">
+                Note for {paperCode} {c.code}
+              </label>
+              <input
+                id={`qa-note-${studyId}-${c.id}`}
+                type="text"
+                name={`note__${c.id}`}
+                defaultValue={ex?.note ?? ""}
+                placeholder="Justification / rationale"
+                className="block w-full rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+              />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
   return (
-    <form action={formAction} className="mt-3 space-y-2.5">
+    <form action={formAction} className="mt-3 space-y-3">
       <DraftStatus name={`quality:${studyId}`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <input type="hidden" name="studyId" value={studyId} />
       <FormMessage error={state?.message} />
-      <div className="divide-y divide-slate-100 rounded-md border border-slate-200">
-        {criteria.map((c) => {
-          const ex = existingMap[c.id];
-          return (
-            <div key={c.id} className="grid items-center gap-2 p-2.5 text-xs sm:grid-cols-12">
-              <input type="hidden" name="criterionIds" value={c.id} />
-              <div className="sm:col-span-6">
-                <span className="font-semibold text-slate-900">{c.code}</span>{" "}
-                <span className="text-slate-700">{c.question}</span>
-              </div>
-              <div className="sm:col-span-2">
-                <label htmlFor={`qa-${studyId}-${c.id}`} className="sr-only">
-                  Judgment for {paperCode} {c.code}
-                </label>
-                <select
-                  id={`qa-${studyId}-${c.id}`}
-                  name={`judgment__${c.id}`}
-                  defaultValue={ex?.judgment ?? ""}
-                  className="block w-full rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
-                >
-                  <option value="">Not assessed</option>
-                  {Object.entries(QUALITY_JUDGMENT_LABELS).map(([val, lbl]) => (
-                    <option key={val} value={val}>
-                      {lbl}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="sm:col-span-4">
-                <label htmlFor={`qa-note-${studyId}-${c.id}`} className="sr-only">
-                  Note for {paperCode} {c.code}
-                </label>
-                <input
-                  id={`qa-note-${studyId}-${c.id}`}
-                  type="text"
-                  name={`note__${c.id}`}
-                  defaultValue={ex?.note ?? ""}
-                  placeholder="Justification / evidence note"
-                  className="block w-full rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
-                />
-              </div>
-            </div>
-          );
-        })}
-      </div>
+      {sharedCriteria.length > 0 && (
+        <div className="space-y-1.5">
+          {designApplicableCriteria.length > 0 || skippedCriteria.length > 0 ? (
+            <h4 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+              Shared criteria (all study designs)
+            </h4>
+          ) : null}
+          {renderRows(sharedCriteria)}
+        </div>
+      )}
+      {designApplicableCriteria.length > 0 && (
+        <div className="space-y-1.5">
+          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-indigo-700">
+            Design-specific criteria{studyDesign ? ` · ${STUDY_DESIGN_LABELS[studyDesign]}` : ""}
+          </h4>
+          {renderRows(designApplicableCriteria)}
+        </div>
+      )}
+      {skippedCriteria.length > 0 && (
+        <p className="rounded bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-500">
+          Not applicable for {studyDesign ? STUDY_DESIGN_LABELS[studyDesign] : "unspecified design"} (excluded from missing
+          counts): {skippedCriteria.map((c) => `${c.code}`).join(", ")}
+        </p>
+      )}
       <div className="flex justify-end">
         <Button type="submit" disabled={pending} className="px-3 py-1.5 text-xs">
           {pending ? "Saving..." : `Save quality for ${paperCode}`}

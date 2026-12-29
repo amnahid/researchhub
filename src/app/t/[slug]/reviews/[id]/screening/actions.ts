@@ -35,6 +35,7 @@ import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { prismaChecklistRows, evaluateDualBlindStage } from "@/lib/prisma";
 import { requireReviewAccess } from "@/lib/review-access";
+import { flagImpactedFindingsForStudy } from "@/lib/review-impact";
 import { denyAccess } from "@/lib/security-log";
 
 async function loadReview(formData: FormData, opts?: { requireManager?: boolean }) {
@@ -812,6 +813,15 @@ export async function reopenStudyScreening(formData: FormData): Promise<FormStat
         updatedAt: new Date(),
       })
       .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
+
+    if (study.finalDecision === "included") {
+      await flagImpactedFindingsForStudy(tx, {
+        tenantId: ctx.tenant.id,
+        reviewId: review.id,
+        studyId: study.id,
+        reason: `${study.paperCode} screening eligibility re-opened from included to ${d.targetStage.replace("_", "/")}`,
+      });
+    }
 
     await tx
       .update(literatureReviews)

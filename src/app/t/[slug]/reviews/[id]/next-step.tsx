@@ -14,6 +14,8 @@ export function NextStep({
   draftImportBatches = 0,
   openEscalations = 0,
   missingFullText = 0,
+  unresolvedImpactCount = 0,
+  pendingVerificationCount = 0,
 }: {
   priority: string[] | null;
   guided: string[];
@@ -24,6 +26,8 @@ export function NextStep({
   draftImportBatches?: number;
   openEscalations?: number;
   missingFullText?: number;
+  unresolvedImpactCount?: number;
+  pendingVerificationCount?: number;
 }) {
   const { root, resume, store, prefs } = useWorkspace();
   useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
@@ -125,6 +129,21 @@ export function NextStep({
           <p className="mt-1">
             <Link className="text-indigo-700 underline" href={root + "/screening?view=ft&pdf=no_pdf"}>
               {missingFullText} full-text paper{missingFullText === 1 ? "" : "s"} missing PDF →
+            </Link>
+          </p>
+        )}
+        {pendingVerificationCount > 0 && (
+          <p className="mt-1">
+            <Link className="text-indigo-700 underline" href={root + "/studies?sheet=extraction&pool=included"}>
+              {pendingVerificationCount} extracted value{pendingVerificationCount === 1 ? "" : "s"} awaiting verification →
+            </Link>
+          </p>
+        )}
+        {unresolvedImpactCount > 0 && (
+          <p className="mt-1">
+            <Link className="font-medium text-amber-800 underline" href={root + "/synthesis?view=answers#impact-review"}>
+              {unresolvedImpactCount} finding{unresolvedImpactCount === 1 ? "" : "s"} / answer
+              {unresolvedImpactCount === 1 ? "" : "s"} need impact review →
             </Link>
           </p>
         )}

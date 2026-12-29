@@ -19,11 +19,15 @@ import {
   reviewDirections,
   reviewExtractionFields,
   reviewExtractionValues,
+  reviewFindingSources,
+  reviewObservations,
   reviewQuestions,
   reviewStudies,
+  studyPdfHistory,
   users,
 } from "@/db/schema";
 import { DISCOVERY_METHOD_LABELS, READING_STATUS_LABELS, RELEVANCE_LABELS } from "@/lib/extraction-templates";
+import { summarizeStudyExtractionVerification } from "@/lib/extraction-verification";
 import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { comparePaperCodes } from "@/lib/slr-ux";
@@ -37,6 +41,7 @@ import { ConfirmButton } from "@/components/confirm-button";
 import { Button, Card, EmptyState, FilterLinks, ProgressBar, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
 import { deleteExtractionField } from "./actions";
+import { DualIndependentPanel, PilotCalibrationBar, SecondReviewerPanel } from "./extraction-verification";
 import { InlineExtractionCell, InlineGapNoteCell, InlineStudySelect } from "./inline-sheet-editors";
 import {
   AddExtractionFieldForm,
@@ -74,13 +79,26 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
   const sortParam = textParam(sp.sort);
   const activeSort = ["code", "year_desc", "year_asc", "pass_desc", "relevance"].includes(sortParam) ? sortParam : "code";
 
-  const [rawStudies, fields, values, rqs, directions, directionLinks, [linkedProject], [approver], [locker]] = await Promise.all([
+  const [
+    rawStudies,
+    fields,
+    values,
+    observations,
+    findingSourceLinks,
+    rqs,
+    directions,
+    directionLinks,
+    [linkedProject],
+    [approver],
+    [locker],
+  ] = await Promise.all([
     db
       .select({
         id: reviewStudies.id,
         paperCode: reviewStudies.paperCode,
         pool: reviewStudies.pool,
         discoveryMethod: reviewStudies.discoveryMethod,
+        studyDesign: reviewStudies.studyDesign,
         seededFromStudyId: reviewStudies.seededFromStudyId,
         isReview: reviewStudies.isReview,
         isFoundational: reviewStudies.isFoundational,
@@ -121,6 +139,11 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
       .select()
       .from(reviewExtractionValues)
       .where(and(eq(reviewExtractionValues.tenantId, ctx.tenant.id), eq(reviewExtractionValues.reviewId, review.id))),
+    db.select().from(reviewObservations).where(eq(reviewObservations.reviewId, review.id)),
+    db
+      .select({ extractionValueId: reviewFindingSources.extractionValueId })
+      .from(reviewFindingSources)
+      .where(and(eq(reviewFindingSources.tenantId, ctx.tenant.id), eq(reviewFindingSources.reviewId, review.id))),
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)).orderBy(asc(reviewQuestions.position)),
     db
       .select({ id: reviewDirections.id, title: reviewDirections.title, status: reviewDirections.status })
@@ -145,6 +168,23 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
       ? db.select({ name: users.name }).from(users).where(eq(users.id, review.protocolLockedById))
       : Promise.resolve([]),
   ]);
+
+  const citedValueIds = [...new Set(findingSourceLinks.map((l) => l.extractionValueId).filter((v): v is string => Boolean(v)))];
+  const pilotValuesAll = values.filter((v) => v.isPilot && v.status !== "empty");
+  const pilotStudyCount = new Set(pilotValuesAll.map((v) => v.studyId)).size;
+  const fieldLabelById = new Map(fields.map((f) => [f.id, f.label]));
+  const involvedUserIds = [
+    ...new Set([
+      ...values.flatMap((v) => [v.updatedById, v.verifiedById]),
+      ...observations.map((o) => o.reviewerId),
+    ].filter((uid): uid is string => Boolean(uid))),
+  ];
+  const involvedUsers = involvedUserIds.length
+    ? await db.select({ id: users.id, name: users.name }).from(users)
+    : [];
+  const userNamesById: Record<string, string> = Object.fromEntries(
+    involvedUsers.filter((u) => involvedUserIds.includes(u.id)).map((u) => [u.id, u.name]),
+  );
 
   // Natural paperCode ordering (P2 before P10)
   const studies = [...rawStudies].sort((a, b) => comparePaperCodes(a.paperCode, b.paperCode));
@@ -195,6 +235,15 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
   const pageStudies = filteredStudies.slice((page - 1) * 50, page * 50);
   const visibleFields = isStarterMode ? fields.filter((f) => f.isStarter) : fields;
   const selectedStudy = selectedStudyId ? (studies.find((s) => s.id === selectedStudyId) ?? null) : null;
+  const selectedPdfVersions = selectedStudy
+    ? (
+        await db
+          .select({ id: studyPdfHistory.id, name: studyPdfHistory.name, createdAt: studyPdfHistory.createdAt })
+          .from(studyPdfHistory)
+          .where(eq(studyPdfHistory.studyId, selectedStudy.id))
+          .orderBy(asc(studyPdfHistory.createdAt))
+      ).map((pv) => ({ id: pv.id, name: pv.name, createdAt: pv.createdAt.toISOString() }))
+    : [];
 
   const baseStudiesUrl = `${ctx.basePath}/reviews/${review.id}/studies`;
   const buildHref = (overrides: {
@@ -437,15 +486,26 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
           </form>
         )}
 
-        {/* Extraction Completion Progress Bar */}
-        {activeSheet === "extraction" && totalCells > 0 && (
-          <Card className="p-3.5">
-            <ProgressBar
-              done={filledCells}
-              total={totalCells}
-              label={`Extraction completion (${filledCells}/${totalCells} cells filled across ${filteredStudies.length} studies — click any cell to quick-edit)`}
+        {/* Extraction Completion Progress Bar & Pilot Calibration */}
+        {activeSheet === "extraction" && (
+          <div className="space-y-2.5">
+            {totalCells > 0 && (
+              <Card className="p-3.5">
+                <ProgressBar
+                  done={filledCells}
+                  total={totalCells}
+                  label={`Extraction completion (${filledCells}/${totalCells} cells filled across ${filteredStudies.length} studies — verification mode: ${review.extractionVerificationMode.replace(/_/g, " ")})`}
+                />
+              </Card>
+            )}
+            <PilotCalibrationBar
+              tenantSlug={ctx.tenant.slug}
+              reviewId={review.id}
+              pilotValueCount={pilotValuesAll.length}
+              pilotStudyCount={pilotStudyCount}
+              canContribute={canContribute}
             />
-          </Card>
+          </div>
         )}
 
         {pageCount > 1 && (
@@ -480,6 +540,9 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
               initialStarterOnly={isStarterMode}
               advancedExtraction={features.advancedExtraction}
               extractionTemplate={review.extractionTemplate}
+              extractionVerificationMode={review.extractionVerificationMode}
+              pdfVersions={selectedPdfVersions}
+              citedValueIds={citedValueIds}
               study={selectedStudy}
               otherStudies={studies
                 .filter((s) => s.id !== selectedStudy.id)
@@ -489,6 +552,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
               values={values
                 .filter((v) => v.studyId === selectedStudy.id)
                 .map((v) => ({
+                  id: v.id,
                   fieldId: v.fieldId,
                   revision: v.revision,
                   status: v.status,
@@ -496,9 +560,71 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                   unit: v.unit,
                   conditionNote: v.conditionNote,
                   sourceLocation: v.sourceLocation,
+                  pdfVersionId: v.pdfVersionId,
                   isPilot: v.isPilot,
+                  verificationStatus: v.verificationStatus,
+                  verifiedById: v.verifiedById,
+                  verificationNote: v.verificationNote,
+                  updatedById: v.updatedById,
                 }))}
             />
+            {review.extractionVerificationMode === "second_reviewer" && (
+              <SecondReviewerPanel
+                tenantSlug={ctx.tenant.slug}
+                reviewId={review.id}
+                studyId={selectedStudy.id}
+                paperCode={selectedStudy.paperCode}
+                currentUserId={ctx.user.id}
+                canContribute={canContribute}
+                userNamesById={userNamesById}
+                items={values
+                  .filter((v) => v.studyId === selectedStudy.id && fieldLabelById.has(v.fieldId))
+                  .map((v) => ({
+                    id: v.id,
+                    fieldId: v.fieldId,
+                    fieldLabel: fieldLabelById.get(v.fieldId) ?? "Field",
+                    status: v.status,
+                    value: v.value,
+                    unit: v.unit,
+                    conditionNote: v.conditionNote,
+                    sourceLocation: v.sourceLocation,
+                    revision: v.revision,
+                    isPilot: v.isPilot,
+                    verificationStatus: v.verificationStatus,
+                    verifiedById: v.verifiedById,
+                    verificationNote: v.verificationNote,
+                    updatedById: v.updatedById,
+                  }))}
+              />
+            )}
+            {review.extractionVerificationMode === "dual_independent" && (
+              <DualIndependentPanel
+                tenantSlug={ctx.tenant.slug}
+                reviewId={review.id}
+                studyId={selectedStudy.id}
+                paperCode={selectedStudy.paperCode}
+                currentUserId={ctx.user.id}
+                canContribute={canContribute}
+                userNamesById={userNamesById}
+                pdfVersions={selectedPdfVersions}
+                fields={fields.map((f) => ({ id: f.id, label: f.label }))}
+                observations={observations
+                  .filter((o) => o.studyId === selectedStudy.id && o.fieldId)
+                  .map((o) => ({
+                    id: o.id,
+                    fieldId: o.fieldId!,
+                    reviewerId: o.reviewerId,
+                    value: o.value,
+                    unit: o.unit,
+                    conditionNote: o.conditionNote,
+                    sourceLocation: o.sourceLocation,
+                    note: o.note,
+                    isPilot: o.isPilot,
+                    reconciledAt: o.reconciledAt ? o.reconciledAt.toISOString() : null,
+                    reconciliationDisposition: o.reconciliationDisposition,
+                  }))}
+              />
+            )}
             {features.advancedExtraction && (
               <Measurements
                 tenantSlug={slug}
@@ -783,6 +909,9 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                       </th>
                       <th className="min-w-44 px-3 py-2.5 font-semibold">Title</th>
                       <th className="px-3 py-2.5 font-semibold">Year</th>
+                      {review.extractionVerificationMode !== "single" && (
+                        <th className="px-3 py-2.5 font-semibold">Verification</th>
+                      )}
                       {visibleFields.map((f) => (
                         <th key={f.id} className="min-w-36 px-3 py-2.5 font-semibold">
                           <div>{f.label}</div>
@@ -810,6 +939,50 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                         </td>
                         <td className="max-w-xs px-3 py-2.5 font-medium text-slate-900">{s.title}</td>
                         <td className="px-3 py-2.5 whitespace-nowrap text-slate-600">{s.year ?? "—"}</td>
+                        {review.extractionVerificationMode !== "single" && (() => {
+                          const sValues = values.filter((v) => v.studyId === s.id);
+                          const sObs = observations.filter((o) => o.studyId === s.id && o.fieldId);
+                          const vs = summarizeStudyExtractionVerification(
+                            review.extractionVerificationMode,
+                            sValues,
+                            sObs,
+                          );
+                          return (
+                            <td className="px-3 py-2.5 whitespace-nowrap text-[11px]">
+                              {review.extractionVerificationMode === "second_reviewer" ? (
+                                vs.nonEmptyCount === 0 ? (
+                                  <span className="text-slate-400">—</span>
+                                ) : vs.outstandingCount === 0 ? (
+                                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-medium text-emerald-800">
+                                    Verified {vs.verifiedCount}/{vs.nonEmptyCount}
+                                  </span>
+                                ) : (
+                                  <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-900">
+                                    {vs.outstandingCount} pending
+                                  </span>
+                                )
+                              ) : sObs.length === 0 ? (
+                                <span className="text-slate-400">Dual: 0</span>
+                              ) : vs.dualDiscrepancyCount > 0 ? (
+                                <span className="rounded-full bg-rose-100 px-2 py-0.5 font-medium text-rose-800">
+                                  {vs.dualDiscrepancyCount} conflict{vs.dualDiscrepancyCount === 1 ? "" : "s"}
+                                </span>
+                              ) : vs.dualDistinctConditionsCount > 0 ? (
+                                <span className="rounded-full bg-sky-100 px-2 py-0.5 font-medium text-sky-900">
+                                  {vs.dualDistinctConditionsCount} cond. diff
+                                </span>
+                              ) : vs.dualAwaitingSecondCount > 0 ? (
+                                <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-900">
+                                  {vs.dualAwaitingSecondCount} awaiting 2nd
+                                </span>
+                              ) : (
+                                <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-medium text-emerald-800">
+                                  Reconciled
+                                </span>
+                              )}
+                            </td>
+                          );
+                        })()}
                         {visibleFields.map((f) => {
                           const cell = valueMap.get(`${s.id}:${f.id}`);
                           return (

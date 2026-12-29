@@ -7,14 +7,26 @@ import {
   reviewObservations,
   reviewOutcomes,
   reviewExtractionFields,
+  reviewExtractionValues,
+  reviewFindings,
+  reviewFindingSources,
   reviewAnswers,
   reviewQuestions,
   reviewStudies,
 } from "@/db/schema";
+import { formatExtractionCell } from "@/lib/extraction-templates";
 import { Card, Button } from "@/components/ui";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
 import { saveEvidence } from "./evidence-actions";
+import {
+  AddFindingForm,
+  FindingCard,
+  ImpactReviewQueue,
+  type ExtractionValueOption,
+  type FindingDisplay,
+  type FlaggedAnswerDisplay,
+} from "./findings-workbench";
 import { rubrics, summarizeNumbers } from "./methods";
 const input = "w-full rounded border border-slate-300 bg-surface px-2 py-1.5";
 type Scope = { tenantSlug: string; reviewId: string; canContribute: boolean };
@@ -208,7 +220,7 @@ export function RubricPicker(s: Scope) {
   ) : null;
 }
 export async function Answers(s: Scope) {
-  const [questions, answers, studies] = await Promise.all([
+  const [questions, answers, studies, findings, findingSources, extFields, extValues] = await Promise.all([
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, s.reviewId)),
     db.select().from(reviewAnswers).where(eq(reviewAnswers.reviewId, s.reviewId)),
     db
@@ -221,85 +233,206 @@ export async function Answers(s: Scope) {
           eq(reviewStudies.finalDecision, "included"),
         ),
       ),
+    db.select().from(reviewFindings).where(eq(reviewFindings.reviewId, s.reviewId)),
+    db.select().from(reviewFindingSources).where(eq(reviewFindingSources.reviewId, s.reviewId)),
+    db.select().from(reviewExtractionFields).where(eq(reviewExtractionFields.reviewId, s.reviewId)),
+    db.select().from(reviewExtractionValues).where(eq(reviewExtractionValues.reviewId, s.reviewId)),
   ]);
+
+  const codeByStudyId = new Map(studies.map((st) => [st.id, st.paperCode]));
+  const fieldById = new Map(extFields.map((f) => [f.id, f]));
+  const evById = new Map(extValues.map((ev) => [ev.id, ev]));
+  const qCodeById = new Map(questions.map((q) => [q.id, q.code]));
+
+  const extractionOptions: ExtractionValueOption[] = extValues
+    .filter((ev) => ev.status !== "empty" && codeByStudyId.has(ev.studyId) && fieldById.has(ev.fieldId))
+    .map((ev) => ({
+      id: ev.id,
+      studyId: ev.studyId,
+      paperCode: codeByStudyId.get(ev.studyId)!,
+      fieldLabel: fieldById.get(ev.fieldId)!.label,
+      revision: ev.revision,
+      summary:
+        formatExtractionCell(ev) ||
+        (ev.status === "nr" ? "NR (Not reported)" : ev.status === "na" ? "NA (Not applicable)" : "Empty"),
+    }));
+
+  const findingDisplays: FindingDisplay[] = findings.map((f) => ({
+    id: f.id,
+    questionId: f.questionId,
+    questionCode: qCodeById.get(f.questionId) ?? "RQ",
+    title: f.title,
+    statement: f.statement,
+    conditionsNote: f.conditionsNote,
+    qualityConcernsNote: f.qualityConcernsNote,
+    confidenceLevel: f.confidenceLevel,
+    confidenceRationale: f.confidenceRationale,
+    impactStatus: f.impactStatus,
+    impactReason: f.impactReason,
+    impactReviewNote: f.impactReviewNote,
+    revision: f.revision,
+    sources: findingSources
+      .filter((src) => src.findingId === f.id)
+      .map((src) => {
+        const ev = src.extractionValueId ? evById.get(src.extractionValueId) : undefined;
+        const field = ev ? fieldById.get(ev.fieldId) : undefined;
+        return {
+          id: src.id,
+          studyId: src.studyId,
+          paperCode: codeByStudyId.get(src.studyId) ?? "Removed study",
+          extractionValueId: src.extractionValueId,
+          fieldLabel: field?.label ?? null,
+          citedRevision: src.citedRevision,
+          citedValueSnapshot: src.citedValueSnapshot,
+          currentRevision: ev?.revision ?? null,
+          currentValueSnapshot: ev
+            ? formatExtractionCell(ev) ||
+              (ev.status === "nr" ? "NR (Not reported)" : ev.status === "na" ? "NA (Not applicable)" : "Empty")
+            : null,
+          stance: src.stance,
+          sourceLocation: src.sourceLocation,
+          note: src.note,
+        };
+      }),
+  }));
+
+  const flaggedFindings = findingDisplays.filter((f) => f.impactStatus === "needs_review");
+  const flaggedAnswers: FlaggedAnswerDisplay[] = answers
+    .filter((a) => a.impactStatus === "needs_review")
+    .map((a) => ({
+      questionId: a.questionId,
+      questionCode: qCodeById.get(a.questionId) ?? "RQ",
+      answer: a.answer,
+      impactReason: a.impactReason,
+    }));
+
   return (
-    <Card className="space-y-4 text-sm">
-      <h3 className="font-semibold">Answers and certainty of evidence</h3>
-      {!questions.length && <p>Add research questions to your protocol first.</p>}
-      {questions.map((q) => {
-        const a = answers.find((a) => a.questionId === q.id);
-        const eligible = studies.filter((st) => st.rqIds.includes(q.id));
-        return (
-          <section key={q.id} className="space-y-2 border-t pt-2">
-            <h4>
-              {q.code} · {q.question}
-            </h4>
-            {a && (
-              <>
-                <p>
-                  {a.answer} [
-                  {a.studyIds
-                    .map((id) => eligible.find((st) => st.id === id)?.paperCode ?? "Check removed evidence")
-                    .join(", ")}
-                  ]
-                </p>
-                <p>
-                  {a.certainty} · {a.rationale}
-                </p>
-              </>
-            )}
-            {!eligible.length ? (
-              <p>Map included studies to {q.code} in screening first.</p>
-            ) : (
-              s.canContribute && (
-                <DraftForm name={`answer:${q.id}`} action={saveEvidence} className="space-y-2">
-                  {ids(s, "answer")}
-                  <input type="hidden" name="questionId" value={q.id} />
-                  <input type="hidden" name="revision" value={a?.revision ?? 0} />
-                  {eligible.map((st) => (
-                    <label className="mr-3" key={st.id}>
-                      <input type="checkbox" value={st.id} name="studyIds" defaultChecked={a?.studyIds.includes(st.id)} />{" "}
-                      {st.paperCode}
-                    </label>
+    <div className="space-y-4">
+      <ImpactReviewQueue
+        tenantSlug={s.tenantSlug}
+        reviewId={s.reviewId}
+        flaggedFindings={flaggedFindings}
+        flaggedAnswers={flaggedAnswers}
+        canContribute={s.canContribute}
+      />
+      <Card className="space-y-4 text-sm">
+        <h3 className="font-semibold">Answers and certainty of evidence</h3>
+        {!questions.length && <p>Add research questions to your protocol first.</p>}
+        {questions.map((q) => {
+          const a = answers.find((a) => a.questionId === q.id);
+          const eligible = studies.filter((st) => st.rqIds.includes(q.id));
+          const rqFindings = findingDisplays.filter((f) => f.questionId === q.id);
+          const studyOpts = (eligible.length > 0 ? eligible : studies).map((st) => ({
+            id: st.id,
+            paperCode: st.paperCode,
+          }));
+          return (
+            <section key={q.id} className="space-y-3 border-t pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="font-semibold text-slate-900">
+                  {q.code} · {q.question}
+                </h4>
+                <span className="text-xs text-slate-500">
+                  {rqFindings.length} finding{rqFindings.length === 1 ? "" : "s"}
+                </span>
+              </div>
+              {rqFindings.length > 0 && (
+                <div className="space-y-2">
+                  {rqFindings.map((f) => (
+                    <FindingCard
+                      key={f.id}
+                      tenantSlug={s.tenantSlug}
+                      reviewId={s.reviewId}
+                      finding={f}
+                      extractionOptions={extractionOptions}
+                      studies={studyOpts}
+                      canContribute={s.canContribute}
+                    />
                   ))}
-                  <textarea
-                    aria-label={"Answer " + q.code}
-                    className={input}
-                    name="answer"
-                    defaultValue={a?.answer}
-                    required
-                  />
-                  <select
-                    aria-label="Certainty"
-                    name="certainty"
-                    className={input}
-                    required
-                    defaultValue={a?.certainty ?? ""}
-                  >
-                    <option value="">Select certainty</option>
-                    {["GRADE", "CERQual"].flatMap((m) =>
-                      ["High", "Moderate", "Low", "Very low"].map((l) => (
-                        <option key={m + l}>
-                          {m} · {l}
-                        </option>
-                      )),
+                </div>
+              )}
+              {s.canContribute && (
+                <AddFindingForm
+                  tenantSlug={s.tenantSlug}
+                  reviewId={s.reviewId}
+                  questionId={q.id}
+                  questionCode={q.code}
+                  extractionOptions={extractionOptions}
+                  studies={studyOpts}
+                />
+              )}
+              {a && (
+                <div className="rounded bg-slate-50 p-2.5 text-sm">
+                  <p>
+                    {a.answer} [
+                    {a.studyIds
+                      .map((id) => eligible.find((st) => st.id === id)?.paperCode ?? "Check removed evidence")
+                      .join(", ")}
+                    ]
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-600">
+                    {a.certainty} · {a.rationale}
+                    {a.impactStatus === "needs_review" && (
+                      <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                        Needs impact review
+                      </span>
                     )}
-                  </select>
-                  <textarea
-                    className={input}
-                    name="rationale"
-                    placeholder="Reasons for certainty and limitations"
-                    defaultValue={a?.rationale}
-                    required
-                  />
-                  <Button type="submit">Save answer</Button>
-                </DraftForm>
-              )
-            )}
-          </section>
-        );
-      })}
-    </Card>
+                  </p>
+                </div>
+              )}
+              {!eligible.length ? (
+                <p>Map included studies to {q.code} in screening first.</p>
+              ) : (
+                s.canContribute && (
+                  <DraftForm name={`answer:${q.id}`} action={saveEvidence} className="space-y-2">
+                    {ids(s, "answer")}
+                    <input type="hidden" name="questionId" value={q.id} />
+                    <input type="hidden" name="revision" value={a?.revision ?? 0} />
+                    {eligible.map((st) => (
+                      <label className="mr-3" key={st.id}>
+                        <input type="checkbox" value={st.id} name="studyIds" defaultChecked={a?.studyIds.includes(st.id)} />{" "}
+                        {st.paperCode}
+                      </label>
+                    ))}
+                    <textarea
+                      aria-label={"Answer " + q.code}
+                      className={input}
+                      name="answer"
+                      defaultValue={a?.answer}
+                      required
+                    />
+                    <select
+                      aria-label="Certainty"
+                      name="certainty"
+                      className={input}
+                      required
+                      defaultValue={a?.certainty ?? ""}
+                    >
+                      <option value="">Select certainty</option>
+                      {["GRADE", "CERQual"].flatMap((m) =>
+                        ["High", "Moderate", "Low", "Very low"].map((l) => (
+                          <option key={m + l}>
+                            {m} · {l}
+                          </option>
+                        )),
+                      )}
+                    </select>
+                    <textarea
+                      className={input}
+                      name="rationale"
+                      placeholder="Reasons for certainty and limitations"
+                      defaultValue={a?.rationale}
+                      required
+                    />
+                    <Button type="submit">Save answer</Button>
+                  </DraftForm>
+                )
+              )}
+            </section>
+          );
+        })}
+      </Card>
+    </div>
   );
 }
 export function Statistics({ rows }: { rows: { metric: string; value: string; unit: string; conditionNote: string }[] }) {

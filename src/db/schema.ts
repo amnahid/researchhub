@@ -250,6 +250,26 @@ export const TARGET_VENUE_STATUSES = [
   "ruled_out",
 ] as const;
 
+// Release 6 enums: study designs, extraction verification, reconciliation, structured findings & impact review
+export const STUDY_DESIGN_TYPES = [
+  "experimental_flight",
+  "simulation",
+  "hardware_benchmark",
+  "comparative_empirical",
+  "case_study",
+  "theoretical_method",
+  "mixed_methods",
+  "other",
+] as const;
+export const EXTRACTION_VERIFICATION_STATUSES = ["unverified", "verified", "needs_revision"] as const;
+export const EXTRACTION_RECONCILIATION_DISPOSITIONS = [
+  "agreed",
+  "reconciled",
+  "kept_both_conditions",
+] as const;
+export const IMPACT_REVIEW_STATUSES = ["current", "needs_review"] as const;
+export const FINDING_SOURCE_STANCES = ["supporting", "contradictory", "contextual"] as const;
+
 export type ReviewManuscriptDraft = {
   relatedWork?: string;
   threatsInternal?: string;
@@ -1496,6 +1516,7 @@ export const reviewStudies = sqliteTable(
     isReview: integer("is_review", { mode: "boolean" }).notNull().default(false),
     isFoundational: integer("is_foundational", { mode: "boolean" }).notNull().default(false),
     isPrimary: integer("is_primary", { mode: "boolean" }).notNull().default(true),
+    studyDesign: text("study_design", { enum: STUDY_DESIGN_TYPES }),
     abstract: text("abstract"),
     readingStatus: text("reading_status", { enum: REVIEW_READING_STATUSES }).notNull().default("not_screened"),
     screeningStage: text("screening_stage", { enum: REVIEW_SCREENING_STAGES }).notNull().default("title_abstract"),
@@ -1615,7 +1636,14 @@ export const reviewExtractionValues = sqliteTable(
     unit: text("unit"),
     conditionNote: text("condition_note"),
     sourceLocation: text("source_location"),
+    pdfVersionId: text("pdf_version_id").references(() => studyPdfHistory.id, { onDelete: "set null" }),
     isPilot: integer("is_pilot", { mode: "boolean" }).notNull().default(false),
+    verificationStatus: text("verification_status", { enum: EXTRACTION_VERIFICATION_STATUSES })
+      .notNull()
+      .default("unverified"),
+    verifiedById: text("verified_by_id").references(() => users.id, { onDelete: "set null" }),
+    verifiedAt: integer("verified_at", { mode: "timestamp" }),
+    verificationNote: text("verification_note"),
     updatedById: text("updated_by_id").references(() => users.id, { onDelete: "set null" }),
     createdAt: createdAt(),
     updatedAt: integer("updated_at", { mode: "timestamp" })
@@ -1738,6 +1766,7 @@ export const reviewQualityCriteria = sqliteTable(
     code: text("code").notNull(),
     question: text("question").notNull(),
     guidance: text("guidance"),
+    applicableDesigns: text("applicable_designs", { mode: "json" }).$type<string[]>().notNull().default([]),
     position: integer("position").notNull().default(0),
     createdAt: createdAt(),
   },
@@ -1765,6 +1794,8 @@ export const reviewQualityAssessments = sqliteTable(
       .references(() => reviewQualityCriteria.id, { onDelete: "cascade" }),
     judgment: text("judgment", { enum: QUALITY_JUDGMENTS }).notNull().default("unclear"),
     note: text("note"),
+    evidenceLocation: text("evidence_location"),
+    pdfVersionId: text("pdf_version_id").references(() => studyPdfHistory.id, { onDelete: "set null" }),
     assessedById: text("assessed_by_id").references(() => users.id, { onDelete: "set null" }),
     createdAt: createdAt(),
     updatedAt: integer("updated_at", { mode: "timestamp" })
@@ -2284,6 +2315,14 @@ export const reviewObservations = sqliteTable("review_observations", {
   criterionId: text("criterion_id").references(() => reviewQualityCriteria.id, { onDelete: "cascade" }),
   value: text("value").notNull(),
   note: text("note").notNull(),
+  unit: text("unit"),
+  conditionNote: text("condition_note"),
+  sourceLocation: text("source_location"),
+  pdfVersionId: text("pdf_version_id").references(() => studyPdfHistory.id, { onDelete: "set null" }),
+  isPilot: integer("is_pilot", { mode: "boolean" }).notNull().default(false),
+  reconciledAt: integer("reconciled_at", { mode: "timestamp" }),
+  reconciledById: text("reconciled_by_id").references(() => users.id, { onDelete: "set null" }),
+  reconciliationDisposition: text("reconciliation_disposition", { enum: EXTRACTION_RECONCILIATION_DISPOSITIONS }),
   createdAt: createdAt(),
 }, t => [
   uniqueIndex("observation_extraction").on(t.studyId,t.fieldId,t.reviewerId),
@@ -2312,6 +2351,11 @@ export const reviewAnswers = sqliteTable("review_answers", {
   studyIds: text("study_ids",{mode:"json"}).$type<string[]>().notNull(),
   certainty: text("certainty").notNull(),
   rationale: text("rationale").notNull(),
+  impactStatus: text("impact_status", { enum: IMPACT_REVIEW_STATUSES }).notNull().default("current"),
+  impactReason: text("impact_reason"),
+  impactFlaggedAt: integer("impact_flagged_at", { mode: "timestamp" }),
+  impactReviewedById: text("impact_reviewed_by_id").references(() => users.id, { onDelete: "set null" }),
+  impactReviewedAt: integer("impact_reviewed_at", { mode: "timestamp" }),
   revision: integer("revision").notNull().default(1),
 }, t => [uniqueIndex("answer_question").on(t.questionId)]);
 
@@ -2856,3 +2900,80 @@ export type ReviewStudySource = typeof reviewStudySources.$inferSelect;
 export type ReviewStudyCriterionCheck = typeof reviewStudyCriterionChecks.$inferSelect;
 export type ReviewScreeningEscalation = typeof reviewScreeningEscalations.$inferSelect;
 export type ReviewConflictMessage = typeof reviewConflictMessages.$inferSelect;
+
+// Release 6: one-to-many structured findings per RQ with revision-tracked evidence sources & impact review
+export const reviewFindings = sqliteTable(
+  "review_findings",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    questionId: text("question_id")
+      .notNull()
+      .references(() => reviewQuestions.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    statement: text("statement").notNull(),
+    conditionsNote: text("conditions_note"),
+    qualityConcernsNote: text("quality_concerns_note"),
+    confidenceLevel: text("confidence_level"),
+    confidenceRationale: text("confidence_rationale"),
+    impactStatus: text("impact_status", { enum: IMPACT_REVIEW_STATUSES }).notNull().default("current"),
+    impactReason: text("impact_reason"),
+    impactFlaggedAt: integer("impact_flagged_at", { mode: "timestamp" }),
+    impactReviewedById: text("impact_reviewed_by_id").references(() => users.id, { onDelete: "set null" }),
+    impactReviewedAt: integer("impact_reviewed_at", { mode: "timestamp" }),
+    impactReviewNote: text("impact_review_note"),
+    revision: integer("revision").notNull().default(1),
+    position: integer("position").notNull().default(0),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    index("review_findings_tenant_review_rq_idx").on(t.tenantId, t.reviewId, t.questionId, t.position),
+    index("review_findings_impact_idx").on(t.tenantId, t.reviewId, t.impactStatus),
+  ],
+);
+
+export const reviewFindingSources = sqliteTable(
+  "review_finding_sources",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    findingId: text("finding_id")
+      .notNull()
+      .references(() => reviewFindings.id, { onDelete: "cascade" }),
+    studyId: text("study_id")
+      .notNull()
+      .references(() => reviewStudies.id, { onDelete: "cascade" }),
+    extractionValueId: text("extraction_value_id").references(() => reviewExtractionValues.id, { onDelete: "set null" }),
+    outcomeId: text("outcome_id").references(() => reviewOutcomes.id, { onDelete: "set null" }),
+    citedRevision: integer("cited_revision"),
+    citedValueSnapshot: text("cited_value_snapshot"),
+    stance: text("stance", { enum: FINDING_SOURCE_STANCES }).notNull().default("supporting"),
+    pdfVersionId: text("pdf_version_id").references(() => studyPdfHistory.id, { onDelete: "set null" }),
+    sourceLocation: text("source_location"),
+    note: text("note"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("review_finding_sources_finding_idx").on(t.tenantId, t.reviewId, t.findingId),
+    index("review_finding_sources_ext_val_idx").on(t.extractionValueId),
+    index("review_finding_sources_study_idx").on(t.studyId),
+  ],
+);
+
+export type ReviewFinding = typeof reviewFindings.$inferSelect;
+export type ReviewFindingSource = typeof reviewFindingSources.$inferSelect;

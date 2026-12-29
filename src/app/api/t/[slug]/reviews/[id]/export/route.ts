@@ -29,6 +29,8 @@ import {
   reviewExistingReviews,
   reviewExtractionFields,
   reviewExtractionValues,
+  reviewFindings,
+  reviewFindingSources,
   reviewGapLinks,
   reviewGaps,
   reviewObjectives,
@@ -52,6 +54,7 @@ import {
   formatExtractionCell,
   summarizeGapVerification,
 } from "@/lib/extraction-templates";
+import { evaluateFinalExportReadiness } from "@/lib/extraction-verification";
 import { computePrismaCounts, renderPrismaSvg } from "@/lib/prisma";
 import { rateLimit, tooManyRequests } from "@/lib/rate-limit";
 import {
@@ -94,6 +97,39 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
   const params = new URL(req.url).searchParams;
   const format = params.get("format") ?? "prisma-svg";
   const poolParam = params.get("pool") ?? "included";
+  const purposeParam = params.get("purpose") ?? "draft";
+
+  if (purposeParam === "final") {
+    const [flaggedFindings, flaggedAnswers] = await Promise.all([
+      db
+        .select({ id: reviewFindings.id })
+        .from(reviewFindings)
+        .where(
+          and(
+            eq(reviewFindings.tenantId, ctx.tenant.id),
+            eq(reviewFindings.reviewId, access.review.id),
+            eq(reviewFindings.impactStatus, "needs_review"),
+          ),
+        ),
+      db
+        .select({ id: reviewAnswers.id })
+        .from(reviewAnswers)
+        .where(and(eq(reviewAnswers.reviewId, access.review.id), eq(reviewAnswers.impactStatus, "needs_review"))),
+    ]);
+    const readiness = evaluateFinalExportReadiness({
+      unresolvedImpactFindings: flaggedFindings.length,
+      unresolvedImpactAnswers: flaggedAnswers.length,
+    });
+    if (!readiness.canExportFinal) {
+      return Response.json(
+        {
+          error: "Final export is blocked until unresolved impact reviews are completed.",
+          blockers: readiness.blockers,
+        },
+        { status: 409 },
+      );
+    }
+  }
 
   const prefix =
     access.review.title.replace(/[^a-z0-9]+/gi, "-").slice(0, 52) +
@@ -155,6 +191,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
           id: reviewStudies.id,
           paperCode: reviewStudies.paperCode,
           pool: reviewStudies.pool,
+          studyDesign: reviewStudies.studyDesign,
           discoveryMethod: reviewStudies.discoveryMethod,
           seededFromStudyId: reviewStudies.seededFromStudyId,
           isReview: reviewStudies.isReview,
@@ -406,6 +443,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
           url: libraryReferences.url,
           paperCode: reviewStudies.paperCode,
           pool: reviewStudies.pool,
+          studyDesign: reviewStudies.studyDesign,
           discoveryMethod: reviewStudies.discoveryMethod,
           screeningStage: reviewStudies.screeningStage,
           reportGroup: reviewStudies.reportGroup,
@@ -434,7 +472,12 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
         .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, access.review.id)))
         .orderBy(sql`length(${reviewStudies.paperCode})`, asc(reviewStudies.paperCode)),
       db
-        .select({ id: reviewQualityCriteria.id, code: reviewQualityCriteria.code, question: reviewQualityCriteria.question })
+        .select({
+          id: reviewQualityCriteria.id,
+          code: reviewQualityCriteria.code,
+          question: reviewQualityCriteria.question,
+          applicableDesigns: reviewQualityCriteria.applicableDesigns,
+        })
         .from(reviewQualityCriteria)
         .where(and(eq(reviewQualityCriteria.tenantId, ctx.tenant.id), eq(reviewQualityCriteria.reviewId, access.review.id)))
         .orderBy(asc(reviewQualityCriteria.position)),
@@ -488,7 +531,8 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
     const scope = synthesisScope(previewAll, studies);
     const targetStudies = previewAll ? studies : includedStudies;
     const targetIds = targetStudies.map((s) => s.id);
-    const qualitySummary = summarizeQualityAssessments(qCriteria, targetIds, qAssessments);
+    const studyDesignsById = new Map<string, string | null>(targetStudies.map((s) => [s.id, s.studyDesign]));
+    const qualitySummary = summarizeQualityAssessments(qCriteria, targetIds, qAssessments, studyDesignsById);
 
     if (format === "quality-svg") {
       return new Response(renderQualitySvg(qualitySummary, scope.label), {
@@ -629,11 +673,16 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
     };
 
     const rid = access.review.id;
-    const [items, existing, answers, outcomes] = await Promise.all([
+    const [items, existing, answers, outcomes, findingsRows, findingSourceRows] = await Promise.all([
       db.select().from(reviewChecklists).where(eq(reviewChecklists.reviewId, rid)),
       db.select().from(reviewExistingReviews).where(eq(reviewExistingReviews.reviewId, rid)),
       db.select().from(reviewAnswers).where(eq(reviewAnswers.reviewId, rid)),
       db.select().from(reviewOutcomes).where(eq(reviewOutcomes.reviewId, rid)),
+      db.select().from(reviewFindings).where(and(eq(reviewFindings.tenantId, ctx.tenant.id), eq(reviewFindings.reviewId, rid))),
+      db
+        .select()
+        .from(reviewFindingSources)
+        .where(and(eq(reviewFindingSources.tenantId, ctx.tenant.id), eq(reviewFindingSources.reviewId, rid))),
     ]);
     const code = new Map(studies.map((s) => [s.id, s.paperCode]));
     const fields = new Map(extFields.map((f) => [f.id, f.label]));
@@ -665,13 +714,30 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
           .map((g) => [g.title, g.cautiousFormulation, g.supportsCount, g.challengesCount]),
       ],
       Answers: [
-        ["RQ", "Synthesis", "Certainty", "Rationale", "Studies"],
+        ["RQ", "Synthesis", "Certainty", "Rationale", "Studies", "Impact Status"],
         ...answers.map((r) => [
           questions.get(r.questionId),
           r.answer,
           r.certainty,
           r.rationale,
           r.studyIds.map((id) => code.get(id)).join(", "),
+          r.impactStatus,
+        ]),
+      ],
+      Findings: [
+        ["RQ", "Title", "Statement", "Conditions", "Quality Concerns", "Confidence", "Impact Status", "Sources"],
+        ...findingsRows.map((f) => [
+          questions.get(f.questionId),
+          f.title,
+          f.statement,
+          f.conditionsNote,
+          f.qualityConcernsNote,
+          f.confidenceLevel,
+          f.impactStatus,
+          findingSourceRows
+            .filter((s) => s.findingId === f.id)
+            .map((s) => `${code.get(s.studyId) ?? s.studyId}${s.citedRevision ? ` (rev ${s.citedRevision})` : ""}`)
+            .join(", "),
         ]),
       ],
       Outcomes: [
@@ -765,6 +831,8 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
             items,
             existing,
             answers,
+            findings: findingsRows,
+            findingSources: findingSourceRows,
             outcomes,
             venues,
             changes,
