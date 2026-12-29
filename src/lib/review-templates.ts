@@ -5,10 +5,12 @@
 // =============================================================
 
 import type {
+  EXTRACTION_VERIFICATION_MODES,
   REVIEW_FEATURE_KEYS,
   REVIEW_FRAMEWORKS,
   REVIEW_PHASES,
   REVIEW_SCREENING_MODES,
+  REVIEW_STARTING_POINTS,
   REVIEW_TITLE_STYLES,
   ReviewEnabledFeatures,
   ReviewFeatureKey,
@@ -18,6 +20,8 @@ export type ReviewPhase = (typeof REVIEW_PHASES)[number];
 export type ReviewTitleStyle = (typeof REVIEW_TITLE_STYLES)[number];
 export type ReviewFramework = (typeof REVIEW_FRAMEWORKS)[number];
 export type ReviewScreeningMode = (typeof REVIEW_SCREENING_MODES)[number];
+export type ReviewStartingPoint = (typeof REVIEW_STARTING_POINTS)[number];
+export type ExtractionVerificationMode = (typeof EXTRACTION_VERIFICATION_MODES)[number];
 export type ResolvedReviewFeatures = Record<ReviewFeatureKey, boolean>;
 
 export const LEAN_REVIEW_FEATURES: ResolvedReviewFeatures = {
@@ -258,6 +262,95 @@ export const SCREENING_MODE_LABELS: Record<ReviewScreeningMode, { label: string;
     hint: "Two reviewers screen independently before resolving disagreements via a predefined process.",
   },
 };
+
+export const EXTRACTION_VERIFICATION_LABELS: Record<
+  ExtractionVerificationMode,
+  { label: string; hint: string }
+> = {
+  single: {
+    label: "Single-researcher extraction",
+    hint: "One researcher extracts each study; note this transparently in reporting.",
+  },
+  second_reviewer: {
+    label: "Second-reviewer verification",
+    hint: "One researcher extracts and a second checks values against the source paper.",
+  },
+  dual_independent: {
+    label: "Independent dual extraction",
+    hint: "Two reviewers extract independently and resolve discrepancies by consensus.",
+  },
+};
+
+export const STARTING_POINT_META: Record<
+  ReviewStartingPoint,
+  { num: string; title: string; summary: string; nextActivity: string }
+> = {
+  idea: {
+    num: "01",
+    title: "I have a research idea",
+    summary: "Start from a problem or topic and explore literature, directions, and gaps before defining RQs.",
+    nextActivity: "Explore literature",
+  },
+  questions: {
+    num: "02",
+    title: "I have defined my research questions",
+    summary: "Enter your working research questions now and move straight into protocol development.",
+    nextActivity: "Develop protocol",
+  },
+  existing_protocol: {
+    num: "03",
+    title: "I have an existing protocol",
+    summary: "Bring an existing protocol via file upload, structured entry, or manual input and verify each field.",
+    nextActivity: "Verify protocol",
+  },
+};
+
+export const EXPLORATION_STEPS = [
+  { num: "01", key: "problemUnderstanding", label: "Understand the problem", tip: "State clearly what real or scientific problem exists and who faces it." },
+  { num: "02", key: "importance", label: "Investigate its importance", tip: "Check whether the problem matters enough to justify a systematic review." },
+  { num: "03", key: "existingResearchNotes", label: "Explore existing research", tip: "Map foundational papers, debates, and prior systematic reviews." },
+  { num: "04", key: "feasibility", label: "Assess feasibility", tip: "Confirm access to evidence, time budget, and team skills." },
+  { num: "05", key: "contributionSummary", label: "Define your contribution", tip: "Articulate what this review would add beyond existing surveys." },
+] as const;
+
+export const DIRECTION_DIMENSION_META = [
+  {
+    key: "importance",
+    label: "Importance",
+    prompt: "Why does this problem matter?",
+    guidance: "Consider practical impact, scientific urgency, and stakeholder relevance.",
+  },
+  {
+    key: "researchability",
+    label: "Evidence access",
+    prompt: "Can relevant evidence be obtained?",
+    guidance: "Check whether primary studies exist and are accessible to your team.",
+  },
+  {
+    key: "feasibility",
+    label: "Feasibility",
+    prompt: "Can the review be completed with available resources?",
+    guidance: "Account for schedule, technical expertise, and expected screening workload.",
+  },
+  {
+    key: "scope",
+    label: "Scope",
+    prompt: "Is the topic sufficiently focused?",
+    guidance: "Neither too broad to synthesize cleanly nor too narrow to yield evidence.",
+  },
+  {
+    key: "contribution",
+    label: "Potential contribution",
+    prompt: "What would this review add?",
+    guidance: "Compare against existing reviews in your matrix — avoid claiming novelty prematurely.",
+  },
+  {
+    key: "interest",
+    label: "Personal interest",
+    prompt: "Is the researcher motivated to investigate it?",
+    guidance: "Sustained curiosity helps carry a multi-month systematic review to completion.",
+  },
+] as const;
 
 export const CONTRIBUTION_TYPE_OPTIONS = [
   { key: "taxonomy", label: "Taxonomy of methods" },

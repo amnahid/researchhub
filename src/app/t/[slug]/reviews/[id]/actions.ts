@@ -11,12 +11,14 @@ import { and, asc, count, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
+  EXTRACTION_VERIFICATION_MODES,
   REVIEW_CRITERION_KINDS,
   REVIEW_FEATURE_KEYS,
   REVIEW_FRAMEWORKS,
   REVIEW_PHASES,
   REVIEW_SCREENING_MODES,
   REVIEW_TITLE_STYLES,
+  SYNTHESIS_APPROACHES,
   groupMembers,
   literatureReviews,
   milestones,
@@ -24,9 +26,13 @@ import {
   projects,
   reviewChecklists,
   reviewCriteria,
+  reviewExtractionFields,
+  reviewGaps,
   reviewObjectives,
   reviewProtocolChanges,
+  reviewProtocolImports,
   reviewQuestions,
+  reviewSearches,
   reviewStudies,
   reviewScreeningVotes,
   tasks,
@@ -38,6 +44,8 @@ import {
 import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { notify } from "@/lib/notify";
+import { summarizeProtocolImport } from "@/lib/protocol-import";
+import { evaluateProtocolReadiness, formatProtocolLockError } from "@/lib/protocol-readiness";
 import { requireReviewAccess } from "@/lib/review-access";
 import {
   FORMAL_POST_LOCK_PHASES,
@@ -57,7 +65,9 @@ async function loadReview(formData: FormData, opts?: { requireManager?: boolean 
 function refreshReview(basePath: string, reviewId: string, groupId?: string) {
   revalidatePath(`${basePath}/reviews`);
   revalidatePath(`${basePath}/reviews/${reviewId}`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/explore`);
   revalidatePath(`${basePath}/reviews/${reviewId}/protocol`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/protocol/import`);
   revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
   revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
   revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
@@ -425,6 +435,7 @@ export async function deleteResearchObjective(formData: FormData): Promise<FormS
 const RqSchema = z.object({
   code: z.string().trim().max(20),
   question: z.string().trim().min(5, "Enter a research question (at least 5 characters)").max(500),
+  evidencePlan: optText(1000),
   changeRationale: optText(500),
 });
 
@@ -434,6 +445,7 @@ export async function addResearchQuestion(_prev: FormState, formData: FormData):
   const raw = {
     code: String(formData.get("code") ?? ""),
     question: String(formData.get("question") ?? ""),
+    evidencePlan: String(formData.get("evidencePlan") ?? ""),
     changeRationale: String(formData.get("changeRationale") ?? ""),
   };
   const parsed = RqSchema.safeParse(raw);
@@ -450,6 +462,8 @@ export async function addResearchQuestion(_prev: FormState, formData: FormData):
     }
   }
 
+  const rawGapIds = formData.getAll("gapIds").map((v) => String(v).trim()).filter(Boolean);
+
   const result = await db.transaction(async (tx) => {
     const [active] = await tx
       .select({ locked: literatureReviews.protocolLockedAt })
@@ -457,6 +471,16 @@ export async function addResearchQuestion(_prev: FormState, formData: FormData):
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.groupId, review.groupId)));
     if (!active || !!active.locked !== !!review.protocolLockedAt)
       return { message: "The protocol changed. Reload before editing.", values: raw };
+    const validGaps =
+      rawGapIds.length > 0
+        ? (
+            await tx
+              .select({ id: reviewGaps.id })
+              .from(reviewGaps)
+              .where(and(eq(reviewGaps.reviewId, review.id), eq(reviewGaps.tenantId, ctx.tenant.id)))
+          ).map((g) => g.id)
+        : [];
+    const allowedGapIds = [...new Set(rawGapIds.filter((id) => validGaps.includes(id)))];
     const existing = await tx
       .select({ code: reviewQuestions.code, position: reviewQuestions.position })
       .from(reviewQuestions)
@@ -469,6 +493,8 @@ export async function addResearchQuestion(_prev: FormState, formData: FormData):
       reviewId: review.id,
       code,
       question: parsed.data.question,
+      evidencePlan: parsed.data.evidencePlan || null,
+      gapIds: allowedGapIds,
       position: nextPos,
     });
     await tx
@@ -499,6 +525,71 @@ export async function addResearchQuestion(_prev: FormState, formData: FormData):
   });
   if (result.success) refreshReview(ctx.basePath, review.id);
   return result;
+}
+
+export async function updateResearchQuestionEvidencePlan(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const questionId = String(formData.get("questionId") ?? "");
+  const evidencePlan = String(formData.get("evidencePlan") ?? "").trim().slice(0, 1000);
+  const changeRationale = String(formData.get("changeRationale") ?? "").trim().slice(0, 500);
+  const rawGapIds = formData.getAll("gapIds").map((v) => String(v).trim()).filter(Boolean);
+
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!changeRationale) {
+      return { message: "The protocol is locked — provide an amendment rationale to update an RQ evidence plan." };
+    }
+  }
+
+  const [existing] = await db
+    .select()
+    .from(reviewQuestions)
+    .where(and(eq(reviewQuestions.id, questionId), eq(reviewQuestions.reviewId, review.id)));
+  if (!existing) return { message: "Research question not found." };
+
+  const validGapRows = await db
+    .select({ id: reviewGaps.id })
+    .from(reviewGaps)
+    .where(and(eq(reviewGaps.reviewId, review.id), eq(reviewGaps.tenantId, ctx.tenant.id)));
+  const validSet = new Set(validGapRows.map((g) => g.id));
+  const gapIds = [...new Set(rawGapIds.filter((id) => validSet.has(id)))];
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(reviewQuestions)
+      .set({ evidencePlan: evidencePlan || null, gapIds })
+      .where(and(eq(reviewQuestions.id, existing.id), eq(reviewQuestions.reviewId, review.id)));
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    if (review.protocolLockedAt) {
+      await tx.insert(reviewProtocolChanges).values({
+        reviewId: review.id,
+        section: "Research questions",
+        whatChanged: `Updated evidence plan for ${existing.code}: ${evidencePlan || "cleared"}`,
+        rationale: changeRationale,
+        changedById: ctx.user.id,
+      });
+    }
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated evidence plan for ${existing.code} in ${review.title}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshReview(ctx.basePath, review.id);
+  return { success: `Evidence plan saved for ${existing.code}` };
 }
 
 export async function deleteResearchQuestion(formData: FormData): Promise<FormState> {
@@ -831,6 +922,8 @@ export async function createLinkedSlrProject(formData: FormData): Promise<FormSt
 
 const ProtocolDetailsSchema = z.object({
   screeningMode: z.enum(REVIEW_SCREENING_MODES),
+  extractionVerificationMode: z.enum(EXTRACTION_VERIFICATION_MODES),
+  synthesisApproach: z.enum(SYNTHESIS_APPROACHES),
   registryId: optText(120),
   registryName: optText(100),
   registryUrl: z.union([
@@ -838,7 +931,10 @@ const ProtocolDetailsSchema = z.object({
     z.literal(""),
   ]),
   searchStrategyNotes: optText(2000),
+  plannedDatabases: optText(1000),
+  extractionPlan: optText(2000),
   qualityPlan: optText(2000),
+  qualityJustification: optText(1000),
   synthesisPlan: optText(2000),
   changeRationale: optText(500),
 });
@@ -848,11 +944,18 @@ export async function saveProtocolDetails(_prev: FormState, formData: FormData):
   const { review } = access;
   const raw = {
     screeningMode: String(formData.get("screeningMode") ?? review.screeningMode),
+    extractionVerificationMode: String(
+      formData.get("extractionVerificationMode") ?? review.extractionVerificationMode,
+    ),
+    synthesisApproach: String(formData.get("synthesisApproach") ?? review.synthesisApproach),
     registryId: String(formData.get("registryId") ?? ""),
     registryName: String(formData.get("registryName") ?? ""),
     registryUrl: String(formData.get("registryUrl") ?? "").trim(),
     searchStrategyNotes: String(formData.get("searchStrategyNotes") ?? ""),
+    plannedDatabases: String(formData.get("plannedDatabases") ?? review.plannedDatabases ?? ""),
+    extractionPlan: String(formData.get("extractionPlan") ?? review.extractionPlan ?? ""),
     qualityPlan: String(formData.get("qualityPlan") ?? ""),
+    qualityJustification: String(formData.get("qualityJustification") ?? review.qualityJustification ?? ""),
     synthesisPlan: String(formData.get("synthesisPlan") ?? ""),
     changeRationale: String(formData.get("changeRationale") ?? ""),
   };
@@ -884,11 +987,16 @@ export async function saveProtocolDetails(_prev: FormState, formData: FormData):
   await db.transaction(async (tx) => {
     const changes = {
       screeningMode: d.screeningMode,
+      extractionVerificationMode: d.extractionVerificationMode,
+      synthesisApproach: d.synthesisApproach,
       registryId: d.registryId || null,
       registryName: d.registryName || null,
       registryUrl: d.registryUrl || null,
       searchStrategyNotes: d.searchStrategyNotes || null,
+      plannedDatabases: d.plannedDatabases || null,
+      extractionPlan: d.extractionPlan || null,
       qualityPlan: d.qualityPlan || null,
+      qualityJustification: d.qualityJustification || null,
       synthesisPlan: d.synthesisPlan || null,
       updatedAt: new Date(),
     };
@@ -1130,10 +1238,51 @@ export async function lockProtocol(formData: FormData): Promise<FormState> {
       .from(reviewCriteria)
       .where(eq(reviewCriteria.reviewId, review.id))
       .orderBy(asc(reviewCriteria.position));
-    const rqCount = { n: questions.length },
-      icCount = { n: criteria.filter((c) => c.kind === "inclusion").length };
-    if (!rqCount.n || !icCount.n)
-      return "Before locking, add at least 1 research question (RQ) and at least 1 inclusion criterion (IC).";
+    const [{ n: extractionFieldsCount }] = await tx
+      .select({ n: count() })
+      .from(reviewExtractionFields)
+      .where(and(eq(reviewExtractionFields.reviewId, review.id), eq(reviewExtractionFields.tenantId, ctx.tenant.id)));
+    const [{ n: searchesCount }] = await tx
+      .select({ n: count() })
+      .from(reviewSearches)
+      .where(and(eq(reviewSearches.reviewId, review.id), eq(reviewSearches.tenantId, ctx.tenant.id)));
+    const draftImports = await tx
+      .select({ items: reviewProtocolImports.items, status: reviewProtocolImports.status })
+      .from(reviewProtocolImports)
+      .where(and(eq(reviewProtocolImports.reviewId, review.id), eq(reviewProtocolImports.tenantId, ctx.tenant.id)));
+    const unverifiedCriticalImportCount = draftImports
+      .filter((imp) => imp.status !== "applied")
+      .reduce((sum, imp) => sum + summarizeProtocolImport(imp.items).criticalPending, 0);
+
+    const rqCount = { n: questions.length };
+    const icCount = { n: criteria.filter((c) => c.kind === "inclusion").length };
+    const ecCount = { n: criteria.filter((c) => c.kind === "exclusion").length };
+
+    const readiness = evaluateProtocolReadiness({
+      topic: current.topic,
+      objective: current.objective,
+      objectivesCount: objectives.length,
+      questions,
+      inclusionCount: icCount.n,
+      exclusionCount: ecCount.n,
+      searchStrategyNotes: current.searchStrategyNotes,
+      plannedDatabases: current.plannedDatabases,
+      screeningMode: current.screeningMode,
+      qualityPlan: current.qualityPlan,
+      qualityJustification: current.qualityJustification,
+      synthesisPlan: current.synthesisPlan,
+      synthesisRationale: current.synthesisRationale,
+      extractionFieldsCount,
+      searchesCount,
+      topicApprovedAt: current.topicApprovedAt,
+      registryName: current.registryName,
+      registryId: current.registryId,
+      registryUrl: current.registryUrl,
+      unverifiedCriticalImportCount,
+    });
+    const lockError = formatProtocolLockError(readiness);
+    if (lockError) return lockError;
+
     const {
       title,
       topic,
@@ -1141,11 +1290,16 @@ export async function lockProtocol(formData: FormData): Promise<FormState> {
       frameworkType,
       frameworkData,
       screeningMode,
+      extractionVerificationMode,
+      extractionPlan,
       registryName,
       registryId,
       registryUrl,
       searchStrategyNotes,
+      plannedDatabases,
       qualityPlan,
+      qualityJustification,
+      synthesisApproach,
       synthesisPlan,
       intendedContribution,
       contributionTypes,
@@ -1156,6 +1310,7 @@ export async function lockProtocol(formData: FormData): Promise<FormState> {
         protocolLockedAt: new Date(),
         protocolLockedById: ctx.user.id,
         phase: "protocol_locked",
+        protocolReadinessVersion: 2,
         protocolSnapshot: {
           title,
           topic,
@@ -1163,11 +1318,16 @@ export async function lockProtocol(formData: FormData): Promise<FormState> {
           frameworkType,
           frameworkData,
           screeningMode,
+          extractionVerificationMode,
+          extractionPlan,
           registryName,
           registryId,
           registryUrl,
           searchStrategyNotes,
+          plannedDatabases,
           qualityPlan,
+          qualityJustification,
+          synthesisApproach,
           synthesisPlan,
           intendedContribution,
           contributionTypes,

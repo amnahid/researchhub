@@ -69,6 +69,13 @@ export const REVIEW_PHASES = [
 ] as const;
 export const REVIEW_TITLE_STYLES = ["descriptive", "question", "comparative"] as const;
 export const REVIEW_FRAMEWORKS = ["picoc", "pcc", "pico", "peco", "spider", "custom"] as const;
+export const REVIEW_STARTING_POINTS = ["idea", "questions", "existing_protocol"] as const;
+export const DIRECTION_STATUSES = ["exploring", "primary", "archived"] as const;
+export const EXTRACTION_VERIFICATION_MODES = ["single", "second_reviewer", "dual_independent"] as const;
+export const PROTOCOL_IMPORT_METHODS = ["upload", "structured", "manual"] as const;
+export const PROTOCOL_IMPORT_STATUSES = ["draft", "verified", "applied"] as const;
+export const GAP_VALIDATION_STAGES = ["exploratory", "formal"] as const;
+export const GAP_FORMAL_OUTCOMES = ["supported", "partially_supported", "inconclusive", "refuted"] as const;
 export const REVIEW_SCREENING_MODES = ["single", "dual_blind"] as const;
 export const REVIEW_CRITERION_KINDS = ["inclusion", "exclusion"] as const;
 export const REVIEW_CHECKLIST_KINDS = [
@@ -123,6 +130,7 @@ export const EXTRACTION_FIELD_TYPES = [
 export const EXTRACTION_VALUE_STATUSES = ["empty", "extracted", "nr", "na"] as const;
 export const STUDY_RELEVANCE_LEVELS = ["high", "medium", "low"] as const;
 export const EXISTING_REVIEW_TYPES = [
+  "unverified",
   "systematic_review",
   "scoping_review",
   "mapping_study",
@@ -131,15 +139,28 @@ export const EXISTING_REVIEW_TYPES = [
   "other",
 ] as const;
 export const OVERLAP_DECISIONS = [
+  "not_assessed",
+  "substantial_overlap",
   "exact_duplicate",
   "outdated_coverage",
   "different_question",
+  "different_methodology",
+  "complementary_scope",
   "excludes_population",
   "omits_dimension",
   "ongoing_registered",
   "narrative_only",
+  "insufficient_information",
 ] as const;
-export const GAP_STATUSES = ["candidate", "verified", "addressed", "out_of_scope"] as const;
+export const GAP_STATUSES = [
+  "candidate",
+  "under_investigation",
+  "justified",
+  "formally_assessed",
+  "verified",
+  "addressed",
+  "out_of_scope",
+] as const;
 export const GAP_LINK_STANCES = ["supports", "challenges", "previous_review"] as const;
 
 // Phase 4 enums: quality appraisal, synthesis, hybrid venues & manuscript draft
@@ -210,6 +231,38 @@ export type ReviewTopicEvaluation = {
   newspaperStakeholders?: string;
   citationSummary?: string;
   debateSignals?: string[];
+};
+
+export type ReviewDirectionAssessment = {
+  importance?: string;
+  researchability?: string;
+  feasibility?: string;
+  scope?: string;
+  contribution?: string;
+  interest?: string;
+  problemUnderstanding?: string;
+  existingResearchNotes?: string;
+  debateNotes?: string;
+  contributionSummary?: string;
+};
+
+export type ProtocolImportItemStatus =
+  | "suggested"
+  | "confirmed"
+  | "ambiguous"
+  | "missing"
+  | "manual"
+  | "rejected";
+
+export type ProtocolImportItem = {
+  id: string;
+  fieldKey: string;
+  label: string;
+  critical: boolean;
+  value: string;
+  status: ProtocolImportItemStatus;
+  sourcePage?: number | null;
+  sourceExcerpt?: string | null;
 };
 
 export const REVIEW_FEATURE_KEYS = [
@@ -1168,8 +1221,17 @@ export const literatureReviews = sqliteTable(
     registryName: text("registry_name"),
     registryUrl: text("registry_url"),
     searchStrategyNotes: text("search_strategy_notes"),
+    plannedDatabases: text("planned_databases"),
+    extractionVerificationMode: text("extraction_verification_mode", { enum: EXTRACTION_VERIFICATION_MODES })
+      .notNull()
+      .default("single"),
+    extractionPlan: text("extraction_plan"),
     qualityPlan: text("quality_plan"),
+    qualityJustification: text("quality_justification"),
     synthesisPlan: text("synthesis_plan"),
+    startingPoint: text("starting_point", { enum: REVIEW_STARTING_POINTS }),
+    primaryDirectionId: text("primary_direction_id"),
+    protocolReadinessVersion: integer("protocol_readiness_version").notNull().default(1),
     extractionTemplate: text("extraction_template"),
     existingReviewDimensions: text("existing_review_dimensions", { mode: "json" })
       .$type<string[]>()
@@ -1231,6 +1293,8 @@ export const reviewQuestions = sqliteTable(
       .references(() => literatureReviews.id, { onDelete: "cascade" }),
     code: text("code").notNull(),
     question: text("question").notNull(),
+    evidencePlan: text("evidence_plan"),
+    gapIds: text("gap_ids", { mode: "json" }).$type<string[]>().notNull().default([]),
     position: integer("position").notNull().default(0),
     createdAt: createdAt(),
   },
@@ -1512,6 +1576,8 @@ export const reviewExistingReviews = sqliteTable(
     limitations: text("limitations"),
     overlapDecision: text("overlap_decision", { enum: OVERLAP_DECISIONS }).notNull().default("omits_dimension"),
     matrixCells: text("matrix_cells", { mode: "json" }).$type<Record<string, string>>().notNull().default({}),
+    evidenceNotes: text("evidence_notes", { mode: "json" }).$type<Record<string, string>>().notNull().default({}),
+    contributionNote: text("contribution_note"),
     createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
     createdAt: createdAt(),
     updatedAt: integer("updated_at", { mode: "timestamp" })
@@ -1539,6 +1605,11 @@ export const reviewGaps = sqliteTable(
     previousReviewsChecked: text("previous_reviews_checked"),
     importanceNote: text("importance_note"),
     scopeNote: text("scope_note"),
+    directionId: text("direction_id"),
+    validationStage: text("validation_stage", { enum: GAP_VALIDATION_STAGES }).notNull().default("exploratory"),
+    formalOutcome: text("formal_outcome", { enum: GAP_FORMAL_OUTCOMES }),
+    unresolvedQuestions: text("unresolved_questions"),
+    sourceEvidenceId: text("source_evidence_id"),
     status: text("status", { enum: GAP_STATUSES }).notNull().default("candidate"),
     createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
     createdAt: createdAt(),
@@ -2409,3 +2480,137 @@ export const zoteroConnections = sqliteTable("zotero_connections", {
   automatic: integer("automatic", {mode:"boolean"}).notNull().default(true),
   createdAt: createdAt(),
 }, t=>[primaryKey({columns:[t.tenantId,t.owner]})]);
+
+// =============================================================
+// RELEASE 4: CANDIDATE DIRECTIONS, DIRECTION LINKS,
+// DIRECTION-SPECIFIC REVIEW MATRICES & PROTOCOL IMPORTS
+// =============================================================
+
+export const reviewDirections = sqliteTable(
+  "review_directions",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    problemStatement: text("problem_statement"),
+    status: text("status", { enum: DIRECTION_STATUSES }).notNull().default("exploring"),
+    selectionRationale: text("selection_rationale"),
+    dimensions: text("dimensions", { mode: "json" }).$type<ReviewDirectionAssessment>().notNull().default({}),
+    existingReviewDimensions: text("existing_review_dimensions", { mode: "json" }).$type<string[]>(),
+    proposedCoverageNote: text("proposed_coverage_note"),
+    proposedDimensionCells: text("proposed_dimension_cells", { mode: "json" })
+      .$type<Record<string, string>>()
+      .notNull()
+      .default({}),
+    position: integer("position").notNull().default(0),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    archivedAt: integer("archived_at", { mode: "timestamp" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    index("review_directions_tenant_review_status_idx").on(t.tenantId, t.reviewId, t.status),
+    index("review_directions_review_pos_idx").on(t.reviewId, t.position),
+  ],
+);
+
+export const reviewDirectionStudies = sqliteTable(
+  "review_direction_studies",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    directionId: text("direction_id")
+      .notNull()
+      .references(() => reviewDirections.id, { onDelete: "cascade" }),
+    studyId: text("study_id")
+      .notNull()
+      .references(() => reviewStudies.id, { onDelete: "cascade" }),
+    relevance: text("relevance", { enum: STUDY_RELEVANCE_LEVELS }),
+    observation: text("observation"),
+    addedById: text("added_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("review_direction_studies_unique_idx").on(t.directionId, t.studyId),
+    index("review_direction_studies_tenant_review_idx").on(t.tenantId, t.reviewId),
+  ],
+);
+
+export const reviewDirectionExistingReviews = sqliteTable(
+  "review_direction_existing_reviews",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    directionId: text("direction_id")
+      .notNull()
+      .references(() => reviewDirections.id, { onDelete: "cascade" }),
+    existingReviewId: text("existing_review_id")
+      .notNull()
+      .references(() => reviewExistingReviews.id, { onDelete: "cascade" }),
+    overlapDecision: text("overlap_decision", { enum: OVERLAP_DECISIONS }).notNull().default("not_assessed"),
+    matrixCells: text("matrix_cells", { mode: "json" }).$type<Record<string, string>>().notNull().default({}),
+    evidenceNotes: text("evidence_notes", { mode: "json" }).$type<Record<string, string>>().notNull().default({}),
+    contributionNote: text("contribution_note"),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("review_dir_existing_unique_idx").on(t.directionId, t.existingReviewId),
+    index("review_dir_existing_tenant_review_idx").on(t.tenantId, t.reviewId),
+  ],
+);
+
+export const reviewProtocolImports = sqliteTable(
+  "review_protocol_imports",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    sourceMethod: text("source_method", { enum: PROTOCOL_IMPORT_METHODS }).notNull().default("upload"),
+    fileName: text("file_name"),
+    filePath: text("file_path"),
+    extractedText: text("extracted_text"),
+    items: text("items", { mode: "json" }).$type<ProtocolImportItem[]>().notNull().default([]),
+    status: text("status", { enum: PROTOCOL_IMPORT_STATUSES }).notNull().default("draft"),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [index("review_protocol_imports_tenant_review_idx").on(t.tenantId, t.reviewId)],
+);
+
+export type ReviewDirection = typeof reviewDirections.$inferSelect;
+export type ReviewDirectionStudy = typeof reviewDirectionStudies.$inferSelect;
+export type ReviewDirectionExistingReview = typeof reviewDirectionExistingReviews.$inferSelect;
+export type ReviewProtocolImport = typeof reviewProtocolImports.$inferSelect;

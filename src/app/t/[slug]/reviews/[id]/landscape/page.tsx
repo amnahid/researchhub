@@ -10,6 +10,7 @@ import { db } from "@/db";
 import {
   libraryReferences,
   projects,
+  readerEvidence,
   submissions,
   reviewExistingReviews,
   reviewGapLinks,
@@ -20,6 +21,7 @@ import {
 import {
   DEFAULT_EXISTING_REVIEW_DIMENSIONS,
   EXISTING_REVIEW_TYPE_LABELS,
+  GAP_FORMAL_OUTCOME_LABELS,
   GAP_LINK_STANCE_LABELS,
   GAP_STATUS_LABELS,
   OVERLAP_DECISION_META,
@@ -34,7 +36,7 @@ import { ActionForm } from "@/components/action-form";
 import { Button, Card, EmptyState, cn } from "@/components/ui";
 import { DisabledModuleCard } from "../disabled-module-card";
 import { ReviewHeader } from "../review-header";
-import { deleteExistingReview, deleteResearchGap, removeGapStudyLink, updateResearchGapStatus } from "./actions";
+import { deleteExistingReview, deleteResearchGap, proposeGapFromSharedEvidence, removeGapStudyLink, updateResearchGapStatus } from "./actions";
 import { AddExistingReviewForm, AddResearchGapForm, LinkStudyToGapForm, MatrixConfigForm } from "./landscape-workbench";
 
 export const metadata = { title: "Landscape & Gaps" };
@@ -79,7 +81,7 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
         .from(submissions)
         .where(and(eq(submissions.tenantId, ctx.tenant.id), eq(submissions.id, review.submissionId)))
     : [];
-  const [studies, existingReviews, gaps, gapLinks, [linkedProject], [approver], [locker]] = await Promise.all([
+  const [studies, existingReviews, gaps, gapLinks, sharedEvidence, [linkedProject], [approver], [locker]] = await Promise.all([
     db
       .select({
         id: reviewStudies.id,
@@ -109,6 +111,23 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
       .from(reviewGapLinks)
       .where(and(eq(reviewGapLinks.tenantId, ctx.tenant.id), eq(reviewGapLinks.reviewId, review.id)))
       .orderBy(asc(reviewGapLinks.position), asc(reviewGapLinks.createdAt)),
+    db
+      .select({
+        id: readerEvidence.id,
+        page: readerEvidence.page,
+        quote: readerEvidence.quote,
+        body: readerEvidence.body,
+        paperCode: reviewStudies.paperCode,
+      })
+      .from(readerEvidence)
+      .innerJoin(reviewStudies, eq(readerEvidence.studyId, reviewStudies.id))
+      .where(
+        and(
+          eq(readerEvidence.tenantId, ctx.tenant.id),
+          eq(readerEvidence.groupId, review.groupId),
+          eq(reviewStudies.reviewId, review.id),
+        ),
+      ),
     review.projectId
       ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
       : Promise.resolve([]),
@@ -304,7 +323,7 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                   {dimensions.map((dim) => (
                     <td key={dim} className="px-3 py-3 align-top">
                       <span className="inline-flex rounded bg-indigo-100 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-900">
-                        {review.proposedDimensionCells?.[dim] ?? "Yes"}
+                        {review.proposedDimensionCells?.[dim] ?? "Undecided"}
                       </span>
                     </td>
                   ))}
@@ -376,6 +395,26 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                   )}
                 </div>
               ))}
+            {sharedEvidence.length > 0 && (
+              <div className="mt-3 border-t border-slate-200 pt-3">
+                <p className="mb-2 text-xs font-semibold text-slate-700">Explicitly shared reader evidence</p>
+                {sharedEvidence.map((ev) => (
+                  <div key={ev.id} className="my-2 rounded border border-slate-200 bg-surface p-2 text-xs">
+                    <strong>{ev.paperCode} (p.{ev.page})</strong> — {ev.body || ev.quote}
+                    {canContribute && (
+                      <ActionForm action={proposeGapFromSharedEvidence} className="mt-1">
+                        <input type="hidden" name="tenantSlug" value={slug} />
+                        <input type="hidden" name="reviewId" value={review.id} />
+                        <input type="hidden" name="evidenceId" value={ev.id} />
+                        <Button type="submit" variant="secondary" className="px-2 py-1 text-xs">
+                          Propose research gap
+                        </Button>
+                      </ActionForm>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </details>
           {gaps.length === 0 ? (
             <EmptyState>No candidate research gaps logged yet. Add one below.</EmptyState>
@@ -383,13 +422,21 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
             <div className="space-y-4">
               {gaps.map((gap) => {
                 const links = gapLinks.filter((l) => l.gapId === gap.id);
-                const stats = summarizeGapVerification(links);
+                const stats = summarizeGapVerification(links, studyById);
                 return (
                   <Card key={gap.id} className={stats.needsCorroboration ? "border-amber-200" : "border-emerald-200"}>
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="font-semibold text-slate-900">{gap.title}</h3>
+                          <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                            {gap.validationStage === "formal" ? "Formal validation" : "Exploratory"}
+                          </span>
+                          {gap.formalOutcome && (
+                            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                              {GAP_FORMAL_OUTCOME_LABELS[gap.formalOutcome]}
+                            </span>
+                          )}
                           {gap.debateSignal && (
                             <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
                               {gap.debateSignal}
@@ -406,6 +453,9 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                               : `Corroborated (${stats.supportsCount} supporting${stats.challengesCount > 0 ? ` · ${stats.challengesCount} challenging` : ""})`}
                           </span>
                         </div>
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          Next suggested action: {stats.nextSuggestedAction}
+                        </p>
 
                         {gap.cautiousFormulation && (
                           <p className="mt-1.5 text-sm text-slate-700">{gap.cautiousFormulation}</p>
@@ -530,12 +580,7 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                         tenantSlug={ctx.tenant.slug}
                         reviewId={review.id}
                         gapId={gap.id}
-                        studies={studies.filter(
-                          (st) =>
-                            st.pool === "formal" &&
-                            !st.finalDecision.startsWith("excluded") &&
-                            st.finalDecision !== "background_only",
-                        )}
+                        studies={studies.filter((st) => !st.finalDecision.startsWith("excluded"))}
                       />
                     )}
                   </Card>

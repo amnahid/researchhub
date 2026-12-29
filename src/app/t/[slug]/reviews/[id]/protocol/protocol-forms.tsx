@@ -5,9 +5,16 @@ import { useDraftAction, DraftStatus } from "../draft";
 
 import { useResultToast } from "@/components/toast";
 import { Button, Field, FormMessage, SelectField, TextAreaField } from "@/components/ui";
-import { SCREENING_MODE_LABELS } from "@/lib/review-templates";
+import { EXTRACTION_VERIFICATION_LABELS, SCREENING_MODE_LABELS } from "@/lib/review-templates";
 import type { LiteratureReview } from "@/db/schema";
 import { addCriterion, saveProtocolDetails } from "../actions";
+
+const SYNTHESIS_APPROACH_LABELS: Record<string, string> = {
+  narrative: "Narrative synthesis",
+  thematic: "Thematic synthesis",
+  quantitative_summary: "Quantitative summary",
+  meta_analysis: "Meta-analysis",
+};
 
 export function ProtocolDetailsForm({ tenantSlug, review }: { tenantSlug: string; review: LiteratureReview }) {
   const [state, formAction, pending] = useDraftAction(`protocol`, saveProtocolDetails, undefined);
@@ -21,9 +28,31 @@ export function ProtocolDetailsForm({ tenantSlug, review }: { tenantSlug: string
       <input type="hidden" name="reviewId" value={review.id} />
       <FormMessage error={state?.message} />
 
-      <div className="grid gap-4 md:grid-cols-3">
+      <div id="section-04" className="scroll-mt-4">
+        <TextAreaField
+          label="04 · Search strategy notes (§20–21)"
+          name="searchStrategyNotes"
+          rows={3}
+          placeholder="Concept blocks, Boolean strategy, synonyms, limits, and pilot checks..."
+          defaultValue={v?.searchStrategyNotes ?? review.searchStrategyNotes ?? ""}
+          errors={state?.errors?.searchStrategyNotes}
+        />
+      </div>
+
+      <div id="section-05" className="scroll-mt-4">
+        <TextAreaField
+          label="05 · Planned databases and sources"
+          name="plannedDatabases"
+          rows={2}
+          placeholder="e.g. Scopus, IEEE Xplore, Web of Science, ACM Digital Library, backward/forward citation chasing"
+          defaultValue={v?.plannedDatabases ?? review.plannedDatabases ?? ""}
+          errors={state?.errors?.plannedDatabases}
+        />
+      </div>
+
+      <div id="section-06" className="scroll-mt-4 grid gap-4 md:grid-cols-2">
         <SelectField
-          label="Screening mode (§22)"
+          label="06 · Screening mode (§22)"
           name="screeningMode"
           options={Object.entries(SCREENING_MODE_LABELS).map(([value, meta]) => ({
             value,
@@ -33,8 +62,73 @@ export function ProtocolDetailsForm({ tenantSlug, review }: { tenantSlug: string
           hint={SCREENING_MODE_LABELS[review.screeningMode]?.hint}
           errors={state?.errors?.screeningMode}
         />
+        <SelectField
+          label="07 · Extraction verification mode"
+          name="extractionVerificationMode"
+          options={Object.entries(EXTRACTION_VERIFICATION_LABELS).map(([value, meta]) => ({
+            value,
+            label: meta.label,
+          }))}
+          defaultValue={v?.extractionVerificationMode ?? review.extractionVerificationMode}
+          hint={EXTRACTION_VERIFICATION_LABELS[review.extractionVerificationMode]?.hint}
+          errors={state?.errors?.extractionVerificationMode}
+        />
+      </div>
+
+      <div id="section-07" className="scroll-mt-4">
+        <TextAreaField
+          label="07 · Data extraction plan (optional before lock; detailed fields can be refined via amendments)"
+          name="extractionPlan"
+          rows={2}
+          placeholder="Describe planned data items, coding rules, pilot testing, and how discrepancies are resolved."
+          defaultValue={v?.extractionPlan ?? review.extractionPlan ?? ""}
+          errors={state?.errors?.extractionPlan}
+        />
+      </div>
+
+      <div id="section-08" className="scroll-mt-4 grid gap-4 md:grid-cols-2">
+        <TextAreaField
+          label="08 · Quality appraisal plan (§25)"
+          name="qualityPlan"
+          rows={3}
+          placeholder="Predefine your study-quality criteria (e.g. QA1–QA8) before seeing the results."
+          defaultValue={v?.qualityPlan ?? review.qualityPlan ?? ""}
+          errors={state?.errors?.qualityPlan}
+        />
+        <TextAreaField
+          label="08 · Or justification for omitting quality appraisal"
+          name="qualityJustification"
+          rows={3}
+          placeholder="If formal quality assessment is not applicable (e.g. scoping/mapping study), justify why."
+          defaultValue={v?.qualityJustification ?? review.qualityJustification ?? ""}
+          errors={state?.errors?.qualityJustification}
+        />
+      </div>
+
+      <div id="section-09" className="scroll-mt-4 grid gap-4 md:grid-cols-2">
+        <SelectField
+          label="09 · Synthesis approach"
+          name="synthesisApproach"
+          options={Object.entries(SYNTHESIS_APPROACH_LABELS).map(([value, label]) => ({
+            value,
+            label,
+          }))}
+          defaultValue={v?.synthesisApproach ?? review.synthesisApproach}
+          errors={state?.errors?.synthesisApproach}
+        />
+        <TextAreaField
+          label="09 · Synthesis plan (§26)"
+          name="synthesisPlan"
+          rows={3}
+          placeholder="Taxonomy, structured narrative synthesis, or meta-analysis eligibility criteria."
+          defaultValue={v?.synthesisPlan ?? review.synthesisPlan ?? ""}
+          errors={state?.errors?.synthesisPlan}
+        />
+      </div>
+
+      <div id="section-10" className="scroll-mt-4 grid gap-4 md:grid-cols-3">
         <Field
-          label="Registry (optional)"
+          label="10 · Registry (optional)"
           name="registryName"
           placeholder="e.g. OSF Registries"
           defaultValue={v?.registryName ?? review.registryName ?? ""}
@@ -54,34 +148,6 @@ export function ProtocolDetailsForm({ tenantSlug, review }: { tenantSlug: string
           placeholder="https://osf.io/..."
           defaultValue={v?.registryUrl ?? review.registryUrl ?? ""}
           errors={state?.errors?.registryUrl}
-        />
-      </div>
-
-      <TextAreaField
-        label="Search strategy notes (§20–21)"
-        name="searchStrategyNotes"
-        rows={3}
-        placeholder="Planned databases (IEEE Xplore, Scopus, Web of Science, ScienceDirect), concept terms, pilot checks..."
-        defaultValue={v?.searchStrategyNotes ?? review.searchStrategyNotes ?? ""}
-        errors={state?.errors?.searchStrategyNotes}
-      />
-
-      <div className="grid gap-4 md:grid-cols-2">
-        <TextAreaField
-          label="Quality appraisal plan (§25)"
-          name="qualityPlan"
-          rows={3}
-          placeholder="Predefine your study-quality criteria before seeing the results."
-          defaultValue={v?.qualityPlan ?? review.qualityPlan ?? ""}
-          errors={state?.errors?.qualityPlan}
-        />
-        <TextAreaField
-          label="Synthesis plan (§26)"
-          name="synthesisPlan"
-          rows={3}
-          placeholder="Taxonomy, structured narrative synthesis, or meta-analysis eligibility criteria."
-          defaultValue={v?.synthesisPlan ?? review.synthesisPlan ?? ""}
-          errors={state?.errors?.synthesisPlan}
         />
       </div>
 

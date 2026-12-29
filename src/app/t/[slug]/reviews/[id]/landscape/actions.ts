@@ -14,10 +14,13 @@ import { z } from "zod";
 import { db } from "@/db";
 import {
   EXISTING_REVIEW_TYPES,
+  GAP_FORMAL_OUTCOMES,
   GAP_LINK_STANCES,
   GAP_STATUSES,
+  GAP_VALIDATION_STAGES,
   OVERLAP_DECISIONS,
   literatureReviews,
+  readerEvidence,
   reviewExistingReviews,
   reviewGapLinks,
   reviewStudies,
@@ -35,6 +38,7 @@ async function loadReview(formData: FormData) {
 
 function refreshLandscape(basePath: string, reviewId: string) {
   revalidatePath(`${basePath}/reviews/${reviewId}`);
+  revalidatePath(`${basePath}/reviews/${reviewId}/explore`);
   revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
   revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
   revalidatePath(`${basePath}/reviews/${reviewId}/synthesis`);
@@ -84,11 +88,11 @@ export async function updateExistingReviewMatrixConfig(_prev: FormState, formDat
     const rawVal = String(
       formData.get(`proposed__${dim}`) ??
         (removed.length && dim === added[0] ? formData.get(`proposed__${removed[0]}`) : null) ??
-        "Yes",
+        "Undecided",
     )
       .trim()
       .slice(0, 60);
-    proposedCells[dim] = rawVal || "Yes";
+    proposedCells[dim] = rawVal || "Undecided";
   }
 
   await db.transaction(async (tx) => {
@@ -155,11 +159,11 @@ export async function saveExistingReview(_prev: FormState, formData: FormData): 
     studyId: String(formData.get("studyId") ?? ""),
     title: String(formData.get("title") ?? ""),
     authorsYear: String(formData.get("authorsYear") ?? ""),
-    reviewType: String(formData.get("reviewType") ?? "systematic_review"),
+    reviewType: String(formData.get("reviewType") ?? "unverified"),
     databasesSearched: String(formData.get("databasesSearched") ?? ""),
     criteriaSummary: String(formData.get("criteriaSummary") ?? ""),
     limitations: String(formData.get("limitations") ?? ""),
-    overlapDecision: String(formData.get("overlapDecision") ?? "omits_dimension"),
+    overlapDecision: String(formData.get("overlapDecision") ?? "not_assessed"),
   });
   if (!parsed.success) {
     return {
@@ -297,6 +301,9 @@ const GapSchema = z.object({
   previousReviewsChecked: z.string().trim().max(1000),
   importanceNote: z.string().trim().max(1000),
   scopeNote: z.string().trim().max(1000),
+  unresolvedQuestions: z.string().trim().max(1000),
+  directionId: z.string().trim().max(100),
+  validationStage: z.enum(GAP_VALIDATION_STAGES),
   status: z.enum(GAP_STATUSES),
 });
 
@@ -311,6 +318,9 @@ export async function createResearchGap(_prev: FormState, formData: FormData): P
     previousReviewsChecked: String(formData.get("previousReviewsChecked") ?? ""),
     importanceNote: String(formData.get("importanceNote") ?? ""),
     scopeNote: String(formData.get("scopeNote") ?? ""),
+    unresolvedQuestions: String(formData.get("unresolvedQuestions") ?? ""),
+    directionId: String(formData.get("directionId") ?? ""),
+    validationStage: String(formData.get("validationStage") ?? "exploratory"),
     status: String(formData.get("status") ?? "candidate"),
   });
   if (!parsed.success) {
@@ -320,7 +330,12 @@ export async function createResearchGap(_prev: FormState, formData: FormData): P
     };
   }
   const d = parsed.data;
-  if (d.status === "verified") return { message: "First link two supporting studies to verify this gap." };
+  if (d.status === "verified" || d.status === "formally_assessed") {
+    return { message: "First link supporting studies before marking a gap verified or formally assessed." };
+  }
+  if (d.status === "justified" && !d.previousReviewsChecked) {
+    return { message: "Link evidence or note previous reviews checked before marking a gap justified for research." };
+  }
   await db.transaction(async (tx) => {
     await tx.insert(reviewGaps).values({
       tenantId: ctx.tenant.id,
@@ -331,6 +346,9 @@ export async function createResearchGap(_prev: FormState, formData: FormData): P
       previousReviewsChecked: d.previousReviewsChecked || null,
       importanceNote: d.importanceNote || null,
       scopeNote: d.scopeNote || null,
+      unresolvedQuestions: d.unresolvedQuestions || null,
+      directionId: d.directionId || null,
+      validationStage: d.validationStage,
       status: d.status,
       createdById: ctx.user.id,
     });
@@ -361,27 +379,77 @@ export async function updateResearchGapStatus(formData: FormData): Promise<FormS
   const gapId = String(formData.get("gapId") ?? "");
   const statusParsed = z.enum(GAP_STATUSES).safeParse(String(formData.get("status") ?? ""));
   if (!statusParsed.success) return { message: "Choose a valid gap status." };
+  const rawOutcome = String(formData.get("formalOutcome") ?? "").trim();
+  const outcomeParsed = rawOutcome ? z.enum(GAP_FORMAL_OUTCOMES).safeParse(rawOutcome) : null;
+  if (outcomeParsed && !outcomeParsed.success) return { message: "Choose a valid formal assessment outcome." };
+
+  const [existingGap] = await db
+    .select()
+    .from(reviewGaps)
+    .where(and(eq(reviewGaps.id, gapId), eq(reviewGaps.tenantId, ctx.tenant.id), eq(reviewGaps.reviewId, review.id)));
+  if (!existingGap) return { message: "Research gap not found." };
+
+  const allLinks = await db
+    .select({
+      stance: reviewGapLinks.stance,
+      pool: reviewStudies.pool,
+      finalDecision: reviewStudies.finalDecision,
+    })
+    .from(reviewGapLinks)
+    .innerJoin(reviewStudies, eq(reviewStudies.id, reviewGapLinks.studyId))
+    .where(
+      and(
+        eq(reviewGapLinks.reviewId, review.id),
+        eq(reviewGapLinks.gapId, gapId),
+        eq(reviewStudies.reviewId, review.id),
+      ),
+    );
+  const formalIncluded = allLinks.filter((l) => l.pool === "formal" && l.finalDecision === "included");
+  const formalIncludedSupports = formalIncluded.filter((l) => l.stance === "supports");
+
+  if (statusParsed.data === "justified") {
+    if (allLinks.length === 0 && !existingGap.previousReviewsChecked?.trim()) {
+      return {
+        message: "Link at least one exploratory paper or document previous reviews checked before marking Justified for research.",
+      };
+    }
+  }
 
   if (statusParsed.data === "verified") {
-    const links = await db
-      .select()
-      .from(reviewGapLinks)
-      .innerJoin(reviewStudies, eq(reviewStudies.id, reviewGapLinks.studyId))
-      .where(
-        and(
-          eq(reviewGapLinks.reviewId, review.id),
-          eq(reviewGapLinks.gapId, gapId),
-          eq(reviewGapLinks.stance, "supports"),
-          eq(reviewStudies.reviewId, review.id),
-          eq(reviewStudies.pool, "formal"),
-          eq(reviewStudies.finalDecision, "included"),
-        ),
-      );
-    if (links.length < 2) return { message: "Verification requires at least two included supporting studies." };
+    if (formalIncludedSupports.length < 2) {
+      return { message: "Verification requires at least two included supporting studies." };
+    }
   }
+
+  let nextStage = existingGap.validationStage;
+  let nextOutcome = existingGap.formalOutcome;
+  if (statusParsed.data === "formally_assessed") {
+    if (!outcomeParsed?.success) {
+      return { message: "Choose a formal outcome (Supported, Partially supported, Inconclusive, or Refuted)." };
+    }
+    if (formalIncluded.length < 1) {
+      return { message: "Formal validation requires at least one formally included study linked to this gap." };
+    }
+    if (outcomeParsed.data === "supported" && formalIncludedSupports.length < 2) {
+      return { message: "A 'Supported' formal outcome requires at least two formally included supporting studies." };
+    }
+    nextStage = "formal";
+    nextOutcome = outcomeParsed.data;
+  } else if (statusParsed.data === "verified") {
+    nextStage = "formal";
+    nextOutcome = "supported";
+  } else if (["candidate", "under_investigation", "justified"].includes(statusParsed.data)) {
+    nextStage = "exploratory";
+  }
+
   await db
     .update(reviewGaps)
-    .set({ status: statusParsed.data, updatedAt: new Date() })
+    .set({
+      status: statusParsed.data,
+      validationStage: nextStage,
+      formalOutcome: nextOutcome,
+      updatedAt: new Date(),
+    })
     .where(and(eq(reviewGaps.id, gapId), eq(reviewGaps.tenantId, ctx.tenant.id), eq(reviewGaps.reviewId, review.id)));
   await db
     .update(literatureReviews)
@@ -442,8 +510,8 @@ export async function addGapStudyLink(_prev: FormState, formData: FormData): Pro
   if (!gap) return { message: "Research gap not found." };
   if (!validStudy) return { message: "Selected study does not belong to this review." };
   const [study] = await db.select().from(reviewStudies).where(eq(reviewStudies.id, d.studyId));
-  if (study?.pool !== "formal" || study.finalDecision.startsWith("excluded") || study.finalDecision === "background_only")
-    return { message: "Use a formal study that has not been excluded." };
+  if (!study || study.finalDecision.startsWith("excluded"))
+    return { message: "Excluded studies cannot be linked as gap evidence. Exploratory and formal non-excluded studies are allowed." };
   await db.transaction(async (tx) => {
     await tx
       .insert(reviewGapLinks)
@@ -486,13 +554,102 @@ export async function removeGapStudyLink(formData: FormData): Promise<FormState>
     .returning({ gapId: reviewGapLinks.gapId });
   if (!deleted) return { message: "Evidence link not found." };
 
-  await db
-    .update(reviewGaps)
-    .set({ status: "candidate", updatedAt: new Date() })
+  const [gap] = await db
+    .select({ id: reviewGaps.id, status: reviewGaps.status, formalOutcome: reviewGaps.formalOutcome })
+    .from(reviewGaps)
     .where(and(eq(reviewGaps.id, deleted.gapId), eq(reviewGaps.tenantId, ctx.tenant.id)));
+  if (gap && (gap.status === "verified" || gap.status === "formally_assessed")) {
+    const remainingFormal = await db
+      .select({ stance: reviewGapLinks.stance })
+      .from(reviewGapLinks)
+      .innerJoin(reviewStudies, eq(reviewStudies.id, reviewGapLinks.studyId))
+      .where(
+        and(
+          eq(reviewGapLinks.gapId, gap.id),
+          eq(reviewStudies.pool, "formal"),
+          eq(reviewStudies.finalDecision, "included"),
+        ),
+      );
+    const formalSupports = remainingFormal.filter((l) => l.stance === "supports").length;
+    if (
+      (gap.status === "verified" && formalSupports < 2) ||
+      (gap.status === "formally_assessed" && remainingFormal.length === 0) ||
+      (gap.status === "formally_assessed" && gap.formalOutcome === "supported" && formalSupports < 2)
+    ) {
+      await db
+        .update(reviewGaps)
+        .set({ status: "under_investigation", validationStage: "exploratory", updatedAt: new Date() })
+        .where(and(eq(reviewGaps.id, gap.id), eq(reviewGaps.tenantId, ctx.tenant.id)));
+    }
+  }
 
   refreshLandscape(ctx.basePath, review.id);
   return { success: "Evidence link removed" };
+}
+
+// Propose a candidate gap strictly from explicitly shared readerEvidence (NEVER private readerNotes).
+export async function proposeGapFromSharedEvidence(fd: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(fd);
+  const { review } = access;
+  const evidenceId = String(fd.get("evidenceId") ?? "");
+  const directionId = String(fd.get("directionId") ?? "").trim() || null;
+
+  const [ev] = await db
+    .select({
+      id: readerEvidence.id,
+      studyId: readerEvidence.studyId,
+      page: readerEvidence.page,
+      quote: readerEvidence.quote,
+      body: readerEvidence.body,
+      paperCode: reviewStudies.paperCode,
+    })
+    .from(readerEvidence)
+    .innerJoin(reviewStudies, eq(readerEvidence.studyId, reviewStudies.id))
+    .where(
+      and(
+        eq(readerEvidence.id, evidenceId),
+        eq(readerEvidence.tenantId, ctx.tenant.id),
+        eq(readerEvidence.groupId, review.groupId),
+        eq(reviewStudies.reviewId, review.id),
+        eq(reviewStudies.tenantId, ctx.tenant.id),
+      ),
+    );
+  if (!ev) return { message: "Shared evidence item not found in this review." };
+
+  const noteText = (ev.body || ev.quote || "").trim();
+  const title = `${ev.paperCode} (p.${ev.page}) · ${noteText.slice(0, 120) || "Candidate gap from shared evidence"}`;
+
+  await db.transaction(async (tx) => {
+    const [created] = await tx
+      .insert(reviewGaps)
+      .values({
+        tenantId: ctx.tenant.id,
+        reviewId: review.id,
+        directionId,
+        title: title.slice(0, 200),
+        cautiousFormulation: noteText.slice(0, 1500) || null,
+        sourceEvidenceId: ev.id,
+        validationStage: "exploratory",
+        status: "candidate",
+        createdById: ctx.user.id,
+      })
+      .returning({ id: reviewGaps.id });
+
+    await tx
+      .insert(reviewGapLinks)
+      .values({
+        tenantId: ctx.tenant.id,
+        reviewId: review.id,
+        gapId: created.id,
+        studyId: ev.studyId,
+        stance: "supports",
+        note: `Proposed from shared reader evidence (p.${ev.page})`,
+      })
+      .onConflictDoNothing();
+  });
+
+  refreshLandscape(ctx.basePath, review.id);
+  return { success: `Candidate gap proposed from ${ev.paperCode}` };
 }
 
 export async function promoteNote(fd: FormData): Promise<FormState> {

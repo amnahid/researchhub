@@ -1,7 +1,7 @@
 "use client";
 
 import { useActionState, useState } from "react";
-import { REVIEW_FEATURE_KEYS, type ReviewFeatureKey } from "@/db/schema";
+import { REVIEW_FEATURE_KEYS, REVIEW_STARTING_POINTS, type ReviewFeatureKey } from "@/db/schema";
 import { useResultToast } from "@/components/toast";
 import { Button, Field, FormMessage, SelectField, TextAreaField, cn } from "@/components/ui";
 import {
@@ -10,9 +10,11 @@ import {
   REVIEW_FEATURE_META,
   REVIEW_FEATURE_PRESETS,
   SCREENING_MODE_LABELS,
+  STARTING_POINT_META,
   detectReviewFeaturePreset,
   type ResolvedReviewFeatures,
   type ReviewFeaturePresetKey,
+  type ReviewStartingPoint,
 } from "@/lib/review-templates";
 import { createReview } from "../actions";
 
@@ -30,6 +32,12 @@ export function ReviewCreateForm({ tenantSlug, groups, manageableGroupIds, areas
   useResultToast(state, { inlineErrors: true });
 
   const [selectedGroupId, setSelectedGroupId] = useState(v?.groupId ?? defaultGroupId ?? groups[0]?.id ?? "");
+  const [startingPoint, setStartingPoint] = useState<ReviewStartingPoint>(
+    (v?.startingPoint as ReviewStartingPoint) ?? "idea",
+  );
+  const [importMethod, setImportMethod] = useState<"upload" | "structured" | "manual">(
+    (v?.importMethod as "upload" | "structured" | "manual") ?? "upload",
+  );
   const [selectedFeatures, setSelectedFeatures] = useState<ResolvedReviewFeatures>({ ...LEAN_REVIEW_FEATURES });
   const canConfigure = manageableGroupIds.includes(selectedGroupId);
   const activePreset = detectReviewFeaturePreset(selectedFeatures);
@@ -42,13 +50,75 @@ export function ReviewCreateForm({ tenantSlug, groups, manageableGroupIds, areas
     <form action={formAction} className="space-y-4">
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="titleStyle" value="descriptive" />
+      <input type="hidden" name="startingPoint" value={startingPoint} />
+      <input type="hidden" name="importMethod" value={importMethod} />
       {canConfigure && <input type="hidden" name="featuresConfigured" value="1" />}
       <FormMessage error={state?.message} />
 
-      <div className="rounded-md border border-indigo-200 bg-indigo-50/60 px-3 py-2 text-xs text-indigo-800">
-        Start with the <strong>research problem</strong>. New reviews open with the streamlined SLR workflow; supervisors
-        can turn on coaching checklists or advanced modules whenever needed.
-      </div>
+      <fieldset className="space-y-2">
+        <legend className="text-sm font-semibold text-slate-900">Where are you in your research?</legend>
+        <p className="text-xs text-slate-500">
+          Every path opens the same workspace. Skipped exploration steps are never marked complete.
+        </p>
+        <div className="grid gap-2.5 sm:grid-cols-3">
+          {REVIEW_STARTING_POINTS.map((key) => {
+            const meta = STARTING_POINT_META[key];
+            const selected = startingPoint === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => setStartingPoint(key)}
+                className={cn(
+                  "rounded-lg border p-3 text-left transition-colors",
+                  selected
+                    ? "border-indigo-500 bg-indigo-50/80 ring-1 ring-indigo-300"
+                    : "border-slate-200 bg-surface hover:border-slate-300",
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-indigo-700">{meta.num}</span>
+                  <span className="text-[11px] font-medium text-slate-500">{meta.nextActivity}</span>
+                </div>
+                <div className="mt-1 text-sm font-semibold text-slate-900">{meta.title}</div>
+                <p className="mt-1 text-[11px] leading-snug text-slate-600">{meta.summary}</p>
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>
+
+      {startingPoint === "existing_protocol" && (
+        <div className="space-y-2 rounded-md border border-indigo-200 bg-indigo-50/50 p-3">
+          <div className="text-xs font-semibold text-slate-900">How would you like to bring in your protocol?</div>
+          <div className="grid gap-2 sm:grid-cols-3">
+            {(
+              [
+                ["upload", "Upload protocol document", "Extract fields from PDF, Markdown, or TXT and verify side-by-side."],
+                ["structured", "Structured guided entry", "Paste sections and verify each critical field before applying."],
+                ["manual", "Manual entry", "Go straight to the 10-section protocol builder."],
+              ] as const
+            ).map(([val, label, hint]) => (
+              <button
+                key={val}
+                type="button"
+                aria-pressed={importMethod === val}
+                onClick={() => setImportMethod(val)}
+                className={cn(
+                  "rounded-md border p-2 text-left text-xs transition-colors",
+                  importMethod === val
+                    ? "border-indigo-500 bg-surface ring-1 ring-indigo-300"
+                    : "border-slate-200 bg-surface/80 hover:border-slate-300",
+                )}
+              >
+                <div className="font-semibold text-slate-900">{label}</div>
+                <p className="mt-0.5 text-[11px] leading-snug text-slate-600">{hint}</p>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <SelectField
         label="Research group"
@@ -79,6 +149,28 @@ export function ReviewCreateForm({ tenantSlug, groups, manageableGroupIds, areas
         hint="Treat this as a working title until you finalize scope."
         errors={state?.errors?.title}
       />
+
+      {startingPoint === "questions" && (
+        <div className="space-y-3 rounded-md border border-slate-200 bg-slate-50/60 p-3">
+          <TextAreaField
+            label="Initial research questions (one per line)"
+            name="initialQuestions"
+            rows={4}
+            placeholder={"RQ1: Which architectures are most widely evaluated?\nRQ2: How consistently are latency and energy reported?"}
+            defaultValue={v?.initialQuestions}
+            hint="Auto-coded as RQ1, RQ2, … You can refine them and add evidence plans in the protocol builder."
+            errors={state?.errors?.initialQuestions}
+          />
+          <TextAreaField
+            label="Review objective (optional)"
+            name="objective"
+            rows={2}
+            placeholder="To systematically characterize and compare..."
+            defaultValue={v?.objective}
+            errors={state?.errors?.objective}
+          />
+        </div>
+      )}
 
       <div className="grid gap-4 sm:grid-cols-2">
         <SelectField

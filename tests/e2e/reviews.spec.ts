@@ -76,7 +76,7 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
       .fill("Which lightweight anomaly detectors run on microcontrollers?");
     await page.getByRole("button", { name: "Add research question" }).click();
     await expect(page.getByText("Which lightweight anomaly detectors run on microcontrollers?")).toBeVisible();
-    await expect(page.getByLabel("Research questions").getByText("RQ1")).toBeVisible();
+    await expect(page.getByLabel("Research questions").getByText("RQ1", { exact: true })).toBeVisible();
 
     // Toggle a preliminary checklist item
     await page.getByRole("button", { name: /Check: Find 5 foundational or influential papers/ }).click();

@@ -1272,13 +1272,23 @@ describe("8. SLR Phase 3 extraction templates, cell formatting, gap corroboratio
       supportsCount: 0,
       challengesCount: 0,
       previousReviewsCount: 0,
+      exploratorySupportsCount: 0,
+      formalIncludedSupportsCount: 0,
+      exploratoryChallengesCount: 0,
+      formalIncludedChallengesCount: 0,
       needsCorroboration: true,
+      nextSuggestedAction: "Link supporting evidence from exploratory or formal reading.",
     });
     assert.deepEqual(extMod.summarizeGapVerification([{ stance: "supports" }]), {
       supportsCount: 1,
       challengesCount: 0,
       previousReviewsCount: 0,
+      exploratorySupportsCount: 0,
+      formalIncludedSupportsCount: 0,
+      exploratoryChallengesCount: 0,
+      formalIncludedChallengesCount: 0,
       needsCorroboration: true,
+      nextSuggestedAction: "Corroborate with at least one additional supporting paper.",
     });
     assert.deepEqual(
       extMod.summarizeGapVerification([
@@ -1291,7 +1301,12 @@ describe("8. SLR Phase 3 extraction templates, cell formatting, gap corroboratio
         supportsCount: 2,
         challengesCount: 1,
         previousReviewsCount: 1,
+        exploratorySupportsCount: 0,
+        formalIncludedSupportsCount: 0,
+        exploratoryChallengesCount: 0,
+        formalIncludedChallengesCount: 0,
         needsCorroboration: false,
+        nextSuggestedAction: "Ready for exploratory justification; verify later with formally included studies.",
       },
     );
 

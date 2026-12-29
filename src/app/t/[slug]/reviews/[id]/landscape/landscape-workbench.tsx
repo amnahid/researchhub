@@ -88,7 +88,7 @@ export function MatrixConfigForm({
                   id={`matrix-prop-${idx}`}
                   type="text"
                   name={`proposed__${dim}`}
-                  defaultValue={proposedDimensionCells[dim] ?? "Yes"}
+                  defaultValue={proposedDimensionCells[dim] ?? "Undecided"}
                   className="mt-0.5 block w-full rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
                 />
               </div>
@@ -172,7 +172,7 @@ export function AddExistingReviewForm({
           <select
             id="exrev-type"
             name="reviewType"
-            defaultValue="systematic_review"
+            defaultValue="unverified"
             className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-sm text-slate-900"
           >
             {Object.entries(EXISTING_REVIEW_TYPE_LABELS).map(([val, lbl]) => (
@@ -234,7 +234,7 @@ export function AddExistingReviewForm({
           <select
             id="exrev-decision"
             name="overlapDecision"
-            defaultValue="omits_dimension"
+            defaultValue="not_assessed"
             className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-sm text-slate-900"
           >
             {Object.entries(OVERLAP_DECISION_META).map(([val, meta]) => (
@@ -339,9 +339,11 @@ export function AddExistingReviewForm({
 export function AddResearchGapForm({
   tenantSlug,
   reviewId,
+  directionId,
 }: {
   tenantSlug: string;
   reviewId: string;
+  directionId?: string;
 }) {
   const toast = useToast();
   const [formKey, setFormKey] = useState(0);
@@ -363,6 +365,7 @@ export function AddResearchGapForm({
       <DraftStatus name={`gap`} />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
+      {directionId && <input type="hidden" name="directionId" value={directionId} />}
       <h3 className="text-sm font-semibold text-slate-900">Add candidate research gap</h3>
       <FormMessage error={state?.message} />
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">

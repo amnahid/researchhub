@@ -1,7 +1,20 @@
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { reviewStudies as studies, reviewScreeningVotes as votes, type LiteratureReview } from "@/db/schema";
+import {
+  reviewCriteria,
+  reviewDirections,
+  reviewExtractionFields,
+  reviewObjectives,
+  reviewProtocolImports,
+  reviewQuestions,
+  reviewSearches,
+  reviewStudies as studies,
+  reviewScreeningVotes as votes,
+  type LiteratureReview,
+} from "@/db/schema";
 import { screeningConflict } from "@/lib/prisma";
+import { summarizeProtocolImport } from "@/lib/protocol-import";
+import { evaluateProtocolReadiness } from "@/lib/protocol-readiness";
 import { NextStep } from "./next-step";
 
 export async function Dashboard({
@@ -17,7 +30,7 @@ export async function Dashboard({
   canContribute: boolean;
   questions: number;
 }) {
-  const [papers, decisions] = await Promise.all([
+  const [papers, decisions, draftImports, directions, rqs, criteria, objectives, extFields, searches] = await Promise.all([
     db
       .select({
         id: studies.id,
@@ -32,7 +45,61 @@ export async function Dashboard({
       .select()
       .from(votes)
       .where(and(eq(votes.reviewId, review.id), eq(votes.tenantId, review.tenantId))),
+    db
+      .select({ status: reviewProtocolImports.status, items: reviewProtocolImports.items })
+      .from(reviewProtocolImports)
+      .where(and(eq(reviewProtocolImports.reviewId, review.id), eq(reviewProtocolImports.tenantId, review.tenantId))),
+    db
+      .select({ id: reviewDirections.id })
+      .from(reviewDirections)
+      .where(and(eq(reviewDirections.reviewId, review.id), eq(reviewDirections.tenantId, review.tenantId))),
+    db
+      .select({ id: reviewQuestions.id, code: reviewQuestions.code, evidencePlan: reviewQuestions.evidencePlan })
+      .from(reviewQuestions)
+      .where(eq(reviewQuestions.reviewId, review.id)),
+    db
+      .select({ kind: reviewCriteria.kind })
+      .from(reviewCriteria)
+      .where(eq(reviewCriteria.reviewId, review.id)),
+    db
+      .select({ id: reviewObjectives.id })
+      .from(reviewObjectives)
+      .where(eq(reviewObjectives.reviewId, review.id)),
+    db
+      .select({ id: reviewExtractionFields.id })
+      .from(reviewExtractionFields)
+      .where(and(eq(reviewExtractionFields.reviewId, review.id), eq(reviewExtractionFields.tenantId, review.tenantId))),
+    db
+      .select({ id: reviewSearches.id })
+      .from(reviewSearches)
+      .where(and(eq(reviewSearches.reviewId, review.id), eq(reviewSearches.tenantId, review.tenantId))),
   ]);
+  const activeImport = draftImports.find((d) => d.status !== "applied");
+  const unverifiedCriticalImportCount = draftImports
+    .filter((d) => d.status !== "applied")
+    .reduce((sum, d) => sum + summarizeProtocolImport(d.items).criticalPending, 0);
+  const readiness = evaluateProtocolReadiness({
+    topic: review.topic,
+    objective: review.objective,
+    objectivesCount: objectives.length,
+    questions: rqs,
+    inclusionCount: criteria.filter((c) => c.kind === "inclusion").length,
+    exclusionCount: criteria.filter((c) => c.kind === "exclusion").length,
+    searchStrategyNotes: review.searchStrategyNotes,
+    plannedDatabases: review.plannedDatabases,
+    screeningMode: review.screeningMode,
+    qualityPlan: review.qualityPlan,
+    qualityJustification: review.qualityJustification,
+    synthesisPlan: review.synthesisPlan,
+    synthesisRationale: review.synthesisRationale,
+    extractionFieldsCount: extFields.length,
+    searchesCount: searches.length,
+    topicApprovedAt: review.topicApprovedAt,
+    registryName: review.registryName,
+    registryId: review.registryId,
+    registryUrl: review.registryUrl,
+    unverifiedCriticalImportCount,
+  });
   const byStudy = new Map<string, typeof decisions>();
   for (const vote of decisions) {
     const rows = byStudy.get(vote.studyId) ?? [];
@@ -73,21 +140,27 @@ export async function Dashboard({
         ? ["Screen assigned papers", mine]
         : null;
   const guided =
-    !locked && !questions
-      ? ["Define research questions", "#questions"]
-      : !locked
-        ? ["Review the protocol", "/protocol"]
-        : !papers.length
-          ? ["Log a formal search", "/searches"]
-          : pending
-            ? ["Continue screening", next]
-            : conflicts
-              ? ["Review disagreements", "/screening?view=conflicts"]
-              : done < papers.length
-                ? ["Check pending votes", "/screening"]
-                : papers.some((p) => p.decision === "included")
-                  ? ["Review included studies", "/studies?pool=included"]
-                  : ["Check screening outcomes", "/screening?view=decided"];
+    !locked && activeImport
+      ? ["Verify imported protocol", "/protocol/import"]
+      : !locked && review.startingPoint === "idea" && !questions && directions.length <= 1
+        ? ["Explore literature & directions", "/explore"]
+        : !locked && !questions
+          ? ["Define research questions", "#questions"]
+          : !locked && !readiness.canLock
+            ? ["Complete protocol readiness", "/protocol?view=readiness"]
+            : !locked
+              ? ["Review and lock protocol", "/protocol"]
+              : !papers.length
+                ? ["Log a formal search", "/searches"]
+                : pending
+                  ? ["Continue screening", next]
+                  : conflicts
+                    ? ["Review disagreements", "/screening?view=conflicts"]
+                    : done < papers.length
+                      ? ["Check pending votes", "/screening"]
+                      : papers.some((p) => p.decision === "included")
+                        ? ["Review included studies", "/studies?pool=included"]
+                        : ["Check screening outcomes", "/screening?view=decided"];
   return (
     <NextStep
       priority={priority}

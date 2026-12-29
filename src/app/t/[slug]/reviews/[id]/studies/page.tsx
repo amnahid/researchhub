@@ -15,6 +15,8 @@ import { db } from "@/db";
 import {
   libraryReferences,
   projects,
+  reviewDirectionStudies,
+  reviewDirections,
   reviewExtractionFields,
   reviewExtractionValues,
   reviewQuestions,
@@ -68,10 +70,11 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
   const queryParam = textParam(sp.q).trim();
   const readingParam = textParam(sp.reading);
   const relevanceParam = textParam(sp.relevance);
+  const directionParam = textParam(sp.direction);
   const sortParam = textParam(sp.sort);
   const activeSort = ["code", "year_desc", "year_asc", "pass_desc", "relevance"].includes(sortParam) ? sortParam : "code";
 
-  const [rawStudies, fields, values, rqs, [linkedProject], [approver], [locker]] = await Promise.all([
+  const [rawStudies, fields, values, rqs, directions, directionLinks, [linkedProject], [approver], [locker]] = await Promise.all([
     db
       .select({
         id: reviewStudies.id,
@@ -119,6 +122,19 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
       .from(reviewExtractionValues)
       .where(and(eq(reviewExtractionValues.tenantId, ctx.tenant.id), eq(reviewExtractionValues.reviewId, review.id))),
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)).orderBy(asc(reviewQuestions.position)),
+    db
+      .select({ id: reviewDirections.id, title: reviewDirections.title, status: reviewDirections.status })
+      .from(reviewDirections)
+      .where(and(eq(reviewDirections.tenantId, ctx.tenant.id), eq(reviewDirections.reviewId, review.id)))
+      .orderBy(asc(reviewDirections.position)),
+    db
+      .select({
+        directionId: reviewDirectionStudies.directionId,
+        studyId: reviewDirectionStudies.studyId,
+        relevance: reviewDirectionStudies.relevance,
+      })
+      .from(reviewDirectionStudies)
+      .where(and(eq(reviewDirectionStudies.tenantId, ctx.tenant.id), eq(reviewDirectionStudies.reviewId, review.id))),
     review.projectId
       ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
       : Promise.resolve([]),
@@ -135,6 +151,13 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
   const codeById = new Map(studies.map((s) => [s.id, s.paperCode]));
   const valueMap = new Map(values.map((v) => [`${v.studyId}:${v.fieldId}`, v]));
   const rqById = new Map(rqs.map((q) => [q.id, q.code]));
+  const dirById = new Map(directions.map((d) => [d.id, d]));
+  const dirLinksByStudy = new Map<string, { directionId: string; relevance: string | null }[]>();
+  for (const dl of directionLinks) {
+    const arr = dirLinksByStudy.get(dl.studyId) ?? [];
+    arr.push({ directionId: dl.directionId, relevance: dl.relevance });
+    dirLinksByStudy.set(dl.studyId, arr);
+  }
 
   const qLower = queryParam.toLowerCase();
   const filteredStudies = studies
@@ -142,6 +165,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
       if (activePool === "included" && !(s.pool === "formal" && s.finalDecision === "included")) return false;
       if (activePool === "formal" && s.pool !== "formal") return false;
       if (activePool === "exploratory" && s.pool !== "exploratory") return false;
+      if (directionParam && !(dirLinksByStudy.get(s.id) ?? []).some((l) => l.directionId === directionParam)) return false;
       if (readingParam && s.readingStatus !== readingParam) return false;
       if (relevanceParam === "unrated" && s.relevance !== null) return false;
       if (relevanceParam && relevanceParam !== "unrated" && s.relevance !== relevanceParam) return false;
@@ -181,6 +205,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
     q?: string;
     reading?: string;
     relevance?: string;
+    direction?: string;
     sort?: string;
   }) => {
     const q = new URLSearchParams();
@@ -195,6 +220,8 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
     if (readVal) q.set("reading", readVal);
     const relVal = overrides.relevance !== undefined ? overrides.relevance : relevanceParam;
     if (relVal) q.set("relevance", relVal);
+    const dirVal = overrides.direction !== undefined ? overrides.direction : directionParam;
+    if (dirVal) q.set("direction", dirVal);
     const sortVal = overrides.sort !== undefined ? overrides.sort : activeSort;
     if (sortVal && sortVal !== "code") q.set("sort", sortVal);
     return `${baseStudiesUrl}?${q.toString()}`;
@@ -227,7 +254,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
     { value: "", label: "Unrated" },
     ...Object.entries(RELEVANCE_LABELS).map(([value, label]) => ({ value, label })),
   ];
-  const hasActiveFilters = Boolean(queryParam || readingParam || relevanceParam || activeSort !== "code");
+  const hasActiveFilters = Boolean(queryParam || readingParam || relevanceParam || directionParam || activeSort !== "code");
 
   return (
     <>
@@ -369,6 +396,21 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
               <option value="low">Low</option>
               <option value="unrated">Unrated</option>
             </select>
+            {directions.length > 0 && (
+              <select
+                name="direction"
+                defaultValue={directionParam}
+                aria-label="Filter by direction"
+                className="rounded-md border border-slate-300 bg-surface px-2 py-1.5 text-xs text-slate-700"
+              >
+                <option value="">All directions</option>
+                {directions.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.title}
+                  </option>
+                ))}
+              </select>
+            )}
             <select
               name="sort"
               defaultValue={activeSort}
@@ -386,7 +428,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
             </Button>
             {hasActiveFilters && (
               <Link
-                href={buildHref({ q: "", reading: "", relevance: "", sort: "code" })}
+                href={buildHref({ q: "", reading: "", relevance: "", direction: "", sort: "code" })}
                 className="text-xs text-slate-500 underline hover:text-slate-900"
               >
                 Reset
@@ -592,7 +634,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                         <div className="font-medium text-slate-900">{s.title}</div>
                         <Link className="text-xs text-indigo-700 hover:underline" href={`${ctx.basePath}/library/${s.referenceId}?study=${s.id}`}>Read &amp; annotate</Link>
                         <div className="mt-0.5 text-slate-500">{[s.authors, s.venue].filter(Boolean).join(" · ")}</div>
-                        {s.rqIds.length > 0 && (
+                        {((dirLinksByStudy.get(s.id) ?? []).length > 0 || s.rqIds.length > 0) && (
                           <div className="mt-1 flex flex-wrap gap-1">
                             {s.rqIds.map((qid) =>
                               rqById.has(qid) ? (
@@ -604,6 +646,19 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                                 </span>
                               ) : null,
                             )}
+                            {(dirLinksByStudy.get(s.id) ?? []).map((dl) => {
+                              const d = dirById.get(dl.directionId);
+                              if (!d) return null;
+                              return (
+                                <span
+                                  key={dl.directionId}
+                                  className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800"
+                                >
+                                  {d.title.slice(0, 24)}
+                                  {dl.relevance ? ` · ${dl.relevance}` : ""}
+                                </span>
+                              );
+                            })}
                           </div>
                         )}
                       </td>

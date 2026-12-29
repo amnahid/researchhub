@@ -368,7 +368,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
       "Systematic review",
       "",
       access.review.proposedCoverageNote || "To be defined",
-      ...dimensions.map((d) => access.review.proposedDimensionCells?.[d] ?? "Yes"),
+      ...dimensions.map((d) => access.review.proposedDimensionCells?.[d] ?? "Undecided"),
       access.review.searchStrategyNotes ?? "",
       "",
       "",

@@ -1,23 +1,38 @@
 // =============================================================
-// FORMAL PROTOCOL & ELIGIBILITY CRITERIA (/t/[slug]/reviews/[id]/protocol)
-// Part V (§18–22): printable summary, IC/EC criteria, lock gate,
-// and immutable post-lock amendment log.
+// 10-SECTION STRUCTURED PROTOCOL BUILDER & READINESS GATE
+// (/t/[slug]/reviews/[id]/protocol)
+// Screens 9 & 9A: Builder | Readiness | Preview | History
 // =============================================================
 
+import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { asc, desc, eq } from "drizzle-orm";
+import { and, asc, count, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { projects, reviewCriteria, reviewObjectives, reviewProtocolChanges, reviewQuestions, users } from "@/db/schema";
+import {
+  projects,
+  reviewCriteria,
+  reviewExtractionFields,
+  reviewGaps,
+  reviewObjectives,
+  reviewProtocolChanges,
+  reviewProtocolImports,
+  reviewQuestions,
+  reviewSearches,
+  users,
+} from "@/db/schema";
 import { requireTenantAccess } from "@/lib/tenant";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { fullDateTime } from "@/lib/dates";
-import { SCREENING_MODE_LABELS, nextSequenceCode } from "@/lib/review-templates";
+import { summarizeProtocolImport } from "@/lib/protocol-import";
+import { evaluateLegacyProtocolUpgrade, evaluateProtocolReadiness } from "@/lib/protocol-readiness";
+import { EXTRACTION_VERIFICATION_LABELS, SCREENING_MODE_LABELS, nextSequenceCode } from "@/lib/review-templates";
+import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
 import { PrintButton } from "@/components/print-button";
 import { SubmitButton } from "@/components/submit-button";
-import { Card, EmptyState, formatDate } from "@/components/ui";
-import { deleteCriterion, lockProtocol } from "../actions";
+import { Card, EmptyState, FilterLinks, cn, formatDate } from "@/components/ui";
+import { deleteCriterion, lockProtocol, updateResearchQuestionEvidencePlan } from "../actions";
 import { ReviewHeader } from "../review-header";
 import { AddCriterionForm, ProtocolDetailsForm } from "./protocol-forms";
 
@@ -33,8 +48,23 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
   const { review, group, canManage, canContribute } = access;
   const isLocked = !!review.protocolLockedAt;
   const canEditProtocol = isLocked ? canManage : canContribute;
+  const sp = await props.searchParams;
+  const viewParam = textParam(sp.view);
+  const activeView = ["builder", "readiness", "preview", "history"].includes(viewParam) ? viewParam : "builder";
 
-  const [ros, rqs, criteria, changes, [linkedProject], [approver], [locker]] = await Promise.all([
+  const [
+    ros,
+    rqs,
+    criteria,
+    changes,
+    gaps,
+    [{ n: extractionFieldsCount }],
+    [{ n: searchesCount }],
+    draftImports,
+    [linkedProject],
+    [approver],
+    [locker],
+  ] = await Promise.all([
     db.select().from(reviewObjectives).where(eq(reviewObjectives.reviewId, review.id)).orderBy(asc(reviewObjectives.position)),
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)).orderBy(asc(reviewQuestions.position)),
     db
@@ -55,6 +85,23 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
       .leftJoin(users, eq(reviewProtocolChanges.changedById, users.id))
       .where(eq(reviewProtocolChanges.reviewId, review.id))
       .orderBy(desc(reviewProtocolChanges.createdAt)),
+    db
+      .select({ id: reviewGaps.id, title: reviewGaps.title })
+      .from(reviewGaps)
+      .where(and(eq(reviewGaps.reviewId, review.id), eq(reviewGaps.tenantId, ctx.tenant.id)))
+      .orderBy(asc(reviewGaps.position)),
+    db
+      .select({ n: count() })
+      .from(reviewExtractionFields)
+      .where(and(eq(reviewExtractionFields.reviewId, review.id), eq(reviewExtractionFields.tenantId, ctx.tenant.id))),
+    db
+      .select({ n: count() })
+      .from(reviewSearches)
+      .where(and(eq(reviewSearches.reviewId, review.id), eq(reviewSearches.tenantId, ctx.tenant.id))),
+    db
+      .select({ id: reviewProtocolImports.id, status: reviewProtocolImports.status, items: reviewProtocolImports.items })
+      .from(reviewProtocolImports)
+      .where(and(eq(reviewProtocolImports.reviewId, review.id), eq(reviewProtocolImports.tenantId, ctx.tenant.id))),
     review.projectId
       ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
       : Promise.resolve([]),
@@ -68,6 +115,36 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
 
   const inclusion = criteria.filter((c) => c.kind === "inclusion");
   const exclusion = criteria.filter((c) => c.kind === "exclusion");
+  const unverifiedCriticalImportCount = draftImports
+    .filter((d) => d.status !== "applied")
+    .reduce((sum, d) => sum + summarizeProtocolImport(d.items).criticalPending, 0);
+
+  const readinessInput = {
+    topic: review.topic,
+    objective: review.objective,
+    objectivesCount: ros.length,
+    questions: rqs,
+    inclusionCount: inclusion.length,
+    exclusionCount: exclusion.length,
+    searchStrategyNotes: review.searchStrategyNotes,
+    plannedDatabases: review.plannedDatabases,
+    screeningMode: review.screeningMode,
+    qualityPlan: review.qualityPlan,
+    qualityJustification: review.qualityJustification,
+    synthesisPlan: review.synthesisPlan,
+    synthesisRationale: review.synthesisRationale,
+    extractionFieldsCount,
+    searchesCount,
+    topicApprovedAt: review.topicApprovedAt,
+    registryName: review.registryName,
+    registryId: review.registryId,
+    registryUrl: review.registryUrl,
+    unverifiedCriticalImportCount,
+  };
+  const readiness = evaluateProtocolReadiness(readinessInput);
+  const legacyUpgrade = isLocked ? evaluateLegacyProtocolUpgrade(readinessInput) : null;
+  const baseProtocolUrl = `${ctx.basePath}/reviews/${review.id}/protocol`;
+  const reviewRootUrl = `${ctx.basePath}/reviews/${review.id}`;
 
   return (
     <>
@@ -82,17 +159,51 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
       />
 
       <div className="space-y-6">
-        {/* ---------- Lock banner & print ---------- */}
+        <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+          <FilterLinks
+            label="Protocol views"
+            items={[
+              { href: `${baseProtocolUrl}?view=builder`, label: "Builder", active: activeView === "builder" },
+              {
+                href: `${baseProtocolUrl}?view=readiness`,
+                label: `Readiness (${readiness.requiredPassed}/${readiness.requiredTotal})`,
+                active: activeView === "readiness",
+              },
+              { href: `${baseProtocolUrl}?view=preview`, label: "Preview", active: activeView === "preview" },
+              { href: `${baseProtocolUrl}?view=history`, label: `History (${changes.length})`, active: activeView === "history" },
+            ]}
+          />
+          <Link
+            href={`${baseProtocolUrl}/import`}
+            className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-slate-50"
+          >
+            {unverifiedCriticalImportCount > 0
+              ? `Verify imported protocol (${unverifiedCriticalImportCount} pending)`
+              : "Import protocol"}
+          </Link>
+        </div>
+
+        {/* ---------- Lock banner & readiness summary ---------- */}
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h2 className="font-semibold text-slate-900">
-                {isLocked ? "Formal protocol is locked" : "Draft protocol (not locked yet)"}
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-semibold text-slate-900">
+                  {isLocked ? "Formal protocol is locked" : "Draft protocol (not locked yet)"}
+                </h2>
+                <span
+                  className={cn(
+                    "rounded-full px-2 py-0.5 text-[11px] font-semibold",
+                    isLocked ? "bg-indigo-50 text-indigo-700" : "bg-amber-50 text-amber-800",
+                  )}
+                >
+                  {isLocked ? "🔒 Locked" : "● Draft"}
+                </span>
+              </div>
               <p className="mt-0.5 text-xs text-slate-600">
                 {isLocked
                   ? `Locked on ${formatDate(review.protocolLockedAt!)}. Every subsequent edit to scope, RQs, criteria, or protocol details requires a logged rationale.`
-                  : "Develop and verify your protocol before formal searching and screening. Locking requires at least 1 RQ and 1 inclusion criterion."}
+                  : `${readiness.requiredPassed} of ${readiness.requiredTotal} required checks complete before formal locking.`}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 print:hidden">
@@ -107,6 +218,15 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
             </div>
           </div>
 
+          {legacyUpgrade?.isLegacyGap && (
+            <div className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              <strong>Guided upgrade checklist (non-blocking):</strong> This protocol was locked under an earlier
+              version. Your lock, decisions, and extracted evidence are preserved. Before final publication exports,
+              consider completing:{" "}
+              {legacyUpgrade.missingItems.map((m) => m.label).join(", ")}.
+            </div>
+          )}
+
           {review.screeningMode === "single" && (
             <p className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
               Single-reviewer screening selected: remember to acknowledge this limitation transparently in your
@@ -115,157 +235,281 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
           )}
         </Card>
 
-        {/* ---------- Printable Protocol Summary ---------- */}
-        <Card>
-          <h2 className="font-semibold text-slate-900">Protocol summary</h2>
-          <dl className="mt-3 grid gap-4 text-sm md:grid-cols-2">
+        {activeView === "readiness" && (
+          <Card className="space-y-5">
             <div>
-              <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Objective</dt>
-              <dd className="mt-0.5 text-slate-800">{review.objective || "Not specified yet."}</dd>
+              <h2 className="font-semibold text-slate-900">Protocol readiness checklist</h2>
+              <p className="mt-0.5 text-xs text-slate-600">
+                Required checks are enforced identically across Beginner and Advanced modes before locking.
+              </p>
             </div>
-            <div>
-              <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Framework &amp; Screening</dt>
-              <dd className="mt-0.5 text-slate-800">
-                {review.frameworkType.toUpperCase()} · {SCREENING_MODE_LABELS[review.screeningMode].label}
-              </dd>
-            </div>
-            {ros.length > 0 && (
-              <div className="md:col-span-2">
-                <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">
-                  Research objectives ({ros.length})
-                </dt>
-                <dd className="mt-1">
-                  <ul className="space-y-1">
-                    {ros.map((ro) => (
-                      <li key={ro.id}>
-                        <span className="mr-2 font-semibold text-indigo-700">{ro.code}:</span>
-                        {ro.objective}
-                      </li>
-                    ))}
-                  </ul>
-                </dd>
+            {(
+              [
+                ["Required before locking", readiness.required, "bg-rose-50 text-rose-700"],
+                ["Recommended", readiness.recommended, "bg-amber-50 text-amber-800"],
+                ["Optional", readiness.optional, "bg-slate-100 text-slate-600"],
+              ] as const
+            ).map(([heading, items, badge]) => (
+              <div key={heading} className="space-y-2">
+                <h3 className="text-xs font-semibold tracking-wider text-slate-600 uppercase">{heading}</h3>
+                <ul className="divide-y divide-slate-100 rounded-md border border-slate-200">
+                  {items.map((check) => (
+                    <li key={check.key} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-slate-900">
+                            {check.passed ? "✓" : "○"} {check.section} · {check.label}
+                          </span>
+                          <span
+                            className={cn(
+                              "rounded-full px-2 py-0.5 text-[10px] font-semibold",
+                              check.passed ? "bg-emerald-50 text-emerald-800" : badge,
+                            )}
+                          >
+                            {check.passed ? "Ready" : check.severity}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-slate-500">{check.detail}</p>
+                      </div>
+                      <Link href={`${reviewRootUrl}${check.href}`} className="font-medium text-indigo-700 hover:underline">
+                        Open →
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
               </div>
-            )}
-            <div className="md:col-span-2">
-              <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">
-                Research questions ({rqs.length})
-              </dt>
-              <dd className="mt-1">
-                {rqs.length === 0 ? (
-                  <span className="text-slate-500">None yet.</span>
-                ) : (
-                  <ul className="space-y-1">
-                    {rqs.map((rq) => (
-                      <li key={rq.id}>
-                        <span className="mr-2 font-semibold text-indigo-700">{rq.code}:</span>
-                        {rq.question}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </dd>
-            </div>
-          </dl>
-        </Card>
+            ))}
+          </Card>
+        )}
 
-        {/* ---------- Inclusion & Exclusion Criteria (§22) ---------- */}
-        <div className="grid gap-6 lg:grid-cols-2">
-          <CriteriaCard
-            title={`Inclusion criteria (${inclusion.length})`}
-            kind="inclusion"
-            items={inclusion}
-            tenantSlug={ctx.tenant.slug}
-            reviewId={review.id}
-            isLocked={isLocked}
-            canEdit={canEditProtocol}
-            nextCode={nextSequenceCode("IC", inclusion)}
-          />
-          <CriteriaCard
-            title={`Exclusion criteria (${exclusion.length})`}
-            kind="exclusion"
-            items={exclusion}
-            tenantSlug={ctx.tenant.slug}
-            reviewId={review.id}
-            isLocked={isLocked}
-            canEdit={canEditProtocol}
-            nextCode={nextSequenceCode("EC", exclusion)}
-          />
-        </div>
-
-        {/* ---------- Protocol details form ---------- */}
-        <Card>
-          <h2 className="font-semibold">Protocol record</h2>
-          <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2">
-            {Object.entries({
-              ...review.frameworkData,
-              registration: [review.registryName, review.registryId, review.registryUrl].filter(Boolean).join(" · "),
-              searchStrategy: review.searchStrategyNotes,
-              qualityPlan: review.qualityPlan,
-              synthesisPlan: review.synthesisPlan,
-            })
-              .filter(([, value]) => value)
-              .map(([key, value]) => (
-                <div key={key}>
-                  <dt className="font-medium capitalize">{key.replace(/[A-Z]/g, (m) => " " + m.toLowerCase())}</dt>
-                  <dd className="whitespace-pre-wrap break-words text-slate-600">{value}</dd>
+        {(activeView === "builder" || activeView === "preview") && (
+          <>
+            {/* ---------- 01 & 02 Protocol Summary ---------- */}
+            <div id="section-01" className="scroll-mt-4">
+              <Card>
+                <h2 className="font-semibold text-slate-900">01 · Review objectives &amp; scope summary</h2>
+              <dl className="mt-3 grid gap-4 text-sm md:grid-cols-2">
+                <div>
+                  <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Primary topic</dt>
+                  <dd className="mt-0.5 text-slate-800">{review.topic}</dd>
                 </div>
-              ))}
-          </dl>
-          {review.protocolSnapshot ? (
-            <details className="mt-4">
-              <summary className="cursor-pointer font-medium text-indigo-700">Original protocol v1.0</summary>
-              <dl data-testid="protocol-baseline" className="mt-3 grid gap-3 rounded bg-slate-50 p-4 text-sm sm:grid-cols-2">
-                {Object.entries(review.protocolSnapshot).map(([key, value]) => (
-                  <div key={key} className="break-words">
-                    <dt className="font-semibold capitalize">{key.replace(/[A-Z]/g, (m) => " " + m.toLowerCase())}</dt>
-                    <dd className="whitespace-pre-wrap">
-                      {Array.isArray(value) ? (
-                        <ul className="list-inside list-disc">
-                          {value.map((item, i) => (
-                            <li key={i}>
-                              {typeof item === "string"
-                                ? item
-                                : [item.code, item.question ?? item.description, item.domain, item.applicability]
-                                    .filter(Boolean)
-                                    .join(" · ")}
-                            </li>
-                          ))}
-                        </ul>
-                      ) : value && typeof value === "object" ? (
-                        Object.entries(value)
-                          .filter(([, term]) => term)
-                          .map(([field, term]) => (
-                            <p key={field} className="capitalize">
-                              {field} · <span className="normal-case">{String(term)}</span>
-                            </p>
-                          ))
-                      ) : (
-                        String(value || "—")
-                      )}
+                <div>
+                  <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Objective</dt>
+                  <dd className="mt-0.5 text-slate-800">{review.objective || "Not specified yet."}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Framework &amp; Screening</dt>
+                  <dd className="mt-0.5 text-slate-800">
+                    {review.frameworkType.toUpperCase()} · {SCREENING_MODE_LABELS[review.screeningMode].label}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Extraction verification</dt>
+                  <dd className="mt-0.5 text-slate-800">
+                    {EXTRACTION_VERIFICATION_LABELS[review.extractionVerificationMode].label}
+                  </dd>
+                </div>
+                {ros.length > 0 && (
+                  <div className="md:col-span-2">
+                    <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">
+                      Research objectives ({ros.length})
+                    </dt>
+                    <dd className="mt-1">
+                      <ul className="space-y-1">
+                        {ros.map((ro) => (
+                          <li key={ro.id}>
+                            <span className="mr-2 font-semibold text-indigo-700">{ro.code}:</span>
+                            {ro.objective}
+                          </li>
+                        ))}
+                      </ul>
                     </dd>
                   </div>
-                ))}
+                )}
               </dl>
-            </details>
-          ) : (
-            isLocked && <p className="mt-2 text-xs">This protocol was locked before snapshots were available.</p>
-          )}
-        </Card>
-        <Card className="print:hidden">
-          <h2 className="mb-4 font-semibold text-slate-900">Protocol details &amp; registry</h2>
-          {canEditProtocol ? (
-            <ProtocolDetailsForm tenantSlug={ctx.tenant.slug} review={review} />
-          ) : (
-            <p className="text-xs text-slate-600">
-              {isLocked
-                ? "Protocol is locked — only review managers can submit formal protocol amendments."
-                : "Read-only access — protocol details cannot be edited."}
-            </p>
-          )}
-        </Card>
+              </Card>
+            </div>
+
+            {/* ---------- 02 Research questions & evidence plans ---------- */}
+            <div id="section-02" className="scroll-mt-4">
+              <Card>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-semibold text-slate-900">02 · Research questions &amp; evidence plans ({rqs.length})</h2>
+                <Link href={`${reviewRootUrl}#questions`} className="text-xs font-medium text-indigo-700 hover:underline print:hidden">
+                  Manage RQs on Overview →
+                </Link>
+              </div>
+              {rqs.length === 0 ? (
+                <div className="mt-3">
+                  <EmptyState>No research questions yet. Add at least 1 RQ on the Overview page.</EmptyState>
+                </div>
+              ) : (
+                <ul className="mt-3 divide-y divide-slate-100 text-sm">
+                  {rqs.map((rq) => (
+                    <li key={rq.id} className="space-y-2 py-3">
+                      <div>
+                        <span className="mr-2 font-semibold text-indigo-700">{rq.code}:</span>
+                        <span className="text-slate-900">{rq.question}</span>
+                        {rq.evidencePlan ? (
+                          <p className="mt-1 text-xs text-emerald-800">
+                            <strong>Evidence plan:</strong> {rq.evidencePlan}
+                          </p>
+                        ) : (
+                          <p className="mt-1 text-xs text-amber-700">⚠ Evidence plan required before locking.</p>
+                        )}
+                      </div>
+                      {activeView === "builder" && canEditProtocol && (
+                        <details className="text-xs print:hidden">
+                          <summary className="cursor-pointer font-medium text-indigo-700">
+                            {rq.evidencePlan ? "Edit evidence plan" : "Add evidence plan"}
+                          </summary>
+                          <ActionForm action={updateResearchQuestionEvidencePlan} className="mt-2 space-y-2">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="questionId" value={rq.id} />
+                            {(rq.gapIds ?? []).map((gid) => (
+                              <input key={gid} type="hidden" name="gapIds" value={gid} />
+                            ))}
+                            <input
+                              name="evidencePlan"
+                              aria-label={`Evidence plan for ${rq.code}`}
+                              defaultValue={rq.evidencePlan ?? ""}
+                              placeholder="What evidence and metrics will answer this RQ?"
+                              className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs"
+                            />
+                            {isLocked && (
+                              <input
+                                name="changeRationale"
+                                required
+                                placeholder="Amendment rationale (protocol is locked)"
+                                className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs"
+                              />
+                            )}
+                            <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                              Save evidence plan
+                            </SubmitButton>
+                          </ActionForm>
+                        </details>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {gaps.length > 0 && (
+                <p className="mt-2 text-xs text-slate-500">
+                  {gaps.length} candidate/assessed gap{gaps.length === 1 ? "" : "s"} recorded in Exploration.
+                </p>
+              )}
+              </Card>
+            </div>
+
+            {/* ---------- 03 Inclusion & Exclusion Criteria ---------- */}
+            <div id="section-03" className="grid gap-6 lg:grid-cols-2">
+              <CriteriaCard
+                title={`03 · Inclusion criteria (${inclusion.length})`}
+                kind="inclusion"
+                items={inclusion}
+                tenantSlug={ctx.tenant.slug}
+                reviewId={review.id}
+                isLocked={isLocked}
+                canEdit={activeView === "builder" && canEditProtocol}
+                nextCode={nextSequenceCode("IC", inclusion)}
+              />
+              <CriteriaCard
+                title={`03 · Exclusion criteria (${exclusion.length})`}
+                kind="exclusion"
+                items={exclusion}
+                tenantSlug={ctx.tenant.slug}
+                reviewId={review.id}
+                isLocked={isLocked}
+                canEdit={activeView === "builder" && canEditProtocol}
+                nextCode={nextSequenceCode("EC", exclusion)}
+              />
+            </div>
+          </>
+        )}
+
+        {(activeView === "builder" || activeView === "preview" || activeView === "history") && (
+          <Card>
+            <h2 className="font-semibold">Protocol record</h2>
+            <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2">
+              {Object.entries({
+                ...review.frameworkData,
+                registration: [review.registryName, review.registryId, review.registryUrl].filter(Boolean).join(" · "),
+                searchStrategy: review.searchStrategyNotes,
+                plannedDatabases: review.plannedDatabases,
+                extractionPlan: review.extractionPlan,
+                qualityPlan: review.qualityPlan,
+                qualityJustification: review.qualityJustification,
+                synthesisPlan: review.synthesisPlan,
+              })
+                .filter(([, value]) => value)
+                .map(([key, value]) => (
+                  <div key={key}>
+                    <dt className="font-medium capitalize">{key.replace(/[A-Z]/g, (m) => " " + m.toLowerCase())}</dt>
+                    <dd className="whitespace-pre-wrap break-words text-slate-600">{value}</dd>
+                  </div>
+                ))}
+            </dl>
+            {review.protocolSnapshot ? (
+              <details className="mt-4" open={activeView === "history"}>
+                <summary className="cursor-pointer font-medium text-indigo-700">Original protocol v1.0</summary>
+                <dl data-testid="protocol-baseline" className="mt-3 grid gap-3 rounded bg-slate-50 p-4 text-sm sm:grid-cols-2">
+                  {Object.entries(review.protocolSnapshot).map(([key, value]) => (
+                    <div key={key} className="break-words">
+                      <dt className="font-semibold capitalize">{key.replace(/[A-Z]/g, (m) => " " + m.toLowerCase())}</dt>
+                      <dd className="whitespace-pre-wrap">
+                        {Array.isArray(value) ? (
+                          <ul className="list-inside list-disc">
+                            {value.map((item, i) => (
+                              <li key={i}>
+                                {typeof item === "string"
+                                  ? item
+                                  : [item.code, item.question ?? item.description, item.domain, item.applicability]
+                                      .filter(Boolean)
+                                      .join(" · ")}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : value && typeof value === "object" ? (
+                          Object.entries(value)
+                            .filter(([, term]) => term)
+                            .map(([field, term]) => (
+                              <p key={field} className="capitalize">
+                                {field} · <span className="normal-case">{String(term)}</span>
+                              </p>
+                            ))
+                        ) : (
+                          String(value || "—")
+                        )}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </details>
+            ) : (
+              isLocked && <p className="mt-2 text-xs">This protocol was locked before snapshots were available.</p>
+            )}
+          </Card>
+        )}
+
+        {activeView === "builder" && (
+          <Card className="print:hidden">
+            <h2 className="mb-4 font-semibold text-slate-900">04–10 · Methodology details &amp; registry</h2>
+            {canEditProtocol ? (
+              <ProtocolDetailsForm tenantSlug={ctx.tenant.slug} review={review} />
+            ) : (
+              <p className="text-xs text-slate-600">
+                {isLocked
+                  ? "Protocol is locked — only review managers can submit formal protocol amendments."
+                  : "Read-only access — protocol details cannot be edited."}
+              </p>
+            )}
+          </Card>
+        )}
 
         {/* ---------- Immutable Change Log (§18) ---------- */}
-        {(isLocked || changes.length > 0) && (
+        {(isLocked || changes.length > 0) && (activeView === "builder" || activeView === "history") && (
           <Card>
             <h2 className="font-semibold text-slate-900">Protocol change log ({changes.length})</h2>
             <p className="mt-0.5 text-xs text-slate-500">

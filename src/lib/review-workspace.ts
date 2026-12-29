@@ -13,7 +13,7 @@ export const defaults: Preferences = { mode: "Beginner", density: "Automatic" };
 export const destination = z
   .string()
   .max(4096)
-  .regex(/^\/(screening|protocol|studies|searches|landscape|synthesis|manuscript|manage)(\?[^#]*)?$/);
+  .regex(/^\/(explore|screening|protocol(\/import)?|studies|searches|landscape|synthesis|manuscript|manage)(\?[^#]*)?$/);
 export const fields = z.record(z.string().max(200), z.array(z.string()));
 export const draft = z.object({ base: fields, edits: fields, path: destination.or(z.literal("")) });
 export type Draft = z.infer<typeof draft>;

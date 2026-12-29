@@ -461,11 +461,13 @@ export function AddResearchQuestionForm({
   reviewId,
   nextCode,
   isLocked,
+  gaps = [],
 }: {
   tenantSlug: string;
   reviewId: string;
   nextCode: string;
   isLocked: boolean;
+  gaps?: { id: string; title: string }[];
 }) {
   const [state, formAction, pending] = useDraftAction(`question`, addResearchQuestion, undefined);
   useResultToast(state, { inlineErrors: true });
@@ -502,6 +504,31 @@ export function AddResearchQuestionForm({
           </p>
         )}
       </div>
+      <div className="space-y-1.5">
+        <label htmlFor="rq-evidence-plan" className="block text-xs font-medium text-slate-700">
+          Evidence plan (required before protocol lock)
+        </label>
+        <input
+          id="rq-evidence-plan"
+          name="evidencePlan"
+          placeholder="What data, metrics, or study characteristics will answer this RQ?"
+          defaultValue={state?.values?.evidencePlan ?? ""}
+          className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+        />
+      </div>
+      {gaps.length > 0 && (
+        <fieldset className="space-y-1">
+          <legend className="text-xs font-medium text-slate-700">Link research gaps (optional)</legend>
+          <div className="flex flex-wrap gap-2">
+            {gaps.map((g) => (
+              <label key={g.id} className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-700">
+                <input type="checkbox" name="gapIds" value={g.id} className="size-3.5 accent-indigo-600" />
+                <span className="max-w-52 truncate">{g.title}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      )}
       {isLocked && (
         <Field
           label="Amendment rationale (required — protocol is locked)"

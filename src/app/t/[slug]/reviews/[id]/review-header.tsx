@@ -15,6 +15,7 @@ type Props = {
   lockerName: string | null;
   activeTab:
     | "topic"
+    | "explore"
     | "protocol"
     | "searches"
     | "screening"
@@ -37,7 +38,10 @@ export function ReviewHeader({
 }: Props) {
   const currentPhase = REVIEW_PHASE_META[review.phase];
   const features = resolveReviewFeatures(review.enabledFeatures);
-  const explore: [string, string][] = [["", "Overview"]];
+  const explore: [string, string][] = [
+    ["", "Overview"],
+    ["/explore", "Explore"],
+  ];
   if (features.topicCoaching) explore.push(["#topic", "Topic & Checklists"]);
   if (features.landscapeGaps) explore.push(["/landscape", "Landscape & Gaps"]);
   explore.push(["/protocol", "Protocol"]);

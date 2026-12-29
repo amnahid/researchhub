@@ -8,6 +8,7 @@ export type ExtractionFieldType = "text" | "number_unit" | "select" | "multi_sel
 export type ExtractionValueStatus = "empty" | "extracted" | "nr" | "na";
 export type StudyRelevanceLevel = "high" | "medium" | "low";
 export type ExistingReviewType =
+  | "unverified"
   | "systematic_review"
   | "scoping_review"
   | "mapping_study"
@@ -15,14 +16,28 @@ export type ExistingReviewType =
   | "bibliometric"
   | "other";
 export type OverlapDecision =
+  | "not_assessed"
+  | "substantial_overlap"
   | "exact_duplicate"
   | "outdated_coverage"
   | "different_question"
+  | "different_methodology"
+  | "complementary_scope"
   | "excludes_population"
   | "omits_dimension"
   | "ongoing_registered"
-  | "narrative_only";
-export type GapStatus = "candidate" | "verified" | "addressed" | "out_of_scope";
+  | "narrative_only"
+  | "insufficient_information";
+export type GapStatus =
+  | "candidate"
+  | "under_investigation"
+  | "justified"
+  | "formally_assessed"
+  | "verified"
+  | "addressed"
+  | "out_of_scope";
+export type GapValidationStage = "exploratory" | "formal";
+export type GapFormalOutcome = "supported" | "partially_supported" | "inconclusive" | "refuted";
 export type GapLinkStance = "supports" | "challenges" | "previous_review";
 
 export type ExtractionFieldSpec = {
@@ -312,6 +327,7 @@ export const EXTRACTION_VALUE_STATUS_LABELS: Record<ExtractionValueStatus, strin
 };
 
 export const EXISTING_REVIEW_TYPE_LABELS: Record<ExistingReviewType, string> = {
+  unverified: "Unverified",
   systematic_review: "Systematic review",
   scoping_review: "Scoping review",
   mapping_study: "Mapping study",
@@ -321,6 +337,14 @@ export const EXISTING_REVIEW_TYPE_LABELS: Record<ExistingReviewType, string> = {
 };
 
 export const OVERLAP_DECISION_META: Record<OverlapDecision, { label: string; guidance: string }> = {
+  not_assessed: {
+    label: "Not assessed",
+    guidance: "Inspect scope, dates, and dimensions before judging overlap.",
+  },
+  substantial_overlap: {
+    label: "Substantial overlap",
+    guidance: "Verify whether your scope, methods, or time window adds distinct value.",
+  },
   exact_duplicate: {
     label: "Exact duplicate / recent",
     guidance: "Consider a different question or narrower topic.",
@@ -332,6 +356,14 @@ export const OVERLAP_DECISION_META: Record<OverlapDecision, { label: string; gui
   different_question: {
     label: "Different question",
     guidance: "Same domain, different question — focus your scope clearly.",
+  },
+  different_methodology: {
+    label: "Different methodology",
+    guidance: "Document how your systematic synthesis improves methodological rigor.",
+  },
+  complementary_scope: {
+    label: "Complementary scope",
+    guidance: "Explain clearly how the two reviews complement each other.",
   },
   excludes_population: {
     label: "Excludes population",
@@ -349,13 +381,32 @@ export const OVERLAP_DECISION_META: Record<OverlapDecision, { label: string; gui
     label: "Narrative survey only",
     guidance: "A systematic review may be justified if rigorous synthesis is needed.",
   },
+  insufficient_information: {
+    label: "Insufficient information",
+    guidance: "Obtain full text or search appendix before declaring a gap.",
+  },
 };
 
 export const GAP_STATUS_LABELS: Record<GapStatus, string> = {
   candidate: "Candidate",
+  under_investigation: "Under investigation",
+  justified: "Justified for research",
+  formally_assessed: "Formally assessed",
   verified: "Verified",
   addressed: "Already addressed",
   out_of_scope: "Out of scope",
+};
+
+export const GAP_FORMAL_OUTCOME_LABELS: Record<GapFormalOutcome, string> = {
+  supported: "Supported",
+  partially_supported: "Partially supported",
+  inconclusive: "Inconclusive",
+  refuted: "Refuted",
+};
+
+export const GAP_VALIDATION_STAGE_LABELS: Record<GapValidationStage, string> = {
+  exploratory: "Exploratory",
+  formal: "Formal",
 };
 
 export const GAP_LINK_STANCE_LABELS: Record<GapLinkStance, string> = {
@@ -380,19 +431,60 @@ export const DEBATE_SIGNAL_OPTIONS = [
   "Missing deployment evidence",
 ];
 
-export function summarizeGapVerification(links: { stance: GapLinkStance }[]) {
+export function summarizeGapVerification(
+  links: { stance: GapLinkStance; studyId?: string }[],
+  studiesById?: Map<string, { pool: string; finalDecision: string }>,
+) {
   let supportsCount = 0;
   let challengesCount = 0;
   let previousReviewsCount = 0;
+  let exploratorySupportsCount = 0;
+  let formalIncludedSupportsCount = 0;
+  let exploratoryChallengesCount = 0;
+  let formalIncludedChallengesCount = 0;
+
   for (const l of links) {
-    if (l.stance === "supports") supportsCount += 1;
-    else if (l.stance === "challenges") challengesCount += 1;
-    else if (l.stance === "previous_review") previousReviewsCount += 1;
+    const study = l.studyId && studiesById ? studiesById.get(l.studyId) : undefined;
+    const isFormalIncluded = study?.pool === "formal" && study.finalDecision === "included";
+    const isExploratory = study?.pool === "exploratory";
+
+    if (l.stance === "supports") {
+      supportsCount += 1;
+      if (isFormalIncluded) formalIncludedSupportsCount += 1;
+      else if (isExploratory) exploratorySupportsCount += 1;
+    } else if (l.stance === "challenges") {
+      challengesCount += 1;
+      if (isFormalIncluded) formalIncludedChallengesCount += 1;
+      else if (isExploratory) exploratoryChallengesCount += 1;
+    } else if (l.stance === "previous_review") {
+      previousReviewsCount += 1;
+    }
   }
+
+  let nextSuggestedAction: string;
+  if (supportsCount === 0) {
+    nextSuggestedAction = "Link supporting evidence from exploratory or formal reading.";
+  } else if (supportsCount < 2) {
+    nextSuggestedAction = "Corroborate with at least one additional supporting paper.";
+  } else if (challengesCount === 0) {
+    nextSuggestedAction = "Actively search for counter-evidence that challenges this gap.";
+  } else if (previousReviewsCount === 0) {
+    nextSuggestedAction = "Link an existing systematic review or survey you checked.";
+  } else if (formalIncludedSupportsCount < 2) {
+    nextSuggestedAction = "Ready for exploratory justification; verify later with formally included studies.";
+  } else {
+    nextSuggestedAction = "Ready for formal gap assessment based on included evidence.";
+  }
+
   return {
     supportsCount,
     challengesCount,
     previousReviewsCount,
+    exploratorySupportsCount,
+    formalIncludedSupportsCount,
+    exploratoryChallengesCount,
+    formalIncludedChallengesCount,
     needsCorroboration: supportsCount < 2,
+    nextSuggestedAction,
   };
 }

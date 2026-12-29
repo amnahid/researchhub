@@ -28,7 +28,7 @@ const criteria = [
   { key: "applicability", label: "Applies at", options: ["Both stages", "Title and abstract", "Full text"] },
 ];
 const groups = [
-  ["questions", "Research questions", reviewQuestions, [code, question]],
+  ["questions", "Research questions", reviewQuestions, [code, question, { key: "evidencePlan", label: "Evidence plan", max: 1000 }]],
   ["objectives", "Research objectives", reviewObjectives, [code, { key: "objective", label: "Objective", required: true, max: 500 }]],
   ["inclusion", "Inclusion criteria", reviewCriteria, criteria],
   ["exclusion", "Exclusion criteria", reviewCriteria, criteria],

@@ -148,6 +148,10 @@ export async function seedDatabase(options: SeedOptions = {}) {
     await tx.delete(s.comments);
     await tx.delete(s.submissionReferences);
     await tx.delete(s.projectReferences);
+    await tx.delete(s.reviewProtocolImports);
+    await tx.delete(s.reviewDirectionExistingReviews);
+    await tx.delete(s.reviewDirectionStudies);
+    await tx.delete(s.reviewDirections);
     await tx.delete(s.reviewTargetVenues);
     await tx.delete(s.reviewStudyTaxonomy);
     await tx.delete(s.reviewTaxonomyNodes);
@@ -665,6 +669,13 @@ export async function seedDatabase(options: SeedOptions = {}) {
             debateSignals: ["competing_methods", "inconsistent_evaluation", "missing_deployment"],
           },
           objective: "To systematically characterize and compare localization performance, computational requirements, and deployment evidence of VIO approaches for UAV navigation.",
+          searchStrategyNotes: "Concept blocks combining UAV/aerial robots with visual-inertial odometry/SLAM terms and resource constraints; piloted in IEEE Xplore and Scopus.",
+          plannedDatabases: "IEEE Xplore, Scopus, Web of Science, ACM Digital Library, plus backward/forward citation chasing.",
+          extractionVerificationMode: "second_reviewer",
+          extractionPlan: "Pilot 16 technical columns on 3 studies; one researcher extracts and a second verifies reported numbers and units against source tables.",
+          qualityPlan: "Assess included studies against the 8-item engineering appraisal rubric (QA1–QA8) covering dataset clarity, hardware specs, and reproducibility.",
+          synthesisPlan: "Group studies into a method taxonomy and synthesize accuracy, latency, and energy metrics via structured narrative synthesis and comparative tables.",
+          protocolReadinessVersion: 2,
           intendedContribution: "Synthesizing accuracy, latency, energy, and real-UAV validation reporting consistency across VIO categories.",
           contributionTypes: ["taxonomy", "comparison", "deployment", "evaluation_audit"],
           extractionTemplate: "uav_vio",
@@ -715,9 +726,27 @@ export async function seedDatabase(options: SeedOptions = {}) {
     const [uavRq1, uavRq2] = await tx
       .insert(s.reviewQuestions)
       .values([
-        { reviewId: uavReview.id, code: "RQ1", question: "What VIO approaches are used for UAV autonomous navigation?", position: 0 },
-        { reviewId: uavReview.id, code: "RQ2", question: "How are localization accuracy, robustness, and efficiency evaluated?", position: 1 },
-        { reviewId: uavReview.id, code: "RQ3", question: "How are these approaches validated on real UAV platforms?", position: 2 },
+        {
+          reviewId: uavReview.id,
+          code: "RQ1",
+          question: "What VIO approaches are used for UAV autonomous navigation?",
+          evidencePlan: "Extract method/algorithm category, sensor suite, and taxonomy node for each included study.",
+          position: 0,
+        },
+        {
+          reviewId: uavReview.id,
+          code: "RQ2",
+          question: "How are localization accuracy, robustness, and efficiency evaluated?",
+          evidencePlan: "Extract datasets, hardware platforms, evaluation metrics, latency, memory, and robustness test conditions.",
+          position: 1,
+        },
+        {
+          reviewId: uavReview.id,
+          code: "RQ3",
+          question: "How are these approaches validated on real UAV platforms?",
+          evidencePlan: "Extract deployment environment (simulation vs. real flight test) and onboard power/energy reporting.",
+          position: 2,
+        },
         { reviewId: bioReview.id, code: "RQ1", question: "Which benchmark datasets are most frequently used to evaluate folding models?", position: 0 },
         { reviewId: bioReview.id, code: "RQ2", question: "How consistently is inference compute cost reported across studies?", position: 1 },
       ])
@@ -1164,6 +1193,79 @@ export async function seedDatabase(options: SeedOptions = {}) {
       { tenantId, reviewId: uavReview.id, gapId: gap1.id, studyId: uavP4.id, stance: "supports", note: "Benchmarks latency across embedded boards without energy meters." },
       { tenantId, reviewId: uavReview.id, gapId: gap1.id, studyId: uavP2.id, stance: "challenges", note: "Check if follow-up evaluations add onboard power benchmarks." },
       { tenantId, reviewId: uavReview.id, gapId: gap2.id, studyId: uavP1.id, stance: "supports", note: "Notes sensitivity to low-texture and aggressive motion." },
+    ]);
+
+    // Release 4: sample primary & archived candidate directions for Exploration workspace
+    const [uavDirPrimary] = await tx
+      .insert(s.reviewDirections)
+      .values([
+        {
+          tenantId,
+          reviewId: uavReview.id,
+          title: "Resource-constrained UAV VIO",
+          problemStatement:
+            "Evaluating accuracy, latency, and energy trade-offs of VIO algorithms on small embedded aerial robots.",
+          status: "primary",
+          selectionRationale: "Strongest balance of primary evidence access, flight-test relevance, and clear gap beyond Delmerico (2018).",
+          dimensions: {
+            importance: "Safe autonomous flight without GPS depends on low-power onboard estimation.",
+            researchability: "Strong corpus across ICRA, IROS, and IEEE RA-L.",
+            feasibility: "Manageable scope within our semester timeline.",
+            scope: "Focused on aerial multi-rotor platforms (2018–2026).",
+            contribution: "Adds energy and embedded deployment synthesis omitted by prior surveys.",
+            interest: "Directly aligned with our robotics lab hardware.",
+            problemUnderstanding: "Small UAVs need accurate pose estimation on tight compute and battery budgets.",
+            existingResearchNotes: "Huang (2019) and Delmerico (2018) stop at 2017 and omit power/energy.",
+            contributionSummary: "Unified taxonomy and accuracy–efficiency–energy comparison.",
+          },
+          position: 0,
+          createdById: arif.id,
+        },
+        {
+          tenantId,
+          reviewId: uavReview.id,
+          title: "Event-camera SLAM for ground vehicles",
+          problemStatement: "High-speed neuromorphic SLAM benchmarks on automotive and wheeled platforms.",
+          status: "archived",
+          archivedAt: daysFromNow(-6),
+          dimensions: {
+            importance: "Promising for high-speed robustness under motion blur.",
+            researchability: "Smaller set of standardized automotive datasets.",
+            feasibility: "Less aligned with available team testbeds.",
+            scope: "Broader vehicle class overlaps existing neuromorphic surveys.",
+            contribution: "Unclear differentiation from recent event-vision reviews.",
+            interest: "Secondary interest for future follow-up study.",
+          },
+          position: 1,
+          createdById: arif.id,
+        },
+      ])
+      .returning();
+
+    await tx
+      .update(s.literatureReviews)
+      .set({ primaryDirectionId: uavDirPrimary.id })
+      .where(eq(s.literatureReviews.id, uavReview.id));
+
+    await tx.insert(s.reviewDirectionStudies).values([
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        directionId: uavDirPrimary.id,
+        studyId: uavP1.id,
+        relevance: "high",
+        observation: "Core flight-test benchmark missing energy telemetry.",
+        addedById: arif.id,
+      },
+      {
+        tenantId,
+        reviewId: uavReview.id,
+        directionId: uavDirPrimary.id,
+        studyId: uavP4.id,
+        relevance: "high",
+        observation: "Closest prior benchmark comparison (stops at 2017).",
+        addedById: arif.id,
+      },
     ]);
 
     // Phase 4 seeded submission package checklist, quality rubric/assessments, taxonomy & target venues

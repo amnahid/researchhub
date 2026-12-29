@@ -7,9 +7,20 @@ import { Dashboard } from "./dashboard";
 
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { asc, eq, getTableColumns, count } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, count } from "drizzle-orm";
 import { db } from "@/db";
-import { REVIEW_PHASES, projects, reviewChecklists, reviewObjectives, reviewStudies, reviewQuestions, users } from "@/db/schema";
+import {
+  REVIEW_PHASES,
+  projects,
+  readerEvidence,
+  reviewChecklists,
+  reviewExtractionFields,
+  reviewGaps,
+  reviewObjectives,
+  reviewStudies,
+  reviewQuestions,
+  users,
+} from "@/db/schema";
 import { requireTenantAccess } from "@/lib/tenant";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { FORMAL_POST_LOCK_PHASES, REVIEW_PHASE_META, nextSequenceCode, resolveReviewFeatures } from "@/lib/review-templates";
@@ -27,6 +38,7 @@ import {
   revokeTopicApproval,
   toggleChecklistItem,
   saveChecklistNote,
+  updateResearchQuestionEvidencePlan,
   updateReviewPhase,
 } from "./actions";
 import { ReviewFeaturesConfig } from "./feature-config";
@@ -47,7 +59,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
   const isLocked = !!review.protocolLockedAt;
   const canEditProtocol = isLocked ? canManage : canContribute;
 
-  const [ros, rqs, checklistItems, [linkedProject], [approver], [locker]] = await Promise.all([
+  const [ros, rqs, checklistItems, gaps, extractionFields, studyRqRows, sharedEvidenceRows, [linkedProject], [approver], [locker]] = await Promise.all([
     db
       .select()
       .from(reviewObjectives)
@@ -64,6 +76,30 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
       .leftJoin(users, eq(reviewChecklists.updatedById, users.id))
       .where(eq(reviewChecklists.reviewId, review.id))
       .orderBy(asc(reviewChecklists.position)),
+    db
+      .select({ id: reviewGaps.id, title: reviewGaps.title })
+      .from(reviewGaps)
+      .where(and(eq(reviewGaps.reviewId, review.id), eq(reviewGaps.tenantId, ctx.tenant.id)))
+      .orderBy(asc(reviewGaps.position)),
+    db
+      .select({ id: reviewExtractionFields.id, rqId: reviewExtractionFields.rqId })
+      .from(reviewExtractionFields)
+      .where(and(eq(reviewExtractionFields.reviewId, review.id), eq(reviewExtractionFields.tenantId, ctx.tenant.id))),
+    db
+      .select({ id: reviewStudies.id, rqIds: reviewStudies.rqIds })
+      .from(reviewStudies)
+      .where(and(eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id))),
+    db
+      .select({ questionId: readerEvidence.questionId })
+      .from(readerEvidence)
+      .innerJoin(reviewStudies, eq(readerEvidence.studyId, reviewStudies.id))
+      .where(
+        and(
+          eq(readerEvidence.tenantId, ctx.tenant.id),
+          eq(readerEvidence.groupId, review.groupId),
+          eq(reviewStudies.reviewId, review.id),
+        ),
+      ),
     review.projectId
       ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
       : Promise.resolve([]),
@@ -207,7 +243,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
 
         {/* ---------- PICOC / PCC scope, contribution & working title ---------- */}
         <Card>
-          <h2 className="font-semibold text-slate-900">Scope, framework &amp; objective</h2>
+          <h2 id="scope" className="font-semibold text-slate-900">Scope, framework &amp; objective</h2>
           <p className="mt-1 mb-4 text-xs text-slate-500">
             Define your problem, PICOC/PCC scope, review objective, and intended contribution.
           </p>
@@ -307,41 +343,157 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
             </div>
           ) : (
             <ul className="my-3 divide-y divide-slate-100" aria-label="Research questions">
-              {rqs.map((rq) => (
-                <li key={rq.id} className="flex flex-wrap items-start justify-between gap-3 py-3">
-                  <div className="min-w-0 flex-1 text-sm">
-                    <span className="mr-2 inline-flex rounded bg-indigo-50 px-1.5 py-0.5 text-xs font-semibold text-indigo-700">
-                      {rq.code}
-                    </span>
-                    <span className="text-slate-900">{rq.question}</span>
-                  </div>
-                  {canEditProtocol && (
-                    <ActionForm action={deleteResearchQuestion} className="flex flex-wrap items-center gap-2">
-                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                      <input type="hidden" name="reviewId" value={review.id} />
-                      <input type="hidden" name="questionId" value={rq.id} />
-                      {isLocked && (
-                        <input
-                          type="text"
-                          name="changeRationale"
-                          required
-                          placeholder="Rationale to remove"
-                          aria-label={`Rationale to remove ${rq.code}`}
-                          className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
-                        />
+              {rqs.map((rq) => {
+                const linkedFields = extractionFields.filter((f) => f.rqId === rq.id).length;
+                const linkedPapers = studyRqRows.filter((s) => s.rqIds.includes(rq.id)).length;
+                const linkedShared = sharedEvidenceRows.filter((e) => e.questionId === rq.id).length;
+                const linkedGapsCount = (rq.gapIds ?? []).filter((gid) => gaps.some((g) => g.id === gid)).length;
+                return (
+                  <li key={rq.id} className="space-y-2 py-3">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 text-sm">
+                        <span className="mr-2 inline-flex rounded bg-indigo-50 px-1.5 py-0.5 text-xs font-semibold text-indigo-700">
+                          {rq.code}
+                        </span>
+                        <span className="text-slate-900">{rq.question}</span>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                          <span>
+                            {linkedGapsCount} linked gap{linkedGapsCount === 1 ? "" : "s"} · {linkedFields} extraction{" "}
+                            {linkedFields === 1 ? "field" : "fields"} · {linkedPapers} paper{linkedPapers === 1 ? "" : "s"}
+                            {linkedShared > 0 ? ` · ${linkedShared} shared evidence` : ""}
+                          </span>
+                          {!rq.evidencePlan?.trim() && (
+                            <span className="rounded bg-amber-50 px-1.5 py-0.5 font-medium text-amber-800">
+                              ⚠ No evidence plan
+                            </span>
+                          )}
+                          {linkedFields === 0 && (
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-slate-700">
+                              ⚠ No extraction fields linked
+                            </span>
+                          )}
+                        </div>
+                        {rq.evidencePlan && (
+                          <p className="mt-1 text-xs text-slate-600">
+                            <strong>Evidence plan:</strong> {rq.evidencePlan}
+                          </p>
+                        )}
+                      </div>
+                      {canEditProtocol && (
+                        <ActionForm action={deleteResearchQuestion} className="flex flex-wrap items-center gap-2">
+                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                          <input type="hidden" name="reviewId" value={review.id} />
+                          <input type="hidden" name="questionId" value={rq.id} />
+                          {isLocked && (
+                            <input
+                              type="text"
+                              name="changeRationale"
+                              required
+                              placeholder="Rationale to remove"
+                              aria-label={`Rationale to remove ${rq.code}`}
+                              className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            />
+                          )}
+                          <ConfirmButton
+                            variant="ghost"
+                            className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                            message={`Remove ${rq.code}?`}
+                          >
+                            Remove
+                          </ConfirmButton>
+                        </ActionForm>
                       )}
-                      <ConfirmButton
-                        variant="ghost"
-                        className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                        message={`Remove ${rq.code}?`}
-                      >
-                        Remove
-                      </ConfirmButton>
-                    </ActionForm>
-                  )}
-                </li>
-              ))}
+                    </div>
+                    {canEditProtocol && (
+                      <details className="text-xs">
+                        <summary className="cursor-pointer font-medium text-indigo-700">Define evidence</summary>
+                        <ActionForm action={updateResearchQuestionEvidencePlan} className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
+                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                          <input type="hidden" name="reviewId" value={review.id} />
+                          <input type="hidden" name="questionId" value={rq.id} />
+                          <label className="block font-medium text-slate-700">
+                            Evidence plan for {rq.code}
+                            <input
+                              name="evidencePlan"
+                              defaultValue={rq.evidencePlan ?? ""}
+                              placeholder="Metrics, study attributes, or comparisons needed to answer this question"
+                              className="mt-1 block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs"
+                            />
+                          </label>
+                          {gaps.length > 0 && (
+                            <fieldset className="space-y-1">
+                              <legend className="font-medium text-slate-700">Linked gaps</legend>
+                              <div className="flex flex-wrap gap-2">
+                                {gaps.map((g) => (
+                                  <label key={g.id} className="inline-flex items-center gap-1 rounded border border-slate-200 bg-surface px-2 py-0.5 text-[11px]">
+                                    <input
+                                      type="checkbox"
+                                      name="gapIds"
+                                      value={g.id}
+                                      defaultChecked={(rq.gapIds ?? []).includes(g.id)}
+                                      className="size-3.5 accent-indigo-600"
+                                    />
+                                    <span className="max-w-52 truncate">{g.title}</span>
+                                  </label>
+                                ))}
+                              </div>
+                            </fieldset>
+                          )}
+                          {isLocked && (
+                            <input
+                              name="changeRationale"
+                              required
+                              placeholder="Amendment rationale (protocol is locked)"
+                              className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs"
+                            />
+                          )}
+                          <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                            Save evidence plan
+                          </SubmitButton>
+                        </ActionForm>
+                      </details>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
+          )}
+          {rqs.length > 0 && (
+            <div className="my-3 overflow-x-auto rounded-md border border-slate-200">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2 font-semibold">RQ</th>
+                    <th className="px-3 py-2 font-semibold">Gaps</th>
+                    <th className="px-3 py-2 font-semibold">Evidence plan</th>
+                    <th className="px-3 py-2 font-semibold">Extraction fields</th>
+                    <th className="px-3 py-2 font-semibold">Studies</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-surface">
+                  {rqs.map((rq) => {
+                    const fCount = extractionFields.filter((f) => f.rqId === rq.id).length;
+                    const sCount = studyRqRows.filter((s) => s.rqIds.includes(rq.id)).length;
+                    const gCount = (rq.gapIds ?? []).filter((gid) => gaps.some((g) => g.id === gid)).length;
+                    return (
+                      <tr key={rq.id}>
+                        <td className="px-3 py-2 font-semibold text-indigo-700">{rq.code}</td>
+                        <td className="px-3 py-2">{gCount}</td>
+                        <td className="px-3 py-2">
+                          {rq.evidencePlan?.trim() ? (
+                            <span className="text-emerald-700">Defined</span>
+                          ) : (
+                            <span className="text-amber-700">Missing</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2">{fCount}</td>
+                        <td className="px-3 py-2">{sCount}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
           {canEditProtocol && (
             <AddResearchQuestionForm
@@ -349,6 +501,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
               reviewId={review.id}
               nextCode={nextRqCode}
               isLocked={isLocked}
+              gaps={gaps}
             />
           )}
         </Card>
