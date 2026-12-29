@@ -124,7 +124,11 @@ test.describe("arif on the IoT board", () => {
     await card(page, title).getByLabel(/^Move/).selectOption({ label: "In review" });
     await expect(column(page, "In review").getByText(title)).toBeVisible();
 
-    // It stuck: still in review after a reload
+    // The card moves optimistically. Reloading before the action commits can cancel it.
+    await expect.poll(async () => {
+      const [row] = await dbQuery("select status from tasks where title = ?", [title]);
+      return row?.status;
+    }).toBe("in_review");
     await page.reload();
     await expect(column(page, "In review").getByText(title)).toBeVisible();
   });

@@ -97,6 +97,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
         rqIds: reviewStudies.rqIds,
         pdfFileName: reviewStudies.pdfFileName,
         pdfUploadedById: reviewStudies.pdfUploadedById,
+        referenceId: reviewStudies.referenceId,
         title: libraryReferences.title,
         citationKey: libraryReferences.citationKey,
         authors: libraryReferences.authors,
@@ -414,6 +415,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
         {/* Progressive 4-Pass Reading & Extraction Drawer (inline when ?study= selected) */}
         {selectedStudy && (
           <div className="space-y-4">
+            <Link className="inline-block rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white" href={`${ctx.basePath}/library/${selectedStudy.referenceId}?study=${selectedStudy.id}`}>Open research reader</Link>
             <StudyFourPassReader
               key={selectedStudy.id}
               driveUpload={!!(await storagePolicyContext(ctx.tenant.id, review.groupId, ctx.user.id)).workspace}
@@ -588,6 +590,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                       </td>
                       <td className="max-w-xs px-3 py-2.5">
                         <div className="font-medium text-slate-900">{s.title}</div>
+                        <Link className="text-xs text-indigo-700 hover:underline" href={`${ctx.basePath}/library/${s.referenceId}?study=${s.id}`}>Read &amp; annotate</Link>
                         <div className="mt-0.5 text-slate-500">{[s.authors, s.venue].filter(Boolean).join(" · ")}</div>
                         {s.rqIds.length > 0 && (
                           <div className="mt-1 flex flex-wrap gap-1">

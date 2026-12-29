@@ -5,6 +5,7 @@
 // =============================================================
 
 "use server";
+import { sha256 } from "@/lib/crypto";
 
 import { revalidatePath } from "next/cache";
 import { and, eq, inArray, isNull, max } from "drizzle-orm";
@@ -21,6 +22,7 @@ import {
   reviewExtractionValues,
   reviewQuestions,
   reviewStudies,
+  studyPdfHistory,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import { EXTRACTION_TEMPLATES, getExtractionTemplate, slugifyFieldKey, templateFieldRows } from "@/lib/extraction-templates";
@@ -801,6 +803,8 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
       id: reviewStudies.id,
       paperCode: reviewStudies.paperCode,
       pdfFilePath: reviewStudies.pdfFilePath,
+      pdfFileName: reviewStudies.pdfFileName,
+      pdfUploadedAt: reviewStudies.pdfUploadedAt,
       pdfUploadedById: reviewStudies.pdfUploadedById,
       fullTextStatus: reviewStudies.fullTextStatus,
     })
@@ -873,6 +877,12 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
           ),
         ).returning({ id: reviewStudies.id });
       if (!studyUpdate) return false;
+      if (study.pdfFilePath && study.pdfFilePath !== key) {
+        await tx.insert(studyPdfHistory).values({
+          id: sha256(study.pdfFilePath), studyId: study.id, path: study.pdfFilePath,
+          name: study.pdfFileName ?? "study.pdf", createdAt: study.pdfUploadedAt ?? new Date(),
+        });
+      }
       if (connectionId && !(await claimDriveFile(tx, key, ctx.user.id, connectionId))) {
         throw new Error("The Drive upload was already attached.");
       }
@@ -900,11 +910,6 @@ export async function uploadStudyPdf(_prev: FormState, formData: FormData): Prom
   } catch (err) {
     if (!connectionId) await deleteFile(key).catch(() => {});
     throw err;
-  }
-
-  // Only delete the replaced file after DB commit succeeds
-  if (study.pdfFilePath && study.pdfFilePath !== key) {
-    await deleteFile(study.pdfFilePath).catch(() => {});
   }
 
   refreshTracker(ctx.basePath, review.id);

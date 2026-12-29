@@ -645,6 +645,7 @@ export function StudyFourPassReader({
           <div className="mt-4 rounded-md border border-slate-200 bg-slate-50/60 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs font-semibold text-slate-800">Private study PDF</div>
+              <p className="text-xs text-slate-500">Replacing a PDF keeps earlier versions in the research reader. Remove PDF deletes only the current file.</p>
               {study.pdfFileName && (
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <button

@@ -49,6 +49,7 @@ export const LIMITS = {
   calendarFeed: { max: 60, windowMs: HOUR, env: "RATE_LIMIT_CALENDAR", what: "calendar feed requests" },
   cron: { max: 10, windowMs: HOUR, env: "RATE_LIMIT_CRON", what: "cron calls" },
   // Reference library
+  zoteroItem: { max: 60, windowMs: HOUR, env: "RATE_LIMIT_ZOTERO_ITEM", what: "Zotero item syncs" },
   doiLookup: { max: 60, windowMs: HOUR, env: "RATE_LIMIT_DOI", what: "DOI lookups" },
   // A preview and its import count one each, so this allows about 30 imports an hour
   bibImport: { max: 60, windowMs: HOUR, env: "RATE_LIMIT_BIB_IMPORT", what: "BibTeX imports" },

@@ -97,7 +97,7 @@ export const test = base.extend<{ browserErrors: string[] }, { _workerServer: vo
       await resetDb();
 
       let stderrBuf = "";
-      const child = spawn(process.execPath, ["./node_modules/.bin/next", "start", "-p", String(WORKER_PORT)], {
+      const child = spawn(process.execPath, ["--import", "./tests/e2e/zotero-api-mock.mjs", "./node_modules/.bin/next", "start", "-p", String(WORKER_PORT)], {
         detached: true,
         env: {
           ...process.env,

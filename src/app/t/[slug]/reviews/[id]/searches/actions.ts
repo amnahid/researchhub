@@ -21,6 +21,7 @@ import {
   literatureReviews,
   reviewSearches,
   reviewStudies,
+  studyPdfHistory,
   type ReviewSearchConcept,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
@@ -762,6 +763,7 @@ export async function removeStudy(formData: FormData): Promise<FormState> {
     );
   if (!study) return { message: "Study not found." };
 
+  const history = await db.select().from(studyPdfHistory).where(eq(studyPdfHistory.studyId,study.id));
   await db.transaction(async (tx) => {
     await tx
       .delete(reviewStudies)
@@ -785,6 +787,7 @@ export async function removeStudy(formData: FormData): Promise<FormState> {
     );
   });
 
+  await Promise.allSettled(history.map(v=>deleteFile(v.path)));
   if (study.pdfFilePath) {
     await deleteFile(study.pdfFilePath);
   }

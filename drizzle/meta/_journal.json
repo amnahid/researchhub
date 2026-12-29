@@ -239,6 +239,20 @@
       "when": 1798474392605,
       "tag": "0033_review_objectives",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1798488124855,
+      "tag": "0034_research_reader",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1798488774813,
+      "tag": "0035_private_reader_drafts",
+      "breakpoints": true
     }
   ]
 }

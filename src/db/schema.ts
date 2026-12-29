@@ -2333,3 +2333,67 @@ export const reviewWorkspaceState = sqliteTable("review_workspace_state", {
   uniqueIndex("review_workspace_record").on(t.tenantId, t.userId, t.reviewId, t.key),
   uniqueIndex("review_workspace_preference").on(t.tenantId, t.userId, t.key).where(sql`${t.reviewId} is null`),
 ]);
+
+// Reader records are separate from group bibliographies. A personal item never
+// enters a group export until its owner explicitly links its citation.
+const readerOwner = () => ({
+  tenantId: text("tenant_id").notNull().references(() => tenants.id, {onDelete:"cascade"}),
+  owner: text("owner").notNull().references(() => users.id, {onDelete:"cascade"}),
+});
+export const personalPapers = sqliteTable("personal_papers", {
+  id:id(), ...readerOwner(), title:text("title").notNull(), authors:text("authors"), year:integer("year"),
+  doi:text("doi"), venue:text("venue"), createdAt:createdAt(),
+  remote:text("remote"), baseline:text("baseline",{mode:"json"}).$type<Record<string,string>>(),
+  revision:integer("revision").notNull().default(1),
+},t=>[uniqueIndex("personal_remote_key").on(t.tenantId,t.owner,t.remote)]);
+
+export const paperPdfs = sqliteTable("paper_pdfs",{
+  id:id(), paperId:text("paper_id").notNull().references(()=>personalPapers.id,{onDelete:"cascade"}),
+  fileId:text("file_id").notNull().references(()=>zoteroFiles.id,{onDelete:"cascade"}),
+  createdAt:createdAt(),
+},t=>[uniqueIndex("paper_file").on(t.paperId,t.fileId)]);
+
+export const readerGrants = sqliteTable("reader_grants", {
+  id:id(), attachmentId:text("attachment_id").notNull().references(()=>paperPdfs.id,{onDelete:"cascade"}),
+  studyId:text("study_id").notNull().references(()=>reviewStudies.id,{onDelete:"cascade"}),
+  groupId:text("group_id").notNull().references(()=>researchGroups.id,{onDelete:"cascade"}),
+  createdAt:createdAt(),
+},t=>[uniqueIndex("reader_grant").on(t.studyId,t.attachmentId)]);
+
+export const studyPdfHistory = sqliteTable("study_pdf_history",{
+  id:id(), studyId:text("study_id").notNull().references(()=>reviewStudies.id,{onDelete:"cascade"}),
+  path:text("path").notNull().unique(), name:text("name").notNull(), createdAt:createdAt(),
+},t=>[index("pdf_history_study").on(t.studyId)]);
+
+export const readingLists = sqliteTable("reading_lists",{
+  ...readerOwner(), paper:text("paper").notNull(), collection:text("collection").notNull().default(""),
+  rating:integer("rating").notNull().default(0), version:text("version").notNull().default(""),
+  page:integer("page").notNull().default(1),
+},t=>[primaryKey({columns:[t.tenantId,t.owner,t.paper]})]);
+
+export const readerNotes = sqliteTable("reader_notes",{
+  id:id(), ...readerOwner(), paper:text("paper").notNull(), version:text("version").notNull(),
+  page:integer("page").notNull(), quote:text("quote").notNull(), body:text("body").notNull(),
+  kind:text("kind",{enum:["bookmark","note","highlight"]}).notNull(), createdAt:createdAt(),
+  revision:integer("revision").notNull().default(1),
+  remote:text("remote"), baseline:text("baseline"),
+},t=>[index("reader_private").on(t.tenantId,t.owner,t.paper),uniqueIndex("reader_remote_note").on(t.tenantId,t.owner,t.remote)]);
+
+export const readerEvidence = sqliteTable("reader_evidence",{
+  id:id(), ...readerOwner(), noteId:text("note_id").notNull().references(()=>readerNotes.id,{onDelete:"cascade"}),
+  studyId:text("study_id").notNull().references(()=>reviewStudies.id,{onDelete:"cascade"}),
+  groupId:text("group_id").notNull().references(()=>researchGroups.id,{onDelete:"cascade"}),
+  questionId:text("question_id").references(()=>reviewQuestions.id,{onDelete:"set null"}),
+  version:text("version").notNull(), page:integer("page").notNull(), quote:text("quote").notNull(), body:text("body").notNull(),
+  revision:integer("revision").notNull(), createdAt:createdAt(),
+},t=>[uniqueIndex("evidence_snapshot").on(t.studyId,t.noteId,t.revision),index("evidence_study").on(t.studyId)]);
+
+export const readerDrafts = sqliteTable("reader_drafts", {
+  ...readerOwner(),
+  paper: text("paper").notNull(),
+  version: text("version").notNull(),
+  page: integer("page").notNull(),
+  body: text("body").notNull(),
+  quote: text("quote").notNull(),
+  revision: text("revision").notNull(),
+}, t => [primaryKey({ columns: [t.tenantId, t.owner, t.paper, t.version] })]);

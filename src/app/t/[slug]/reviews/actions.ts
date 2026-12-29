@@ -17,6 +17,7 @@ import {
   literatureReviews,
   reviewChecklists,
   reviewStudies,
+  studyPdfHistory,
   type ReviewEnabledFeatures,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
@@ -141,6 +142,9 @@ export async function deleteReview(formData: FormData): Promise<FormState> {
   if (!access.canManage) return denyAccess(ctx.user, "delete review", ctx.tenant.id);
   const { review } = access;
 
+  const history = await db.select({pdfFilePath:studyPdfHistory.path}).from(studyPdfHistory)
+    .innerJoin(reviewStudies,eq(studyPdfHistory.studyId,reviewStudies.id))
+    .where(and(eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
   const pdfRows = await db
     .select({ pdfFilePath: reviewStudies.pdfFilePath })
     .from(reviewStudies)
@@ -164,7 +168,7 @@ export async function deleteReview(formData: FormData): Promise<FormState> {
   });
 
   // Delete attached study PDFs from storage only after the DB commit succeeds
-  const pdfPaths = pdfRows.map((r) => r.pdfFilePath).filter((p): p is string => !!p);
+  const pdfPaths = [...pdfRows,...history].map((r) => r.pdfFilePath).filter((p): p is string => !!p);
   if (pdfPaths.length > 0) {
     await Promise.allSettled(pdfPaths.map((p) => deleteFile(p)));
   }
