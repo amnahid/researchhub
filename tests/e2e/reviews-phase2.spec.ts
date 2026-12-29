@@ -26,10 +26,10 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
     await page.getByRole("button", { name: "Log search" }).click();
     await expect(page.getByText("Logged Web of Science search")).toBeVisible();
 
-    // Paste RIS with 2 fresh entries + 1 duplicate DOI matching seeded P001 (10.1109/TRO.2018.2853729)
+    // Paste RIS with 2 fresh entries + 1 consistent duplicate DOI matching seeded P001 (10.1109/TRO.2018.2853729)
     const risBatch = [
       "TY  - JOUR",
-      "TI  - Duplicate VINS-Mono Entry",
+      "TI  - VINS-Mono: A Robust and Versatile Monocular Visual-Inertial State Estimator",
       "PY  - 2018",
       "DO  - 10.1109/TRO.2018.2853729",
       "ER  - ",
@@ -89,8 +89,13 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
 
     await lockTestProtocol(reviewId);
     await enableTestReviewFeatures(reviewId, { prismaChecklist: true });
-    // Import 2 studies
+    // Import 2 studies (log a formal search run first per Release 5 traceability)
     await page.goto(tPath(`/reviews/${reviewId}/searches`));
+    await page.locator("#search-db").fill("IEEE Xplore");
+    await page.locator("#search-query").fill('("alpha" OR "beta")');
+    await page.locator("#search-retrieved").fill("2");
+    await page.getByRole("button", { name: "Log search" }).click();
+    await expect(page.getByText("Logged IEEE Xplore search")).toBeVisible();
     const ris = [
       "TY  - JOUR",
       "TI  - Study Alpha With Metrics",
@@ -129,13 +134,15 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
     await expect(search).toHaveValue("Alpha");
     await page.getByRole("button", { name: "Clear queue filters" }).click();
     await expect(page.getByText("Study Beta Without Metrics")).toBeVisible();
-    await page.getByRole("button", { name: "Include → Full-text" }).first().click();
+    await page.getByRole("button", { name: "Send to full text" }).first().click();
     await expect(page.getByText("P002 advanced to full-text screening")).toBeVisible();
 
-    // Stage 2: verify exclude without EC/reason is refused
+    // Stage 2: verify exclude without predefined EC is refused (even with free-text note)
     await page.goto(tPath(`/reviews/${reviewId}/screening?view=ft`));
     await page.getByRole("button", { name: "Exclude" }).first().click();
-    await expect(page.getByRole("alert").filter({ hasText: /choose an exclusion criterion \(EC\) or write a reason/i })).toBeVisible();
+    await expect(
+      page.getByRole("alert").filter({ hasText: /requires selecting a predefined exclusion criterion \(EC\)/i }),
+    ).toBeVisible();
 
     // Include P001
     await page.getByRole("button", { name: "Include" }).first().click();

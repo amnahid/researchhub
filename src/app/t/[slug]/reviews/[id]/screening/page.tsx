@@ -10,7 +10,7 @@ import { screeningConflict } from "@/lib/prisma";
 
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, like } from "drizzle-orm";
 import { db } from "@/db";
 import {
   groupMembers,
@@ -18,11 +18,15 @@ import {
   libraryReferences,
   projects,
   reviewChecklists,
+  reviewConflictMessages,
   reviewCriteria,
   reviewQuestions,
+  reviewScreeningEscalations,
   reviewScreeningVotes,
   reviewSearches,
   reviewStudies,
+  reviewStudyCriterionChecks,
+  reviewWorkspaceState,
   users,
 } from "@/db/schema";
 import {
@@ -33,7 +37,6 @@ import {
   prismaChecklistRows,
   type StageIrrResult,
 } from "@/lib/prisma";
-import { normalizeDoi } from "@/lib/bibtex";
 import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { comparePaperCodes } from "@/lib/slr-ux";
@@ -47,10 +50,15 @@ import { ReviewHeader } from "../review-header";
 import { assignScreening, updatePrismaChecklistItem } from "./actions";
 import { PrismaDiagram } from "./prisma-diagram";
 import {
-  ConflictResolveForm,
+  ConflictWorkbench,
+  type ConflictMessageView,
+  type ConflictStudyCard,
+  type EscalationCard,
+} from "./conflict-workbench";
+import {
   DecidedStudiesWorkbench,
   ScreeningQueueWorkbench,
-  StudyPdfPreviewToggle,
+  type CriterionCheckMap,
   type DecidedStudyItem,
   type ScreeningQueueItem,
 } from "./screening-workbench";
@@ -81,10 +89,23 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
     : [];
   const isDualBlind = review.screeningMode === "dual_blind";
   const viewParam = textParam((await props.searchParams).view);
-  const activeView = ["ta", "ft", "conflicts", "decided", "prisma"].includes(viewParam) ? viewParam : "ta";
+  const activeView = ["ta", "ft", "deferred", "conflicts", "decided", "prisma"].includes(viewParam) ? viewParam : "ta";
 
-  const [searches, studies, votes, criteria, rqs, initialPrismaChecklist, [linkedProject], [approver], [locker]] =
-    await Promise.all([
+  const [
+    searches,
+    studies,
+    votes,
+    criteria,
+    rqs,
+    initialPrismaChecklist,
+    criterionChecks,
+    escalations,
+    conflictMessages,
+    myPersonalNoteRows,
+    [linkedProject],
+    [approver],
+    [locker],
+  ] = await Promise.all([
       db
         .select({
           sourceType: reviewSearches.sourceType,
@@ -103,6 +124,9 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
           reportGroup: reviewStudies.reportGroup,
           assignedReviewerId: reviewStudies.assignedReviewerId,
           resolutionNote: reviewStudies.resolutionNote,
+          resolutionMethod: reviewStudies.resolutionMethod,
+          adjudicationRequestedAt: reviewStudies.adjudicationRequestedAt,
+          retrievalNote: reviewStudies.retrievalNote,
           resolvedAt: reviewStudies.resolvedAt,
           paperCode: reviewStudies.paperCode,
           pool: reviewStudies.pool,
@@ -138,6 +162,7 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
           vote: reviewScreeningVotes.vote,
           criterionId: reviewScreeningVotes.criterionId,
           reason: reviewScreeningVotes.reason,
+          evidenceLocation: reviewScreeningVotes.evidenceLocation,
         })
         .from(reviewScreeningVotes)
         .innerJoin(users, eq(reviewScreeningVotes.reviewerId, users.id))
@@ -158,6 +183,60 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
         .from(reviewChecklists)
         .where(and(eq(reviewChecklists.reviewId, review.id), eq(reviewChecklists.kind, "prisma_2020")))
         .orderBy(asc(reviewChecklists.position)),
+      db
+        .select()
+        .from(reviewStudyCriterionChecks)
+        .where(and(eq(reviewStudyCriterionChecks.tenantId, ctx.tenant.id), eq(reviewStudyCriterionChecks.reviewId, review.id))),
+      db
+        .select({
+          id: reviewScreeningEscalations.id,
+          studyId: reviewScreeningEscalations.studyId,
+          stage: reviewScreeningEscalations.stage,
+          kind: reviewScreeningEscalations.kind,
+          status: reviewScreeningEscalations.status,
+          summary: reviewScreeningEscalations.summary,
+          evidenceLocation: reviewScreeningEscalations.evidenceLocation,
+          createdAt: reviewScreeningEscalations.createdAt,
+          reporterName: users.name,
+        })
+        .from(reviewScreeningEscalations)
+        .leftJoin(users, eq(reviewScreeningEscalations.createdById, users.id))
+        .where(
+          and(
+            eq(reviewScreeningEscalations.tenantId, ctx.tenant.id),
+            eq(reviewScreeningEscalations.reviewId, review.id),
+            eq(reviewScreeningEscalations.status, "open"),
+          ),
+        )
+        .orderBy(asc(reviewScreeningEscalations.createdAt)),
+      db
+        .select({
+          id: reviewConflictMessages.id,
+          studyId: reviewConflictMessages.studyId,
+          stage: reviewConflictMessages.stage,
+          authorId: reviewConflictMessages.authorId,
+          authorName: users.name,
+          kind: reviewConflictMessages.kind,
+          body: reviewConflictMessages.body,
+          proposedResolution: reviewConflictMessages.proposedResolution,
+          proposedCriterionId: reviewConflictMessages.proposedCriterionId,
+          createdAt: reviewConflictMessages.createdAt,
+        })
+        .from(reviewConflictMessages)
+        .innerJoin(users, eq(reviewConflictMessages.authorId, users.id))
+        .where(and(eq(reviewConflictMessages.tenantId, ctx.tenant.id), eq(reviewConflictMessages.reviewId, review.id)))
+        .orderBy(asc(reviewConflictMessages.createdAt)),
+      db
+        .select({ key: reviewWorkspaceState.key, value: reviewWorkspaceState.value })
+        .from(reviewWorkspaceState)
+        .where(
+          and(
+            eq(reviewWorkspaceState.tenantId, ctx.tenant.id),
+            eq(reviewWorkspaceState.userId, ctx.user.id),
+            eq(reviewWorkspaceState.reviewId, review.id),
+            like(reviewWorkspaceState.key, "screen_note:%"),
+          ),
+        ),
       review.projectId
         ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
         : Promise.resolve([]),
@@ -241,6 +320,68 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
       s.fullTextStatus !== "not_retrieved" &&
       !conflictStudyIds.has(s.id),
   );
+  const personalNoteByStudy = new Map<string, string>();
+  for (const row of myPersonalNoteRows) {
+    const studyId = row.key.slice("screen_note:".length);
+    try {
+      const val = JSON.parse(row.value) as { note?: unknown } | null;
+      if (val && typeof val.note === "string") personalNoteByStudy.set(studyId, val.note);
+    } catch {
+      // ignore malformed note JSON
+    }
+  }
+
+  const myChecksByStudy = new Map<string, CriterionCheckMap>();
+  const checksByStudyReviewer = new Map<string, { criterionCode: string; status: string; evidenceLocation: string | null }[]>();
+  for (const ck of criterionChecks) {
+    if (ck.reviewerId === ctx.user.id) {
+      const m = myChecksByStudy.get(ck.studyId) ?? {};
+      m[ck.criterionId] = {
+        status: ck.status,
+        evidenceLocation: ck.evidenceLocation,
+        note: ck.note,
+      };
+      myChecksByStudy.set(ck.studyId, m);
+    }
+    const key = `${ck.studyId}::${ck.reviewerId}`;
+    const list = checksByStudyReviewer.get(key) ?? [];
+    list.push({
+      criterionCode: criteriaById.get(ck.criterionId)?.code ?? "EC",
+      status: ck.status,
+      evidenceLocation: ck.evidenceLocation,
+    });
+    checksByStudyReviewer.set(key, list);
+  }
+
+  const messagesByStudyStage = new Map<string, ConflictMessageView[]>();
+  for (const msg of conflictMessages) {
+    const key = `${msg.studyId}::${msg.stage}`;
+    const list = messagesByStudyStage.get(key) ?? [];
+    list.push({
+      id: msg.id,
+      authorId: msg.authorId,
+      authorName: msg.authorName,
+      kind: msg.kind,
+      body: msg.body,
+      proposedResolution: msg.proposedResolution,
+      proposedCriterionCode: msg.proposedCriterionId ? (criteriaById.get(msg.proposedCriterionId)?.code ?? null) : null,
+      createdAtIso: msg.createdAt.toISOString(),
+    });
+    messagesByStudyStage.set(key, list);
+  }
+
+  const formalStudiesById = new Map(formalStudies.map((s) => [s.id, s]));
+  const deferredStudies = formalStudies.filter((s) => {
+    if (s.finalDecision !== "pending") return false;
+    const sv = votesByStudyStage(s.id, s.screeningStage);
+    return sv.some((v) => v.reviewerId === ctx.user.id && v.vote === "maybe");
+  });
+  const totalConflictsAndEscalations = conflictStudies.length + escalations.length;
+  const openEscalationCountByStudy = new Map<string, number>();
+  for (const e of escalations) {
+    openEscalationCountByStudy.set(e.studyId, (openEscalationCountByStudy.get(e.studyId) ?? 0) + 1);
+  }
+
   const decidedList = formalStudies.filter(
     (s) => s.finalDecision !== "pending" || (s.screeningStage === "full_text" && s.fullTextStatus === "not_retrieved"),
   );
@@ -285,11 +426,16 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                 label: `Full-text (${ftQueue.length})`,
                 active: activeView === "ft",
               },
-              ...(isDualBlind
+              {
+                href: `${ctx.basePath}/reviews/${review.id}/screening?view=deferred`,
+                label: `Deferred (${deferredStudies.length})`,
+                active: activeView === "deferred",
+              },
+              ...(isDualBlind || escalations.length > 0
                 ? [
                     {
                       href: `${ctx.basePath}/reviews/${review.id}/screening?view=conflicts`,
-                      label: `Conflicts (${conflictStudies.length})`,
+                      label: `Conflicts (${totalConflictsAndEscalations})`,
                       active: activeView === "conflicts",
                     },
                   ]
@@ -412,10 +558,21 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                 doi: study.doi,
                 abstract: study.abstract,
                 fullTextStatus: study.fullTextStatus,
+                retrievalNote: study.retrievalNote,
                 pdfFileName: study.pdfFileName,
                 assignedToMe: study.assignedReviewerId === ctx.user.id,
                 rqIds: isDualBlind && !myVote ? [] : study.rqIds,
-                myVote: myVote ? { vote: myVote.vote, criterionId: myVote.criterionId, reason: myVote.reason } : null,
+                personalNote: personalNoteByStudy.get(study.id) ?? "",
+                criterionChecks: myChecksByStudy.get(study.id) ?? {},
+                openEscalationCount: openEscalationCountByStudy.get(study.id) ?? 0,
+                myVote: myVote
+                  ? {
+                      vote: myVote.vote,
+                      criterionId: myVote.criterionId,
+                      reason: myVote.reason,
+                      evidenceLocation: myVote.evidenceLocation,
+                    }
+                  : null,
                 dualBlindStatus: evalState.status,
                 visibleVotes: showOtherVotes
                   ? stageVotes.map((v) => ({ id: v.id, reviewerName: v.reviewerName, vote: v.vote }))
@@ -434,6 +591,9 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                 canManage={canManage}
                 eligibility={eligibility}
                 items={queueItems}
+                allCriteria={criteria
+                  .filter((c) => c.applicability !== (stage === "title_abstract" ? "Full text" : "Title and abstract"))
+                  .map((c) => ({ id: c.id, code: c.code, description: c.description, kind: c.kind }))}
                 exclusionCriteria={exclusionCriteria.filter(
                   (c) => c.applicability !== (stage === "title_abstract" ? "Full text" : "Title and abstract"),
                 )}
@@ -443,95 +603,102 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
             );
           })()}
 
-        {/* ---------- Conflicts Tab (dual-blind) ---------- */}
-        {activeView === "conflicts" && isDualBlind && (
-          <div className="space-y-4">
-            {conflictStudies.length === 0 ? (
-              <EmptyState>No screening conflicts right now.</EmptyState>
+        {/* ---------- Deferred Queue (Decide later) ---------- */}
+        {activeView === "deferred" && (
+          <Card className="space-y-3">
+            <div>
+              <h2 className="font-semibold text-slate-900">Deferred studies ({deferredStudies.length})</h2>
+              <p className="text-xs text-slate-500">
+                Papers you marked “Decide later” remain pending until you submit a final include or exclude decision.
+              </p>
+            </div>
+            {deferredStudies.length === 0 ? (
+              <EmptyState>No deferred papers in your queue right now.</EmptyState>
             ) : (
-              conflictStudies.map(({ study, stage, stageVotes, reasonConflict }) => {
-                const canSeeVotes = canManage || stageVotes.some((v) => v.reviewerId === ctx.user.id);
-                return (
-                  <Card key={study.id} className="border-amber-200">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
-                        {study.paperCode}
+              <ul className="divide-y divide-slate-100 text-sm">
+                {deferredStudies.map((s) => (
+                  <li key={s.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                    <div className="min-w-0 flex-1">
+                      <code className="mr-2 rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700">
+                        {s.paperCode}
                       </code>
-                      <h2 className="font-semibold text-slate-900">{study.title}</h2>
-                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800">
-                        {stage === "title_abstract" ? "Title & Abstract" : "Full-text"}{" "}
-                        {reasonConflict ? "exclusion reason conflict" : "conflict"}
+                      <span className="font-medium text-slate-900">{s.title}</span>
+                      <span className="ml-2 text-xs text-slate-500">
+                        {s.screeningStage === "title_abstract" ? "Title & Abstract" : "Full-text"}
                       </span>
                     </div>
-                    <p className="mt-1 text-xs text-slate-600">
-                      {[study.authors, study.venue, study.year].filter(Boolean).join(" · ")}
-                      {study.doi && (
-                        <>
-                          {" · "}
-                          <a
-                            href={`https://doi.org/${normalizeDoi(study.doi) ?? study.doi}`}
-                            target="_blank"
-                            rel="noopener noreferrer nofollow"
-                            className="text-indigo-600 hover:underline"
-                          >
-                            doi:{normalizeDoi(study.doi) ?? study.doi}
-                          </a>
-                        </>
-                      )}
-                    </p>
-                    {study.abstract && (
-                      <p className="mt-2 rounded bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-700">
-                        {study.abstract}
-                      </p>
-                    )}
-                    {study.pdfFileName && (
-                      <StudyPdfPreviewToggle
-                        tenantSlug={ctx.tenant.slug}
-                        reviewId={review.id}
-                        studyId={study.id}
-                        paperCode={study.paperCode}
-                        pdfFileName={study.pdfFileName}
-                      />
-                    )}
-                    {canSeeVotes ? (
-                      <ul className="mt-2 space-y-1 text-xs text-slate-700">
-                        {stageVotes.map((v) => (
-                          <li key={v.id}>
-                            <strong>{v.reviewerName}</strong>: <span className="capitalize">{v.vote}</span>
-                            {v.criterionId && criteriaById.has(v.criterionId) && (
-                              <> ({criteriaById.get(v.criterionId)!.code})</>
-                            )}
-                            {v.reason && <> — {v.reason}</>}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <p className="mt-2 text-xs italic text-slate-500">
-                        Individual reviewer votes are hidden (dual-blind) — only voting reviewers and managers can
-                        inspect them.
-                      </p>
-                    )}
-                    {canManage ? (
-                      <ConflictResolveForm
-                        tenantSlug={ctx.tenant.slug}
-                        reviewId={review.id}
-                        studyId={study.id}
-                        stage={stage}
-                        exclusionCriteria={exclusionCriteria.filter(
-                          (c) => c.applicability !== (stage === "title_abstract" ? "Full text" : "Title and abstract"),
-                        )}
-                        researchQuestions={rqs}
-                      />
-                    ) : (
-                      <p className="mt-2 text-xs text-slate-500">
-                        Waiting for supervisor/admin to resolve this conflict.
-                      </p>
-                    )}
-                  </Card>
-                );
-              })
+                    <Link
+                      href={`${ctx.basePath}/reviews/${review.id}/screening?view=${s.screeningStage === "title_abstract" ? "ta" : "ft"}&mode=focus&paper=${s.id}`}
+                      className="rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+                    >
+                      Resume decision →
+                    </Link>
+                  </li>
+                ))}
+              </ul>
             )}
-          </div>
+          </Card>
+        )}
+
+        {/* ---------- Conflicts & Escalations Tab ---------- */}
+        {activeView === "conflicts" && (isDualBlind || escalations.length > 0) && (
+          <ConflictWorkbench
+            tenantSlug={ctx.tenant.slug}
+            basePath={ctx.basePath}
+            reviewId={review.id}
+            currentUserId={ctx.user.id}
+            canManage={canManage}
+            exclusionCriteria={exclusionCriteria.map((c) => ({ id: c.id, code: c.code, description: c.description }))}
+            researchQuestions={rqs}
+            conflicts={conflictStudies.map(({ study, stage, stageVotes, reasonConflict }): ConflictStudyCard => {
+              const canSeeVotes = canManage || stageVotes.some((v) => v.reviewerId === ctx.user.id);
+              return {
+                studyId: study.id,
+                paperCode: study.paperCode,
+                title: study.title,
+                authors: study.authors,
+                venue: study.venue,
+                year: study.year,
+                doi: study.doi,
+                abstract: study.abstract,
+                pdfFileName: study.pdfFileName,
+                stage,
+                kind: reasonConflict ? "reason_conflict" : "decision_conflict",
+                adjudicationRequested: Boolean(study.adjudicationRequestedAt),
+                canSeeVotes,
+                stageVotes: canSeeVotes
+                  ? stageVotes.map((v) => ({
+                      id: v.id,
+                      reviewerId: v.reviewerId,
+                      reviewerName: v.reviewerName,
+                      vote: v.vote,
+                      criterionCode: v.criterionId ? (criteriaById.get(v.criterionId)?.code ?? null) : null,
+                      criterionDescription: v.criterionId ? (criteriaById.get(v.criterionId)?.description ?? null) : null,
+                      reason: v.reason,
+                      evidenceLocation: v.evidenceLocation,
+                      criterionChecks: checksByStudyReviewer.get(`${study.id}::${v.reviewerId}`) ?? [],
+                    }))
+                  : [],
+                messages: canSeeVotes ? (messagesByStudyStage.get(`${study.id}::${stage}`) ?? []) : [],
+              };
+            })}
+            escalations={escalations.map((e): EscalationCard => {
+              const st = formalStudiesById.get(e.studyId);
+              return {
+                id: e.id,
+                studyId: e.studyId,
+                paperCode: st?.paperCode ?? "—",
+                title: st?.title ?? "Study",
+                stage: e.stage,
+                kind: e.kind,
+                summary: e.summary,
+                evidenceLocation: e.evidenceLocation,
+                reporterName: e.reporterName,
+                createdAtIso: e.createdAt.toISOString(),
+                messages: [],
+              };
+            })}
+          />
         )}
 
         {/* ---------- Decided List ---------- */}
@@ -615,6 +782,32 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                 </div>
               </div>
               <PrismaDiagram counts={prismaCounts} />
+              <div className="mt-3 flex flex-wrap gap-2 text-xs print:hidden">
+                <Link
+                  href={`${ctx.basePath}/reviews/${review.id}/searches?pool=formal`}
+                  className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-700 hover:bg-slate-100"
+                >
+                  Records screened: <strong>{prismaCounts.dbRecordsScreened}</strong> →
+                </Link>
+                <Link
+                  href={`${ctx.basePath}/reviews/${review.id}/screening?view=decided`}
+                  className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-700 hover:bg-slate-100"
+                >
+                  Not retrieved: <strong>{prismaCounts.dbReportsNotRetrieved + prismaCounts.otherReportsNotRetrieved}</strong> →
+                </Link>
+                <Link
+                  href={`${ctx.basePath}/reviews/${review.id}/screening?view=decided`}
+                  className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-700 hover:bg-slate-100"
+                >
+                  Excluded (FT): <strong>{prismaCounts.dbExcludedFT + prismaCounts.otherExcludedFT}</strong> →
+                </Link>
+                <Link
+                  href={`${ctx.basePath}/reviews/${review.id}/studies?pool=included`}
+                  className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-emerald-800 hover:bg-emerald-100"
+                >
+                  Included studies: <strong>{prismaCounts.totalIncluded}</strong> ({prismaCounts.dbIncluded + prismaCounts.otherIncluded} reports) →
+                </Link>
+              </div>
             </Card>
 
             {features.prismaChecklist ? (

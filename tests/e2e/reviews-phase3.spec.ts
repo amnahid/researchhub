@@ -28,8 +28,13 @@ test.describe("Systematic literature reviews (Phase 3)", () => {
     await lockTestProtocol(reviewId);
     await enableTestReviewFeatures(reviewId, { advancedExtraction: true, landscapeGaps: true });
 
-    // Import 2 studies
+    // Import 2 studies (log a formal search run first per Release 5 traceability)
     await page.goto(tPath(`/reviews/${reviewId}/searches`));
+    await page.locator("#search-db").fill("Scopus");
+    await page.locator("#search-query").fill("embedded VIO");
+    await page.locator("#search-retrieved").fill("2");
+    await page.getByRole("button", { name: "Log search" }).click();
+    await expect(page.getByText("Logged Scopus search")).toBeVisible();
     const ris = [
       "TY  - JOUR",
       "TI  - Alpha Embedded VIO",

@@ -8,8 +8,17 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { and, asc, desc, eq, notInArray } from "drizzle-orm";
 import { db } from "@/db";
-import { libraryReferences, projects, reviewSearches, reviewStudies, users } from "@/db/schema";
+import {
+  libraryReferences,
+  projects,
+  reviewImportBatches,
+  reviewSearches,
+  reviewStudySources,
+  reviewStudies,
+  users,
+} from "@/db/schema";
 import { fullDateTime } from "@/lib/dates";
+import { parsePlannedDatabases } from "@/lib/dedup";
 import { DISCOVERY_METHOD_LABELS } from "@/lib/prisma";
 import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
@@ -28,6 +37,7 @@ import {
   removeStudy,
   updateStudyCategories,
 } from "./actions";
+import { DraftImportQueueCard, type DraftBatchItem, type SearchRunOption } from "./draft-import-queue";
 import { AddFromLibraryForm, BatchImportCard, OpenAlexDiscoveryPanel, SearchLogSection } from "./searches-workbench";
 
 export const metadata = { title: "Searches & Import" };
@@ -43,10 +53,13 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
   const features = resolveReviewFeatures(review.enabledFeatures);
   const searchParams = await props.searchParams;
   const poolFilter = textParam(searchParams.pool);
+  const sectionParam = textParam(searchParams.section);
+  const activeSection = ["all", "plan", "builder", "history", "imports"].includes(sectionParam) ? sectionParam : "all";
 
-  const [searches, studies, [linkedProject], [approver], [locker]] = await Promise.all([
+  const [searches, studies, importBatches, studySources, [linkedProject], [approver], [locker]] = await Promise.all([
     db
       .select({
+        runNumber: reviewSearches.runNumber,
         automationRemoved: reviewSearches.automationRemoved,
         otherRemoved: reviewSearches.otherRemoved,
         sourceType: reviewSearches.sourceType,
@@ -95,6 +108,22 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
       .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
       .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)))
       .orderBy(asc(reviewStudies.paperCode)),
+    db
+      .select()
+      .from(reviewImportBatches)
+      .where(and(eq(reviewImportBatches.tenantId, ctx.tenant.id), eq(reviewImportBatches.reviewId, review.id)))
+      .orderBy(desc(reviewImportBatches.createdAt)),
+    db
+      .select({
+        id: reviewStudySources.id,
+        studyId: reviewStudySources.studyId,
+        searchId: reviewStudySources.searchId,
+        sourceLabel: reviewStudySources.sourceLabel,
+        matchKind: reviewStudySources.matchKind,
+        discoveryMethod: reviewStudySources.discoveryMethod,
+      })
+      .from(reviewStudySources)
+      .where(and(eq(reviewStudySources.tenantId, ctx.tenant.id), eq(reviewStudySources.reviewId, review.id))),
     review.projectId
       ? db.select({ id: projects.id, title: projects.title }).from(projects).where(eq(projects.id, review.projectId))
       : Promise.resolve([]),
@@ -128,6 +157,112 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
   const totalDuplicates = formalSearches.reduce((sum, s) => sum + s.duplicatesRemoved, 0);
   const formalStudiesCount = studies.filter((s) => s.pool === "formal").length;
   const exploratoryCount = studies.length - formalStudiesCount;
+
+  const sourcesByStudy = new Map<string, typeof studySources>();
+  const importedBySearch = new Map<string, number>();
+  for (const src of studySources) {
+    const list = sourcesByStudy.get(src.studyId) ?? [];
+    list.push(src);
+    sourcesByStudy.set(src.studyId, list);
+    if (src.searchId) {
+      importedBySearch.set(src.searchId, (importedBySearch.get(src.searchId) ?? 0) + 1);
+    }
+  }
+
+  const draftBatches: DraftBatchItem[] = importBatches
+    .filter((b) => b.status === "draft")
+    .map((b) => ({
+      id: b.id,
+      searchId: b.searchId,
+      format: b.format,
+      fileName: b.fileName,
+      pool: b.pool,
+      discoveryMethod: b.discoveryMethod,
+      status: b.status,
+      records: b.records,
+      totalCount: b.totalCount,
+      releasedNewCount: b.releasedNewCount,
+      releasedLinkedCount: b.releasedLinkedCount,
+      releasedPromotedCount: b.releasedPromotedCount,
+      createdAtIso: b.createdAt.toISOString(),
+    }));
+  const releasedBatches: DraftBatchItem[] = importBatches
+    .filter((b) => b.status === "released")
+    .slice(0, 10)
+    .map((b) => ({
+      id: b.id,
+      searchId: b.searchId,
+      format: b.format,
+      fileName: b.fileName,
+      pool: b.pool,
+      discoveryMethod: b.discoveryMethod,
+      status: b.status,
+      records: b.records,
+      totalCount: b.totalCount,
+      releasedNewCount: b.releasedNewCount,
+      releasedLinkedCount: b.releasedLinkedCount,
+      releasedPromotedCount: b.releasedPromotedCount,
+      createdAtIso: b.createdAt.toISOString(),
+    }));
+
+  const searchOptions: SearchRunOption[] = searches.map((s) => ({
+    id: s.id,
+    databaseName: s.databaseName,
+    phase: s.phase,
+    runNumber: s.runNumber,
+    searchedDate: s.searchedAt.toISOString().slice(0, 10),
+  }));
+
+  // Build Search Plan table combining planned databases from protocol with logged formal runs.
+  const plannedDbNames = parsePlannedDatabases(review.plannedDatabases);
+  const planDbMap = new Map<
+    string,
+    {
+      name: string;
+      planned: boolean;
+      runs: number;
+      retrieved: number;
+      imported: number;
+      duplicates: number;
+      status: "completed" | "in_progress" | "not_started";
+    }
+  >();
+  for (const name of plannedDbNames) {
+    planDbMap.set(name.toLowerCase(), {
+      name,
+      planned: true,
+      runs: 0,
+      retrieved: 0,
+      imported: 0,
+      duplicates: 0,
+      status: "not_started",
+    });
+  }
+  for (const s of formalSearches) {
+    const key = s.databaseName.toLowerCase();
+    const row = planDbMap.get(key) ?? {
+      name: s.databaseName,
+      planned: false,
+      runs: 0,
+      retrieved: 0,
+      imported: 0,
+      duplicates: 0,
+      status: "not_started" as const,
+    };
+    row.runs += 1;
+    row.retrieved += s.recordsRetrieved;
+    row.duplicates += s.duplicatesRemoved;
+    row.imported += importedBySearch.get(s.id) ?? 0;
+    row.status = row.imported > 0 || (row.retrieved === 0 && row.runs > 0) ? "completed" : "in_progress";
+    planDbMap.set(key, row);
+  }
+  const searchPlanRows = [...planDbMap.values()];
+  const plannedCompletedCount = searchPlanRows.filter((r) => r.planned && r.status === "completed").length;
+
+  const showPlan = activeSection === "all" || activeSection === "plan";
+  const showBuilder = activeSection === "all" || activeSection === "builder";
+  const showHistory = activeSection === "all" || activeSection === "history";
+  const showImports = activeSection === "all" || activeSection === "imports";
 
   const query = textParam(searchParams.query).trim();
   const filteredStudies = studies.filter((s) => {
@@ -173,6 +308,38 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
           </div>
         )}
 
+        {/* ---------- Sub-navigation tabs ---------- */}
+        <FilterLinks
+          label="Search workspace sections"
+          items={[
+            {
+              href: `${ctx.basePath}/reviews/${review.id}/searches`,
+              label: "All",
+              active: activeSection === "all",
+            },
+            {
+              href: `${ctx.basePath}/reviews/${review.id}/searches?section=plan`,
+              label: `Search plan (${searchPlanRows.length})`,
+              active: activeSection === "plan",
+            },
+            {
+              href: `${ctx.basePath}/reviews/${review.id}/searches?section=builder`,
+              label: "Query builder",
+              active: activeSection === "builder",
+            },
+            {
+              href: `${ctx.basePath}/reviews/${review.id}/searches?section=history`,
+              label: `Search history (${searches.length})`,
+              active: activeSection === "history",
+            },
+            {
+              href: `${ctx.basePath}/reviews/${review.id}/searches?section=imports`,
+              label: `Imports & drafts (${draftBatches.length})`,
+              active: activeSection === "imports",
+            },
+          ]}
+        />
+
         {/* ---------- Summary metrics ---------- */}
         <div className="grid gap-4 sm:grid-cols-4">
           <Card>
@@ -196,8 +363,78 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
           </Card>
         </div>
 
+        {/* ---------- Search plan ---------- */}
+        {showPlan && searchPlanRows.length > 0 && (
+          <Card>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-semibold text-slate-900">Search plan</h2>
+                <p className="text-xs text-slate-500">
+                  {plannedDbNames.length > 0
+                    ? `${plannedCompletedCount} of ${plannedDbNames.length} planned databases searched`
+                    : "Derived from logged formal search runs"}
+                </p>
+              </div>
+              <Link
+                href={`${ctx.basePath}/reviews/${review.id}/protocol`}
+                className="text-xs font-medium text-indigo-700 hover:underline"
+              >
+                Edit planned databases →
+              </Link>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="py-2 pr-3 font-medium">Database</th>
+                    <th className="py-2 pr-3 font-medium">Status</th>
+                    <th className="py-2 pr-3 font-medium">Runs</th>
+                    <th className="py-2 pr-3 font-medium">Retrieved</th>
+                    <th className="py-2 pr-3 font-medium">Source links</th>
+                    <th className="py-2 font-medium">Duplicates</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {searchPlanRows.map((row) => (
+                    <tr key={row.name}>
+                      <td className="py-2 pr-3 font-medium text-slate-900">
+                        {row.name}
+                        {!row.planned && (
+                          <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-normal text-slate-600">
+                            Extra
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <span
+                          className={cn(
+                            "rounded-full px-2 py-0.5 font-medium",
+                            row.status === "completed" && "bg-emerald-50 text-emerald-800",
+                            row.status === "in_progress" && "bg-amber-50 text-amber-800",
+                            row.status === "not_started" && "bg-slate-100 text-slate-600",
+                          )}
+                        >
+                          {row.status === "completed"
+                            ? "Completed"
+                            : row.status === "in_progress"
+                              ? "In progress"
+                              : "Not started"}
+                        </span>
+                      </td>
+                      <td className="py-2 pr-3 text-slate-700">{row.runs}</td>
+                      <td className="py-2 pr-3 text-slate-700">{row.retrieved}</td>
+                      <td className="py-2 pr-3 text-slate-700">{row.imported}</td>
+                      <td className="py-2 text-slate-700">{row.duplicates}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        )}
+
         {/* ---------- Boolean query builder + log search ---------- */}
-        {canContribute && (
+        {canContribute && showBuilder && (
           <SearchLogSection
             tenantSlug={ctx.tenant.slug}
             reviewId={review.id}
@@ -211,6 +448,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
         )}
 
         {/* ---------- Search log history ---------- */}
+        {showHistory && (
         <Card>
           <h2 className="font-semibold text-slate-900">Search log ({searches.length})</h2>
           {searches.length === 0 ? (
@@ -225,6 +463,9 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-semibold text-slate-900">{s.databaseName}</span>
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
+                          Run #{s.runNumber}
+                        </span>
                         <span
                           className={cn(
                             "rounded-full px-2 py-0.5 text-xs font-medium",
@@ -367,19 +608,32 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
             </ul>
           )}
         </Card>
+        )}
 
         {/* ---------- Batch Import ---------- */}
-        {canContribute && (
+        {canContribute && showImports && (
           <BatchImportCard
             locked={!!review.protocolLockedAt}
             tenantSlug={ctx.tenant.slug}
             reviewId={review.id}
-            searches={searches.map((s) => ({ id: s.id, databaseName: s.databaseName, phase: s.phase }))}
+            searches={searchOptions}
+          />
+        )}
+
+        {/* ---------- Draft Import Queue ---------- */}
+        {canContribute && showImports && (
+          <DraftImportQueueCard
+            tenantSlug={ctx.tenant.slug}
+            reviewId={review.id}
+            protocolLocked={!!review.protocolLockedAt}
+            searches={searchOptions}
+            drafts={draftBatches}
+            recentReleased={releasedBatches}
           />
         )}
 
         {/* ---------- OpenAlex Citation Snowballing (Phase 5) ---------- */}
-        {canContribute && (
+        {canContribute && showImports && (
           <OpenAlexDiscoveryPanel
             locked={!!review.protocolLockedAt}
             tenantSlug={ctx.tenant.slug}
@@ -391,7 +645,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
         )}
 
         {/* ---------- Pull from Group Library ---------- */}
-        {canContribute && (
+        {canContribute && showImports && (
           <Card>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -525,6 +779,25 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
                         {DISCOVERY_METHOD_LABELS[s.discoveryMethod]}
                         {s.doi && <> · doi:{s.doi}</>}
                       </p>
+                      {(s.reportGroup || (sourcesByStudy.get(s.id)?.length ?? 0) > 0) && (
+                        <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
+                          {s.reportGroup && (
+                            <span className="rounded bg-violet-50 px-1.5 py-0.5 font-medium text-violet-700">
+                              Report group: {s.reportGroup}
+                            </span>
+                          )}
+                          {(sourcesByStudy.get(s.id) ?? []).length > 0 && (
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">
+                              {(sourcesByStudy.get(s.id) ?? []).length}{" "}
+                              {(sourcesByStudy.get(s.id) ?? []).length === 1 ? "source" : "sources"}:{" "}
+                              {(sourcesByStudy.get(s.id) ?? [])
+                                .slice(0, 3)
+                                .map((src) => src.sourceLabel || DISCOVERY_METHOD_LABELS[src.discoveryMethod])
+                                .join(", ")}
+                            </span>
+                          )}
+                        </div>
+                      )}
 
                       {canContribute && (
                         <ActionForm

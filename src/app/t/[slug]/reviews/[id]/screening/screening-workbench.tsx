@@ -18,8 +18,11 @@ import { StudyPdfPreview } from "../study-pdf-preview";
 import {
   bulkScreenStudies,
   castScreeningVote,
+  createScreeningEscalation,
   reopenStudyScreening,
   resolveScreeningConflict,
+  saveCriterionCheck,
+  savePersonalScreeningNote,
   updateFullTextStatus,
 } from "./actions";
 
@@ -57,8 +60,9 @@ function writeHighlightStorage(key: string, value: string): void {
   for (const cb of highlightListeners) cb();
 }
 
-type CriterionOption = { id: string; code: string; description: string };
+type CriterionOption = { id: string; code: string; description: string; kind?: "inclusion" | "exclusion" };
 type RqOption = { id: string; code: string; question: string };
+export type CriterionCheckMap = Record<string, { status: "met" | "not_met" | "unclear" | "not_applicable"; evidenceLocation: string | null; note: string | null }>;
 
 export type ScreeningQueueItem = {
   assignedToMe: boolean;
@@ -71,9 +75,18 @@ export type ScreeningQueueItem = {
   doi: string | null;
   abstract: string | null;
   fullTextStatus: "unknown" | "sought" | "retrieved" | "not_retrieved";
+  retrievalNote?: string | null;
   pdfFileName: string | null;
   rqIds: string[];
-  myVote: { vote: "include" | "exclude" | "maybe"; criterionId: string | null; reason: string | null } | null;
+  personalNote?: string;
+  criterionChecks?: CriterionCheckMap;
+  openEscalationCount?: number;
+  myVote: {
+    vote: "include" | "exclude" | "maybe";
+    criterionId: string | null;
+    reason: string | null;
+    evidenceLocation?: string | null;
+  } | null;
   dualBlindStatus: "awaiting_votes" | "awaiting_second" | "agreed_include" | "agreed_exclude" | "conflict";
   /** Server-sanitized: empty array whenever peer votes must stay blinded. */
   visibleVotes: { id: string; reviewerName: string; vote: "include" | "exclude" | "maybe" }[];
@@ -184,12 +197,194 @@ export function StudyPdfPreviewToggle({
   );
 }
 
+function PersonalNotePanel({
+  tenantSlug,
+  reviewId,
+  studyId,
+  initialNote,
+}: {
+  tenantSlug: string;
+  reviewId: string;
+  studyId: string;
+  initialNote: string;
+}) {
+  const toast = useToast();
+  const [note, setNote] = useState(initialNote);
+  const [state, formAction, pending] = useActionState(
+    async (prev: Parameters<typeof savePersonalScreeningNote>[0], fd: FormData) => {
+      const res = await savePersonalScreeningNote(prev, fd);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) toast.success(res.success);
+      return res;
+    },
+    undefined,
+  );
+  return (
+    <details className="mt-2 rounded-md border border-slate-200 bg-surface px-3 py-2 text-xs">
+      <summary className="cursor-pointer font-medium text-slate-700">
+        Personal screening note <span className="font-normal text-slate-500">(private — only visible to you)</span>
+      </summary>
+      <form action={formAction} className="mt-2 space-y-2">
+        <input type="hidden" name="tenantSlug" value={tenantSlug} />
+        <input type="hidden" name="reviewId" value={reviewId} />
+        <input type="hidden" name="studyId" value={studyId} />
+        <textarea
+          name="note"
+          rows={2}
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="Private reading note (never shared with teammates or exports)…"
+          aria-label="Personal screening note"
+          className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+        />
+        <div className="flex items-center gap-2">
+          <Button type="submit" variant="secondary" disabled={pending} className="px-2.5 py-1 text-xs">
+            {pending ? "Saving…" : "Save private note"}
+          </Button>
+          {state?.message && <FormMessage error={state.message} />}
+        </div>
+      </form>
+    </details>
+  );
+}
+
+function CriterionCheckRow({
+  tenantSlug,
+  reviewId,
+  studyId,
+  criterion,
+  existing,
+}: {
+  tenantSlug: string;
+  reviewId: string;
+  studyId: string;
+  criterion: CriterionOption;
+  existing?: { status: "met" | "not_met" | "unclear" | "not_applicable"; evidenceLocation: string | null; note: string | null };
+}) {
+  const toast = useToast();
+  const [status, setStatus] = useState(existing?.status ?? "");
+  const [state, formAction, pending] = useActionState(
+    async (prev: Parameters<typeof saveCriterionCheck>[0], fd: FormData) => {
+      const res = await saveCriterionCheck(prev, fd);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) toast.success(res.success);
+      return res;
+    },
+    undefined,
+  );
+  return (
+    <form action={formAction} className="grid gap-2 border-t border-slate-100 py-2 text-xs sm:grid-cols-[1fr_auto_1fr_auto]">
+      <input type="hidden" name="tenantSlug" value={tenantSlug} />
+      <input type="hidden" name="reviewId" value={reviewId} />
+      <input type="hidden" name="studyId" value={studyId} />
+      <input type="hidden" name="criterionId" value={criterion.id} />
+      <div className="min-w-0">
+        <span className="font-semibold text-slate-900">{criterion.code}</span>{" "}
+        <span className="text-slate-600">{criterion.description}</span>
+      </div>
+      <select
+        name="status"
+        value={status}
+        required
+        aria-label={`Assessment for ${criterion.code}`}
+        onChange={(e) => setStatus(e.target.value)}
+        className="rounded border border-slate-300 bg-surface px-2 py-1 text-slate-900"
+      >
+        <option value="">Unassessed</option>
+        <option value="met">Met</option>
+        <option value="not_met">Not met</option>
+        <option value="unclear">Unclear</option>
+        <option value="not_applicable">N/A</option>
+      </select>
+      <input
+        type="text"
+        name="evidenceLocation"
+        defaultValue={existing?.evidenceLocation ?? ""}
+        placeholder="Page / section / table"
+        aria-label={`Evidence location for ${criterion.code}`}
+        className="rounded border border-slate-300 bg-surface px-2 py-1 text-slate-900"
+      />
+      <Button type="submit" variant="secondary" disabled={pending || !status} className="px-2 py-1 text-xs">
+        Save
+      </Button>
+      {state?.message && <div className="sm:col-span-4"><FormMessage error={state.message} /></div>}
+    </form>
+  );
+}
+
+function EscalateIssuePanel({
+  tenantSlug,
+  reviewId,
+  studyId,
+  stage,
+}: {
+  tenantSlug: string;
+  reviewId: string;
+  studyId: string;
+  stage: "title_abstract" | "full_text";
+}) {
+  const toast = useToast();
+  const [state, formAction, pending] = useActionState(
+    async (prev: Parameters<typeof createScreeningEscalation>[0], fd: FormData) => {
+      const res = await createScreeningEscalation(prev, fd);
+      if (res?.message) toast.error(res.message);
+      else if (res?.success) toast.success(res.success);
+      return res;
+    },
+    undefined,
+  );
+  return (
+    <details className="mt-2 rounded-md border border-indigo-200 bg-indigo-50/40 px-3 py-2 text-xs">
+      <summary className="cursor-pointer font-medium text-indigo-800">
+        Flag / escalate issue <span className="font-normal text-indigo-700">(keeps study pending without excluding)</span>
+      </summary>
+      <form action={formAction} className="mt-2 space-y-2">
+        <input type="hidden" name="tenantSlug" value={tenantSlug} />
+        <input type="hidden" name="reviewId" value={reviewId} />
+        <input type="hidden" name="studyId" value={studyId} />
+        <input type="hidden" name="stage" value={stage} />
+        <FormMessage error={state?.message} />
+        <div className="grid gap-2 sm:grid-cols-2">
+          <select
+            name="kind"
+            aria-label="Escalation type"
+            defaultValue="protocol_escalation"
+            className="rounded border border-slate-300 bg-surface px-2 py-1.5 text-slate-900"
+          >
+            <option value="protocol_escalation">No predefined EC fits (protocol escalation)</option>
+            <option value="insufficient_information">Insufficient information</option>
+            <option value="retrieval_issue">Full-text retrieval issue</option>
+          </select>
+          <input
+            type="text"
+            name="evidenceLocation"
+            placeholder="Optional page / section"
+            className="rounded border border-slate-300 bg-surface px-2 py-1.5 text-slate-900"
+          />
+        </div>
+        <textarea
+          name="summary"
+          required
+          rows={2}
+          placeholder="Explain why this paper needs clarification or a protocol amendment…"
+          aria-label="Escalation summary"
+          className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-slate-900"
+        />
+        <Button type="submit" variant="secondary" disabled={pending} className="px-3 py-1 text-xs">
+          {pending ? "Escalating…" : "Send to review queue"}
+        </Button>
+      </form>
+    </details>
+  );
+}
+
 export function ScreeningVoteForm({
   tenantSlug,
   reviewId,
   studyId,
   paperCode,
   stage,
+  isDualBlind = false,
   exclusionCriteria,
   researchQuestions,
   existingVote,
@@ -204,9 +399,15 @@ export function ScreeningVoteForm({
   studyId: string;
   paperCode: string;
   stage: "title_abstract" | "full_text";
+  isDualBlind?: boolean;
   exclusionCriteria: CriterionOption[];
   researchQuestions: RqOption[];
-  existingVote: { vote: "include" | "exclude" | "maybe"; criterionId: string | null; reason: string | null } | null;
+  existingVote: {
+    vote: "include" | "exclude" | "maybe";
+    criterionId: string | null;
+    reason: string | null;
+    evidenceLocation?: string | null;
+  } | null;
   existingRqIds: string[];
   formRef?: React.RefObject<HTMLFormElement | null>;
   showShortcuts?: boolean;
@@ -228,6 +429,7 @@ export function ScreeningVoteForm({
             vote: formData.get("vote"),
             criterionId: formData.get("criterionId") || null,
             reason: String(formData.get("reason") ?? "").trim() || null,
+            evidenceLocation: String(formData.get("evidenceLocation") ?? "").trim() || null,
           }),
         );
         if (res.nextId) onRecorded?.(res.nextId);
@@ -278,11 +480,13 @@ export function ScreeningVoteForm({
       )}
 
       <div hidden={stage === "title_abstract" && !showExcludeFields}>
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-3 sm:grid-cols-3">
           <SelectField
             id={`vote-ec-${studyId}-${stage}`}
             label={
-              stage === "full_text" ? "Exclusion criterion (required to exclude)" : "Exclusion criterion (optional)"
+              stage === "full_text"
+                ? "Exclusion criterion (required — predefined EC only)"
+                : "Exclusion criterion (optional)"
             }
             name="criterionId"
             placeholder="None selected"
@@ -298,7 +502,20 @@ export function ScreeningVoteForm({
               type="text"
               name="reason"
               defaultValue={existingVote?.reason ?? ""}
-              placeholder={stage === "full_text" ? "Required if no EC selected" : "Optional rationale"}
+              placeholder={stage === "full_text" ? "Optional supporting rationale" : "Optional rationale"}
+              className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs"
+            />
+          </div>
+          <div>
+            <label htmlFor={`vote-loc-${studyId}-${stage}`} className="block text-sm font-medium text-slate-700">
+              Evidence location
+            </label>
+            <input
+              id={`vote-loc-${studyId}-${stage}`}
+              type="text"
+              name="evidenceLocation"
+              defaultValue={existingVote?.evidenceLocation ?? ""}
+              placeholder="e.g. p. 4, Section 3.2"
               className="mt-1 block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs"
             />
           </div>
@@ -314,7 +531,7 @@ export function ScreeningVoteForm({
           disabled={pending}
           className="bg-emerald-600 px-3 py-1.5 text-xs hover:bg-emerald-700"
         >
-          {stage === "full_text" ? "Include" : "Include → Full-text"}
+          {stage === "full_text" ? "Include" : "Send to full text"}
           {showShortcuts && <kbd className="ml-1.5 rounded bg-emerald-800/40 px-1 text-[10px]">I</kbd>}
         </Button>
         <Button
@@ -326,7 +543,7 @@ export function ScreeningVoteForm({
           disabled={pending}
           className="px-3 py-1.5 text-xs"
         >
-          Maybe
+          Decide later
           {showShortcuts && <kbd className="ml-1.5 rounded bg-slate-200 px-1 text-[10px] text-slate-600">M</kbd>}
         </Button>
         <Button
@@ -341,6 +558,11 @@ export function ScreeningVoteForm({
           Exclude
           {showShortcuts && <kbd className="ml-1.5 rounded bg-rose-800/40 px-1 text-[10px]">E</kbd>}
         </Button>
+        {isDualBlind && (
+          <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+            Independent vote (blinded)
+          </span>
+        )}
         {stage === "title_abstract" && (
           <button
             type="button"
@@ -371,6 +593,7 @@ export function ScreeningQueueWorkbench({
   canManage,
   items,
   exclusionCriteria,
+  allCriteria = [],
   researchQuestions,
   suggestedIncludeTerms,
 }: {
@@ -383,6 +606,7 @@ export function ScreeningQueueWorkbench({
   canManage: boolean;
   items: ScreeningQueueItem[];
   exclusionCriteria: CriterionOption[];
+  allCriteria?: CriterionOption[];
   researchQuestions: RqOption[];
   eligibility: React.ReactNode;
   suggestedIncludeTerms: string[];
@@ -404,9 +628,9 @@ export function ScreeningQueueWorkbench({
   const [viewMode, setViewMode] = useState<"list" | "focus" | "pilot">(
     params.get("mode") === "list"
       ? "list"
-      : params.get("mode") === "focus" || stage === "title_abstract"
+      : params.get("mode") === "focus"
         ? "focus"
-        : "list",
+        : "focus",
   );
   const [pilot, setPilot] = useState<Record<string, string>>({});
   const [cursor, setCursor] = useState<{ id?: string; index: number }>({
@@ -556,10 +780,9 @@ export function ScreeningQueueWorkbench({
         const voteVal = key === "i" ? "include" : key === "m" ? "maybe" : "exclude";
         if (voteVal === "exclude" && stage === "full_text") {
           const ecSelect = form.querySelector<HTMLSelectElement>("select[name='criterionId']");
-          const reasonInput = form.querySelector<HTMLInputElement>("input[name='reason']");
-          if (!ecSelect?.value && !reasonInput?.value.trim()) {
+          if (!ecSelect?.value) {
             ecSelect?.focus();
-            toast.error("Select an exclusion criterion (EC) or write a reason before pressing E to exclude.");
+            toast.error("Select a predefined exclusion criterion (EC) before pressing E to exclude.");
             return;
           }
         }
@@ -768,6 +991,7 @@ export function ScreeningQueueWorkbench({
             studyId={study.id}
             paperCode={study.paperCode}
             stage={stage}
+            isDualBlind={isDualBlind}
             exclusionCriteria={exclusionCriteria}
             researchQuestions={researchQuestions}
             existingVote={study.myVote}
@@ -788,6 +1012,44 @@ export function ScreeningQueueWorkbench({
           />
         ) : (
           <p className="mt-3 text-xs text-slate-500">Read-only access — screening votes are disabled.</p>
+        )}
+
+        {canContribute && viewMode !== "pilot" && (
+          <PersonalNotePanel
+            tenantSlug={tenantSlug}
+            reviewId={reviewId}
+            studyId={study.id}
+            initialNote={study.personalNote ?? ""}
+          />
+        )}
+
+        {stage === "full_text" && canContribute && viewMode !== "pilot" && allCriteria.length > 0 && (
+          <details className="mt-2 rounded-md border border-slate-200 bg-surface px-3 py-2 text-xs">
+            <summary className="cursor-pointer font-medium text-slate-800">
+              Eligibility assessment ({Object.keys(study.criterionChecks ?? {}).length}/{allCriteria.length} IC/EC assessed)
+            </summary>
+            <div className="mt-2">
+              {allCriteria.map((crit) => (
+                <CriterionCheckRow
+                  key={crit.id}
+                  tenantSlug={tenantSlug}
+                  reviewId={reviewId}
+                  studyId={study.id}
+                  criterion={crit}
+                  existing={study.criterionChecks?.[crit.id]}
+                />
+              ))}
+            </div>
+          </details>
+        )}
+
+        {canContribute && viewMode !== "pilot" && (
+          <EscalateIssuePanel
+            tenantSlug={tenantSlug}
+            reviewId={reviewId}
+            studyId={study.id}
+            stage={stage}
+          />
         )}
 
         {stage === "full_text" && canContribute && viewMode !== "pilot" && (
@@ -812,6 +1074,14 @@ export function ScreeningQueueWorkbench({
                 </option>
               ))}
             </select>
+            <input
+              type="text"
+              name="retrievalNote"
+              defaultValue={study.retrievalNote ?? ""}
+              placeholder="Retrieval documentation (e.g. paywall, ILL requested)"
+              aria-label={`Retrieval documentation for ${study.paperCode}`}
+              className="min-w-44 flex-1 rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+            />
             <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
               Save status
             </SubmitButton>
@@ -1507,7 +1777,7 @@ export function ConflictResolveForm({
           options={
             stage === "title_abstract"
               ? [
-                  { value: "advance_ft", label: "Advance to full-text" },
+                  { value: "advance_ft", label: "Send to full text" },
                   { value: "excluded_ta", label: "Exclude at title/abstract" },
                   { value: "background_only", label: "Background only" },
                 ]
@@ -1520,7 +1790,7 @@ export function ConflictResolveForm({
         />
         <SelectField
           id={`resolve-ec-${studyId}`}
-          label="Exclusion criterion (if excluding)"
+          label={stage === "full_text" ? "Exclusion criterion (required for FT exclude)" : "Exclusion criterion (if excluding)"}
           name="criterionId"
           placeholder="None"
           options={exclusionCriteria.map((c) => ({ value: c.id, label: `${c.code}: ${c.description.slice(0, 50)}` }))}

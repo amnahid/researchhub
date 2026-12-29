@@ -119,6 +119,77 @@ export const REVIEW_FULL_TEXT_STATUSES = [
 ] as const;
 export const REVIEW_VOTE_CHOICES = ["include", "exclude", "maybe"] as const;
 
+// Release 5 enums: formal retrieval, draft import queues, dedup provenance, criterion checks & adjudication
+export const STUDY_SOURCE_MATCH_KINDS = [
+  "initial",
+  "exact_doi_linked",
+  "confirmed_duplicate",
+  "exploratory_promoted",
+  "related_version",
+] as const;
+export const IMPORT_BATCH_STATUSES = ["draft", "released", "discarded"] as const;
+export const CRITERION_CHECK_STATUSES = ["met", "not_met", "unclear", "not_applicable"] as const;
+export const SCREENING_ESCALATION_KINDS = [
+  "protocol_escalation",
+  "insufficient_information",
+  "retrieval_issue",
+] as const;
+export const SCREENING_ESCALATION_STATUSES = ["open", "resolved"] as const;
+export const CONFLICT_MESSAGE_KINDS = [
+  "comment",
+  "consensus_proposal",
+  "consensus_confirm",
+  "adjudication_request",
+] as const;
+export const CONFLICT_RESOLUTION_METHODS = ["consensus", "adjudication"] as const;
+
+export type ImportRecordClassification =
+  | "new"
+  | "exact_formal_doi"
+  | "exploratory_match"
+  | "uncertain_duplicate"
+  | "related_version_candidate"
+  | "invalid_metadata";
+
+export type ImportRecordResolution =
+  | "auto_new"
+  | "auto_link_formal"
+  | "auto_promote_exploratory"
+  | "same_paper"
+  | "related_versions"
+  | "keep_separate"
+  | "decide_later";
+
+export type ImportBatchRecord = {
+  index: number;
+  title: string;
+  authors: string | null;
+  year: number | null;
+  venue: string | null;
+  volume: string | null;
+  pages: string | null;
+  doi: string | null;
+  url: string | null;
+  abstract: string | null;
+  citationKey: string;
+  entryType: (typeof REFERENCE_TYPES)[number];
+  bibtexRaw: string;
+  classification: ImportRecordClassification;
+  matchedStudyId: string | null;
+  matchedPaperCode: string | null;
+  matchedPool: "exploratory" | "formal" | null;
+  matchedTitle: string | null;
+  matchedYear: number | null;
+  matchedAuthors: string | null;
+  matchedDoi: string | null;
+  matchedVenue: string | null;
+  matchedHasPdf: boolean;
+  matchedSourceCount: number;
+  resolution: ImportRecordResolution;
+  mergeMissing: boolean;
+  validationErrors: string[];
+};
+
 // Phase 3 enums: extraction form, gap analysis & existing-review matrix
 export const EXTRACTION_FIELD_TYPES = [
   "text",
@@ -1364,6 +1435,7 @@ export const reviewSearches = sqliteTable(
   {
     id: id(),
     position: integer("position").notNull().default(0),
+    runNumber: integer("run_number").notNull().default(1),
     platform: text("platform"),
     sourceType: text("source_type"),
     automationRemoved: integer("automation_removed").notNull().default(0),
@@ -1401,6 +1473,9 @@ export const reviewStudies = sqliteTable(
     id: id(),
     reportGroup: text("report_group"),
     resolutionNote: text("resolution_note"),
+    resolutionMethod: text("resolution_method", { enum: CONFLICT_RESOLUTION_METHODS }),
+    adjudicationRequestedAt: integer("adjudication_requested_at", { mode: "timestamp" }),
+    retrievalNote: text("retrieval_note"),
     resolvedById: text("resolved_by_id").references(()=>users.id, {onDelete:"set null"}),
     assignedReviewerId: text("assigned_reviewer_id").references(()=>users.id, {onDelete:"set null"}),
     resolvedAt: integer("resolved_at",{mode:"timestamp"}),
@@ -1478,6 +1553,7 @@ export const reviewScreeningVotes = sqliteTable(
     vote: text("vote", { enum: REVIEW_VOTE_CHOICES }).notNull(),
     criterionId: text("criterion_id").references(() => reviewCriteria.id, { onDelete: "set null" }),
     reason: text("reason"),
+    evidenceLocation: text("evidence_location"),
     decidedAt: integer("decided_at", { mode: "timestamp" })
       .notNull()
       .$defaultFn(() => new Date()),
@@ -2614,3 +2690,169 @@ export type ReviewDirection = typeof reviewDirections.$inferSelect;
 export type ReviewDirectionStudy = typeof reviewDirectionStudies.$inferSelect;
 export type ReviewDirectionExistingReview = typeof reviewDirectionExistingReviews.$inferSelect;
 export type ReviewProtocolImport = typeof reviewProtocolImports.$inferSelect;
+
+// Release 5: draft import queues, search source occurrences, per-criterion screening checks,
+// protocol/retrieval escalations, and conflict consensus discussion messages.
+export const reviewImportBatches = sqliteTable(
+  "review_import_batches",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    searchId: text("search_id").references(() => reviewSearches.id, { onDelete: "set null" }),
+    format: text("format").notNull().default("ris"),
+    fileName: text("file_name"),
+    pool: text("pool", { enum: REVIEW_STUDY_POOLS }).notNull().default("formal"),
+    discoveryMethod: text("discovery_method", { enum: REVIEW_DISCOVERY_METHODS }).notNull().default("database"),
+    isReview: integer("is_review", { mode: "boolean" }).notNull().default(false),
+    isFoundational: integer("is_foundational", { mode: "boolean" }).notNull().default(false),
+    isPrimary: integer("is_primary", { mode: "boolean" }).notNull().default(true),
+    status: text("status", { enum: IMPORT_BATCH_STATUSES }).notNull().default("draft"),
+    records: text("records", { mode: "json" }).$type<ImportBatchRecord[]>().notNull().default([]),
+    totalCount: integer("total_count").notNull().default(0),
+    releasedNewCount: integer("released_new_count").notNull().default(0),
+    releasedLinkedCount: integer("released_linked_count").notNull().default(0),
+    releasedPromotedCount: integer("released_promoted_count").notNull().default(0),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    releasedById: text("released_by_id").references(() => users.id, { onDelete: "set null" }),
+    releasedAt: integer("released_at", { mode: "timestamp" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [index("review_import_batches_tenant_review_status_idx").on(t.tenantId, t.reviewId, t.status)],
+);
+
+export const reviewStudySources = sqliteTable(
+  "review_study_sources",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    studyId: text("study_id")
+      .notNull()
+      .references(() => reviewStudies.id, { onDelete: "cascade" }),
+    searchId: text("search_id").references(() => reviewSearches.id, { onDelete: "set null" }),
+    importBatchId: text("import_batch_id").references(() => reviewImportBatches.id, { onDelete: "set null" }),
+    discoveryMethod: text("discovery_method", { enum: REVIEW_DISCOVERY_METHODS }).notNull().default("database"),
+    sourceLabel: text("source_label"),
+    externalIdentifier: text("external_identifier"),
+    matchKind: text("match_kind", { enum: STUDY_SOURCE_MATCH_KINDS }).notNull().default("initial"),
+    addedById: text("added_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("review_study_sources_tenant_review_study_idx").on(t.tenantId, t.reviewId, t.studyId),
+    index("review_study_sources_tenant_review_search_idx").on(t.tenantId, t.reviewId, t.searchId),
+  ],
+);
+
+export const reviewStudyCriterionChecks = sqliteTable(
+  "review_study_criterion_checks",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    studyId: text("study_id")
+      .notNull()
+      .references(() => reviewStudies.id, { onDelete: "cascade" }),
+    reviewerId: text("reviewer_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    criterionId: text("criterion_id")
+      .notNull()
+      .references(() => reviewCriteria.id, { onDelete: "cascade" }),
+    status: text("status", { enum: CRITERION_CHECK_STATUSES }).notNull(),
+    evidenceLocation: text("evidence_location"),
+    note: text("note"),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("review_study_crit_checks_unique_idx").on(t.studyId, t.reviewerId, t.criterionId),
+    index("review_study_crit_checks_tenant_review_study_idx").on(t.tenantId, t.reviewId, t.studyId),
+  ],
+);
+
+export const reviewScreeningEscalations = sqliteTable(
+  "review_screening_escalations",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    studyId: text("study_id")
+      .notNull()
+      .references(() => reviewStudies.id, { onDelete: "cascade" }),
+    stage: text("stage", { enum: REVIEW_SCREENING_STAGES }).notNull(),
+    kind: text("kind", { enum: SCREENING_ESCALATION_KINDS }).notNull(),
+    status: text("status", { enum: SCREENING_ESCALATION_STATUSES }).notNull().default("open"),
+    summary: text("summary").notNull(),
+    evidenceLocation: text("evidence_location"),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    resolvedById: text("resolved_by_id").references(() => users.id, { onDelete: "set null" }),
+    resolutionNote: text("resolution_note"),
+    resolvedAt: integer("resolved_at", { mode: "timestamp" }),
+    createdAt: createdAt(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    index("review_screening_escalations_tenant_review_status_idx").on(t.tenantId, t.reviewId, t.status),
+    index("review_screening_escalations_study_status_idx").on(t.studyId, t.status),
+  ],
+);
+
+export const reviewConflictMessages = sqliteTable(
+  "review_conflict_messages",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    studyId: text("study_id")
+      .notNull()
+      .references(() => reviewStudies.id, { onDelete: "cascade" }),
+    stage: text("stage", { enum: REVIEW_SCREENING_STAGES }).notNull(),
+    authorId: text("author_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: CONFLICT_MESSAGE_KINDS }).notNull().default("comment"),
+    body: text("body").notNull(),
+    proposedResolution: text("proposed_resolution"),
+    proposedCriterionId: text("proposed_criterion_id").references(() => reviewCriteria.id, { onDelete: "set null" }),
+    proposedRqIds: text("proposed_rq_ids", { mode: "json" }).$type<string[]>().notNull().default([]),
+    createdAt: createdAt(),
+  },
+  (t) => [index("review_conflict_messages_lookup_idx").on(t.tenantId, t.reviewId, t.studyId, t.stage)],
+);
+
+export type ReviewImportBatch = typeof reviewImportBatches.$inferSelect;
+export type ReviewStudySource = typeof reviewStudySources.$inferSelect;
+export type ReviewStudyCriterionCheck = typeof reviewStudyCriterionChecks.$inferSelect;
+export type ReviewScreeningEscalation = typeof reviewScreeningEscalations.$inferSelect;
+export type ReviewConflictMessage = typeof reviewConflictMessages.$inferSelect;

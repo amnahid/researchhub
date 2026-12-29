@@ -11,6 +11,9 @@ export function NextStep({
   total,
   assigned,
   conflicts,
+  draftImportBatches = 0,
+  openEscalations = 0,
+  missingFullText = 0,
 }: {
   priority: string[] | null;
   guided: string[];
@@ -18,6 +21,9 @@ export function NextStep({
   total: number;
   assigned: number;
   conflicts: number;
+  draftImportBatches?: number;
+  openEscalations?: number;
+  missingFullText?: number;
 }) {
   const { root, resume, store, prefs } = useWorkspace();
   useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
@@ -92,7 +98,36 @@ export function NextStep({
           <div className="h-full rounded-full bg-indigo-600" style={{ width: (100 * done) / (total || 1) + "%" }} />
         </div>
         <p>Assigned to you · {assigned} awaiting a vote</p>
-        <p>{conflicts} unresolved conflicts</p>
+        <p>
+          {conflicts > 0 ? (
+            <Link className="text-indigo-700 underline" href={root + "/screening?view=conflicts"}>
+              {conflicts} unresolved conflict{conflicts === 1 ? "" : "s"}
+            </Link>
+          ) : (
+            <>{conflicts} unresolved conflicts</>
+          )}
+        </p>
+        {openEscalations > 0 && (
+          <p className="mt-1">
+            <Link className="text-indigo-700 underline" href={root + "/screening?view=conflicts"}>
+              {openEscalations} open protocol / retrieval escalation{openEscalations === 1 ? "" : "s"} →
+            </Link>
+          </p>
+        )}
+        {draftImportBatches > 0 && (
+          <p className="mt-1">
+            <Link className="text-indigo-700 underline" href={root + "/searches?section=imports"}>
+              {draftImportBatches} draft import batch{draftImportBatches === 1 ? "" : "es"} awaiting release →
+            </Link>
+          </p>
+        )}
+        {missingFullText > 0 && (
+          <p className="mt-1">
+            <Link className="text-indigo-700 underline" href={root + "/screening?view=ft&pdf=no_pdf"}>
+              {missingFullText} full-text paper{missingFullText === 1 ? "" : "s"} missing PDF →
+            </Link>
+          </p>
+        )}
       </section>
     </div>
   );

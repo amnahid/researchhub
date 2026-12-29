@@ -73,7 +73,10 @@ function mapTypeString(raw: string | null | undefined): ReferenceType {
 
 // ---------------- RIS PARSER ----------------
 
-export function parseRis(text: string): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
+export function parseRis(
+  text: string,
+  options?: { includeInvalid?: boolean },
+): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
   if (Buffer.byteLength(text, "utf8") > MAX_IMPORT_BYTES) {
     return { ok: false, error: "The file is bigger than 4 MB." };
   }
@@ -103,7 +106,7 @@ export function parseRis(text: string): { ok: true; entries: ImportedRecord[] } 
     const tyRaw = (first(["TY"]) ?? "GEN").toUpperCase();
     const entryType = RIS_TYPE_MAP[tyRaw] ?? "misc";
     const title = (first(["TI", "T1", "CT"]) ?? "").replace(/\s+/g, " ").trim().slice(0, 500);
-    if (!title) {
+    if (!title && !options?.includeInvalid) {
       current = null;
       lastTag = null;
       return;
@@ -228,7 +231,10 @@ function parseCsvRows(input: string): { ok: true; rows: string[][] } | { ok: fal
   return { ok: true, rows };
 }
 
-export function parseBibliographicCsv(text: string): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
+export function parseBibliographicCsv(
+  text: string,
+  options?: { includeInvalid?: boolean },
+): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
   if (Buffer.byteLength(text, "utf8") > MAX_IMPORT_BYTES) {
     return { ok: false, error: "The file is bigger than 4 MB." };
   }
@@ -272,7 +278,7 @@ export function parseBibliographicCsv(text: string): { ok: true; entries: Import
 
   for (const r of parsed.rows.slice(1)) {
     const title = get(r, titleIdx).replace(/\s+/g, " ").slice(0, 500);
-    if (!title) continue;
+    if (!title && !options?.includeInvalid) continue;
     const rawAuthors = get(r, authorsIdx).replace(/([A-Z]\.),\s+(?=[A-Z])/g, "$1 and ");
     const authors = rawAuthors
       ? rawAuthors
@@ -322,6 +328,7 @@ export function parseBibliographicCsv(text: string): { ok: true; entries: Import
 export function parseImportText(
   format: ImportFormat,
   text: string,
+  options?: { includeInvalid?: boolean },
 ): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
   if (Buffer.byteLength(text, "utf8") > MAX_IMPORT_BYTES) return { ok: false, error: "Import exceeds 4 MB." };
   if (format === "wos") {
@@ -335,7 +342,7 @@ export function parseImportText(
           .join(","),
       )
       .join("\n");
-    return parseBibliographicCsv(csv);
+    return parseBibliographicCsv(csv, options);
   }
   if (format === "nbib") {
     const records = text
@@ -351,10 +358,10 @@ export function parseImportText(
           if (field) (tags[field[1]] ??= []).push(field[2]);
         }
         const doi = [...(tags.AID ?? []), ...(tags.LID ?? [])].find((v) => v.startsWith("10."))?.split(" ")[0];
-        if (!tags.TI) return "";
+        if (!tags.TI && !options?.includeInvalid) return "";
         return [
           "TY  - JOUR",
-          "TI  - " + tags.TI[0],
+          "TI  - " + (tags.TI?.[0] ?? ""),
           ...(tags.FAU ?? tags.AU ?? []).map((a) => "AU  - " + a),
           "AB  - " + (tags.AB?.[0] ?? ""),
           "DO  - " + (doi ?? ""),
@@ -366,10 +373,10 @@ export function parseImportText(
         ].join("\n");
       })
       .join("\n");
-    return parseRis(ris);
+    return parseRis(ris, options);
   }
-  if (format === "ris") return parseRis(text);
-  if (format === "csv") return parseBibliographicCsv(text);
+  if (format === "ris") return parseRis(text, options);
+  if (format === "csv") return parseBibliographicCsv(text, options);
   const parsed = parseBibtex(text);
   if (!parsed.ok) return parsed;
   return {
@@ -379,6 +386,13 @@ export function parseImportText(
       abstract: entry.abstract ?? null,
     })),
   };
+}
+
+export function parseImportLenient(
+  format: ImportFormat,
+  text: string,
+): { ok: true; entries: ImportedRecord[] } | { ok: false; error: string } {
+  return parseImportText(format, text, { includeInvalid: true });
 }
 
 // ---------------- RIS EXPORTER ----------------

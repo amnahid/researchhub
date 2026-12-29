@@ -12,7 +12,9 @@ import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
+  reviewImportBatches,
   reviewScreeningVotes,
+  reviewStudySources,
   REFERENCE_TYPES,
   REVIEW_DISCOVERY_METHODS,
   REVIEW_SEARCH_PHASES,
@@ -22,11 +24,21 @@ import {
   reviewSearches,
   reviewStudies,
   studyPdfHistory,
+  type ImportBatchRecord,
+  type ImportRecordResolution,
   type ReviewSearchConcept,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import { cleanCitationKey, makeCitationKey, normalizeDoi, toBibtexFile, type ReferenceType } from "@/lib/bibtex";
 import { parseDateInput } from "@/lib/dates";
+import {
+  classifyImportRecords,
+  evaluateDraftBatchReadiness,
+  summarizeClassifiedRecords,
+  validateImportRecordFields,
+  type DraftBatchCounts,
+  type ExistingStudySnapshot,
+} from "@/lib/dedup";
 import type { FormState } from "@/lib/form-state";
 import { fetchOpenAlexCitations, type CitationDirection } from "@/lib/openalex";
 import { rateLimit } from "@/lib/rate-limit";
@@ -34,6 +46,7 @@ import { requireReviewAccess } from "@/lib/review-access";
 import { nextPaperCodes, validateReviewReferenceLink, validateReviewStudyLink } from "@/lib/reviews";
 import {
   MAX_IMPORT_BYTES,
+  parseImportLenient,
   parseImportText,
   planStudyDeduplication,
   type ImportFormat,
@@ -202,7 +215,21 @@ export async function addReviewSearch(_prev: FormState, formData: FormData): Pro
         .update(reviewSearches)
         .set(fields)
         .where(and(eq(reviewSearches.id, existing.id), eq(reviewSearches.reviewId, review.id)));
-    else await tx.insert(reviewSearches).values({ ...fields, parentSearchId: source, createdById: ctx.user.id });
+    else {
+      const [{ maxRun }] = await tx
+        .select({ maxRun: sql<number>`coalesce(max(${reviewSearches.runNumber}), 0)` })
+        .from(reviewSearches)
+        .where(
+          and(
+            eq(reviewSearches.tenantId, ctx.tenant.id),
+            eq(reviewSearches.reviewId, review.id),
+            sql`lower(${reviewSearches.databaseName}) = lower(${d.databaseName})`,
+          ),
+        );
+      await tx
+        .insert(reviewSearches)
+        .values({ ...fields, runNumber: Number(maxRun) + 1, parentSearchId: source, createdById: ctx.user.id });
+    }
     await tx
       .update(literatureReviews)
       .set({ updatedAt: new Date() })
@@ -289,14 +316,17 @@ export async function deleteReviewSearch(formData: FormData): Promise<FormState>
   return { success: "Search entry deleted" };
 }
 
-// ---------------- BATCH IMPORT & DEDUPLICATION ----------------
+// ---------------- BATCH IMPORT, DRAFT QUEUE & CONSERVATIVE DEDUPLICATION ----------------
 
 export type ReviewImportPreview = {
   error?: string;
   success?: string;
+  batchId?: string;
   total?: number;
   freshCount?: number;
   duplicateCount?: number;
+  summary?: DraftBatchCounts;
+  classifiedRecords?: ImportBatchRecord[];
   entries?: {
     citationKey: string;
     title: string;
@@ -309,19 +339,104 @@ export type ReviewImportPreview = {
 };
 
 const FormatSchema = z.enum(["bibtex", "ris", "csv", "nbib", "wos"]);
+const ResolutionSchema = z.enum([
+  "auto_new",
+  "auto_link_formal",
+  "auto_promote_exploratory",
+  "same_paper",
+  "related_versions",
+  "keep_separate",
+  "decide_later",
+]);
 
-async function loadExistingReviewStudies(tenantId: string, reviewId: string) {
-  return db
-    .select({
-      authors: libraryReferences.authors,
-      id: reviewStudies.id,
-      doi: libraryReferences.doi,
-      title: libraryReferences.title,
-      year: libraryReferences.year,
-    })
-    .from(reviewStudies)
-    .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
-    .where(and(eq(reviewStudies.tenantId, tenantId), eq(reviewStudies.reviewId, reviewId)));
+type DbOrTx = Parameters<Parameters<typeof db.transaction>[0]>[0] | typeof db;
+
+async function recordStudySource(
+  tx: DbOrTx,
+  input: {
+    tenantId: string;
+    reviewId: string;
+    studyId: string;
+    searchId?: string | null;
+    importBatchId?: string | null;
+    discoveryMethod: (typeof REVIEW_DISCOVERY_METHODS)[number];
+    sourceLabel?: string | null;
+    externalIdentifier?: string | null;
+    matchKind: "initial" | "exact_doi_linked" | "confirmed_duplicate" | "exploratory_promoted" | "related_version";
+    addedById: string;
+  },
+) {
+  if (input.searchId) {
+    const [existing] = await tx
+      .select({ id: reviewStudySources.id })
+      .from(reviewStudySources)
+      .where(
+        and(
+          eq(reviewStudySources.tenantId, input.tenantId),
+          eq(reviewStudySources.reviewId, input.reviewId),
+          eq(reviewStudySources.studyId, input.studyId),
+          eq(reviewStudySources.searchId, input.searchId),
+        ),
+      )
+      .limit(1);
+    if (existing) return;
+  }
+  await tx.insert(reviewStudySources).values({
+    tenantId: input.tenantId,
+    reviewId: input.reviewId,
+    studyId: input.studyId,
+    searchId: input.searchId ?? null,
+    importBatchId: input.importBatchId ?? null,
+    discoveryMethod: input.discoveryMethod,
+    sourceLabel: input.sourceLabel?.slice(0, 160) ?? null,
+    externalIdentifier: input.externalIdentifier?.slice(0, 200) ?? null,
+    matchKind: input.matchKind,
+    addedById: input.addedById,
+  });
+}
+
+async function loadExistingStudySnapshots(
+  tenantId: string,
+  reviewId: string,
+  executor: DbOrTx = db,
+): Promise<ExistingStudySnapshot[]> {
+  const [rows, sourceCounts] = await Promise.all([
+    executor
+      .select({
+        id: reviewStudies.id,
+        paperCode: reviewStudies.paperCode,
+        pool: reviewStudies.pool,
+        title: libraryReferences.title,
+        authors: libraryReferences.authors,
+        year: libraryReferences.year,
+        venue: libraryReferences.venue,
+        doi: libraryReferences.doi,
+        pdfFileName: reviewStudies.pdfFileName,
+        reportGroup: reviewStudies.reportGroup,
+      })
+      .from(reviewStudies)
+      .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+      .where(and(eq(reviewStudies.tenantId, tenantId), eq(reviewStudies.reviewId, reviewId))),
+    executor
+      .select({ studyId: reviewStudySources.studyId, count: sql<number>`count(*)` })
+      .from(reviewStudySources)
+      .where(and(eq(reviewStudySources.tenantId, tenantId), eq(reviewStudySources.reviewId, reviewId)))
+      .groupBy(reviewStudySources.studyId),
+  ]);
+  const countsMap = new Map(sourceCounts.map((s) => [s.studyId, Number(s.count)]));
+  return rows.map((r) => ({
+    ...r,
+    sourceCount: Math.max(1, countsMap.get(r.id) ?? 0),
+  }));
+}
+
+function legacyDuplicateReason(rec: ImportBatchRecord): string | null {
+  if (rec.classification === "exact_formal_doi") return "Duplicate DOI";
+  if (rec.classification === "exploratory_match") return "Exploratory match (will send to screening)";
+  if (rec.classification === "related_version_candidate") return "Related version candidate";
+  if (rec.classification === "uncertain_duplicate") return "Possible duplicate";
+  if (rec.classification === "invalid_metadata") return "Invalid metadata";
+  return null;
 }
 
 export async function previewReviewImport(
@@ -329,38 +444,687 @@ export async function previewReviewImport(
   reviewId: string,
   formatRaw: string,
   text: string,
+  targetPoolRaw?: string,
 ): Promise<ReviewImportPreview> {
   const { ctx, access } = await loadReview(tenantSlug, reviewId);
   const { review } = access;
 
   const formatParsed = FormatSchema.safeParse(formatRaw);
-  if (!formatParsed.success) return { error: "Choose BibTeX, RIS, or CSV format." };
+  if (!formatParsed.success) return { error: "Choose BibTeX, RIS, CSV, NBIB, or TSV format." };
   if (typeof text !== "string" || !text.trim()) return { error: "Paste or upload bibliographic records first." };
   if (Buffer.byteLength(text, "utf8") > MAX_IMPORT_BYTES) return { error: "The file is bigger than 4 MB." };
 
   const limit = await rateLimit("reviewImport", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
   if (!limit.ok) return { error: limit.message };
 
-  const parsed = parseImportText(formatParsed.data as ImportFormat, text);
+  const parsed = parseImportLenient(formatParsed.data as ImportFormat, text);
   if (!parsed.ok) return { error: parsed.error };
 
-  const existing = await loadExistingReviewStudies(ctx.tenant.id, review.id);
-  const plan = planStudyDeduplication(parsed.entries, existing);
+  const targetPool: "formal" | "exploratory" =
+    targetPoolRaw === "exploratory" ? "exploratory" : targetPoolRaw === "formal" ? "formal" : review.protocolLockedAt ? "formal" : "exploratory";
+
+  const existing = await loadExistingStudySnapshots(ctx.tenant.id, review.id);
+  const classifiedRecords = classifyImportRecords(parsed.entries, existing, targetPool);
+  const summary = summarizeClassifiedRecords(classifiedRecords);
 
   return {
-    total: plan.items.length,
-    freshCount: plan.fresh.length,
-    duplicateCount: plan.duplicateCount,
-    entries: plan.items.map(({ entry, duplicateReason, matched }) => ({
-      matchedTitle: matched?.title,
-      citationKey: entry.citationKey,
-      title: entry.title,
-      year: entry.year,
-      authors: entry.authors,
-      doi: entry.doi,
-      duplicateReason,
+    total: classifiedRecords.length,
+    freshCount: summary.newCount + summary.exploratoryMatchCount,
+    duplicateCount: summary.exactFormalCount + summary.uncertainTotal,
+    summary,
+    classifiedRecords,
+    entries: classifiedRecords.map((rec) => ({
+      matchedTitle: rec.matchedTitle ?? undefined,
+      citationKey: rec.citationKey,
+      title: rec.title || "(missing title)",
+      year: rec.year,
+      authors: rec.authors,
+      doi: rec.doi,
+      duplicateReason: legacyDuplicateReason(rec),
     })),
   };
+}
+
+async function executeReleaseRecords(input: {
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0];
+  tenantId: string;
+  userId: string;
+  canManage: boolean;
+  reviewId: string;
+  groupId: string;
+  pool: "formal" | "exploratory";
+  discoveryMethod: (typeof REVIEW_DISCOVERY_METHODS)[number];
+  validSearch: { id: string; phase: "exploratory" | "formal"; databaseName: string; runNumber: number } | null;
+  importBatchId?: string | null;
+  isReview: boolean;
+  isFoundational: boolean;
+  isPrimary: boolean;
+  records: ImportBatchRecord[];
+}) {
+  const { tx, tenantId, userId, canManage, reviewId, groupId, pool, discoveryMethod, validSearch, importBatchId, records } =
+    input;
+  const isReview = !!input.isReview;
+  const isFoundational = !!input.isFoundational;
+  const isPrimary = !!input.isPrimary || (!isReview && !isFoundational);
+  const sourceLabel = validSearch ? `${validSearch.databaseName} · Run #${validSearch.runNumber}` : null;
+
+  const groupRefs = await tx
+    .select({ id: libraryReferences.id, key: libraryReferences.citationKey, doi: libraryReferences.doi })
+    .from(libraryReferences)
+    .where(and(eq(libraryReferences.tenantId, tenantId), eq(libraryReferences.groupId, groupId)));
+
+  const takenKeys = new Set(groupRefs.map((r) => r.key.toLowerCase()));
+  const refIdByDoi = new Map<string, string>();
+  for (const r of groupRefs) {
+    const d = normalizeDoi(r.doi)?.toLowerCase();
+    if (d) refIdByDoi.set(d, r.id);
+  }
+
+  const newEntriesCount = records.filter(
+    (r) =>
+      r.classification !== "invalid_metadata" &&
+      (r.resolution === "auto_new" || r.resolution === "keep_separate" || r.resolution === "related_versions"),
+  ).length;
+  const codes = newEntriesCount > 0 ? await nextPaperCodes(reviewId, newEntriesCount, tx) : [];
+  let codeCursor = 0;
+
+  let addedNew = 0;
+  let linkedExisting = 0;
+  let promotedExploratory = 0;
+  let formalDuplicateCount = 0;
+  let retrievedInBatch = 0;
+  const createdStudyByBatchIdx = new Map<number, { id: string; paperCode: string; pool: "formal" | "exploratory" }>();
+
+  for (const rec of records) {
+    if (rec.classification === "invalid_metadata") continue;
+    retrievedInBatch++;
+
+    // Resolve batch-internal match IDs (e.g. "__batch__:0")
+    let matchedId = rec.matchedStudyId;
+    if (matchedId?.startsWith("__batch__:")) {
+      const refIdx = Number.parseInt(matchedId.split(":")[1] ?? "-1", 10);
+      matchedId = createdStudyByBatchIdx.get(refIdx)?.id ?? null;
+    }
+
+    const isSameOrLink =
+      rec.resolution === "auto_link_formal" ||
+      rec.resolution === "auto_promote_exploratory" ||
+      rec.resolution === "same_paper";
+
+    if (isSameOrLink && matchedId) {
+      const [matchedStudy] = await tx
+        .select()
+        .from(reviewStudies)
+        .where(
+          and(
+            eq(reviewStudies.id, matchedId),
+            eq(reviewStudies.tenantId, tenantId),
+            eq(reviewStudies.reviewId, reviewId),
+          ),
+        );
+      if (matchedStudy) {
+        if (rec.mergeMissing) {
+          if (!matchedStudy.abstract && rec.abstract) {
+            await tx.update(reviewStudies).set({ abstract: rec.abstract }).where(eq(reviewStudies.id, matchedStudy.id));
+          }
+          if (rec.doi && canManage) {
+            await tx
+              .update(libraryReferences)
+              .set({ doi: rec.doi })
+              .where(
+                and(
+                  eq(libraryReferences.id, matchedStudy.referenceId),
+                  eq(libraryReferences.groupId, groupId),
+                  eq(libraryReferences.tenantId, tenantId),
+                  sql`${libraryReferences.doi} is null`,
+                ),
+              );
+          }
+        }
+
+        if (matchedStudy.pool === "exploratory" && pool === "formal") {
+          // Promote exploratory paper into formal screening queue while preserving id, paperCode, PDFs, notes!
+          await tx
+            .update(reviewStudies)
+            .set({
+              pool: "formal",
+              sourceSearchId: validSearch?.id ?? matchedStudy.sourceSearchId,
+              finalDecision: "pending",
+              screeningStage: "title_abstract",
+              readingStatus: "not_screened",
+              fullTextStatus: "unknown",
+              exclusionCriterionId: null,
+              exclusionReason: null,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(reviewStudies.id, matchedStudy.id),
+                eq(reviewStudies.tenantId, tenantId),
+                eq(reviewStudies.reviewId, reviewId),
+              ),
+            );
+          await recordStudySource(tx, {
+            tenantId,
+            reviewId,
+            studyId: matchedStudy.id,
+            searchId: validSearch?.id ?? null,
+            importBatchId,
+            discoveryMethod,
+            sourceLabel,
+            externalIdentifier: rec.doi,
+            matchKind: "exploratory_promoted",
+            addedById: userId,
+          });
+          promotedExploratory++;
+        } else {
+          await recordStudySource(tx, {
+            tenantId,
+            reviewId,
+            studyId: matchedStudy.id,
+            searchId: validSearch?.id ?? null,
+            importBatchId,
+            discoveryMethod,
+            sourceLabel,
+            externalIdentifier: rec.doi,
+            matchKind: rec.classification === "exact_formal_doi" ? "exact_doi_linked" : "confirmed_duplicate",
+            addedById: userId,
+          });
+          linkedExisting++;
+          if (pool === "formal") formalDuplicateCount++;
+        }
+        continue;
+      }
+    }
+
+    // Create new study (auto_new, keep_separate, or related_versions)
+    let reportGroup: string | null = null;
+    if (rec.resolution === "related_versions" && matchedId) {
+      const [matchedStudy] = await tx
+        .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode, reportGroup: reviewStudies.reportGroup })
+        .from(reviewStudies)
+        .where(
+          and(
+            eq(reviewStudies.id, matchedId),
+            eq(reviewStudies.tenantId, tenantId),
+            eq(reviewStudies.reviewId, reviewId),
+          ),
+        );
+      if (matchedStudy) {
+        reportGroup = matchedStudy.reportGroup || `GRP-${matchedStudy.paperCode}`;
+        if (!matchedStudy.reportGroup) {
+          await tx
+            .update(reviewStudies)
+            .set({ reportGroup, updatedAt: new Date() })
+            .where(eq(reviewStudies.id, matchedStudy.id));
+        }
+      }
+    }
+
+    const normDoi = normalizeDoi(rec.doi)?.toLowerCase() ?? null;
+    let referenceId = normDoi ? refIdByDoi.get(normDoi) : undefined;
+    if (!referenceId) {
+      const key = allocateLocalKey(
+        takenKeys,
+        rec.citationKey || makeCitationKey(rec.authors, rec.year, rec.title),
+      );
+      const [newRef] = await tx
+        .insert(libraryReferences)
+        .values({
+          tenantId,
+          groupId,
+          citationKey: key,
+          entryType: rec.entryType,
+          title: rec.title,
+          authors: rec.authors,
+          year: rec.year,
+          venue: rec.venue,
+          volume: rec.volume,
+          pages: rec.pages,
+          doi: rec.doi,
+          url: rec.url,
+          bibtexRaw: rec.bibtexRaw,
+          addedById: userId,
+        })
+        .returning({ id: libraryReferences.id });
+      referenceId = newRef.id;
+      if (normDoi) refIdByDoi.set(normDoi, referenceId);
+    }
+
+    const [existingLink] = await tx
+      .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode, pool: reviewStudies.pool })
+      .from(reviewStudies)
+      .where(and(eq(reviewStudies.reviewId, reviewId), eq(reviewStudies.referenceId, referenceId)));
+    if (existingLink) {
+      await recordStudySource(tx, {
+        tenantId,
+        reviewId,
+        studyId: existingLink.id,
+        searchId: validSearch?.id ?? null,
+        importBatchId,
+        discoveryMethod,
+        sourceLabel,
+        externalIdentifier: rec.doi,
+        matchKind: "exact_doi_linked",
+        addedById: userId,
+      });
+      linkedExisting++;
+      if (pool === "formal") formalDuplicateCount++;
+      continue;
+    }
+
+    const paperCode = codes[codeCursor++] ?? `P${Date.now().toString(36).slice(-4)}`;
+    const [createdStudy] = await tx
+      .insert(reviewStudies)
+      .values({
+        tenantId,
+        reviewId,
+        referenceId,
+        paperCode,
+        reportGroup,
+        pool,
+        sourceSearchId: validSearch?.id ?? null,
+        discoveryMethod,
+        isReview,
+        isFoundational,
+        isPrimary,
+        abstract: rec.abstract,
+        readingStatus: pool === "exploratory" ? "background_only" : "not_screened",
+        screeningStage: "title_abstract",
+        finalDecision: pool === "exploratory" ? "background_only" : "pending",
+        fullTextStatus: "unknown",
+        addedById: userId,
+      })
+      .returning({ id: reviewStudies.id });
+
+    await recordStudySource(tx, {
+      tenantId,
+      reviewId,
+      studyId: createdStudy.id,
+      searchId: validSearch?.id ?? null,
+      importBatchId,
+      discoveryMethod,
+      sourceLabel,
+      externalIdentifier: rec.doi,
+      matchKind: rec.resolution === "related_versions" ? "related_version" : "initial",
+      addedById: userId,
+    });
+    createdStudyByBatchIdx.set(rec.index, { id: createdStudy.id, paperCode, pool });
+    addedNew++;
+  }
+
+  if (validSearch && validSearch.phase === "formal" && pool === "formal" && discoveryMethod === "database") {
+    const [{ linkedCount }] = await tx
+      .select({ linkedCount: sql<number>`count(*)` })
+      .from(reviewStudies)
+      .where(
+        and(
+          eq(reviewStudies.tenantId, tenantId),
+          eq(reviewStudies.reviewId, reviewId),
+          eq(reviewStudies.pool, "formal"),
+          eq(reviewStudies.sourceSearchId, validSearch.id),
+        ),
+      );
+    await tx
+      .update(reviewSearches)
+      .set({
+        duplicatesRemoved: sql`${reviewSearches.duplicatesRemoved} + ${formalDuplicateCount}`,
+        recordsRetrieved: sql`case when ${reviewSearches.recordsRetrieved} < (${Number(linkedCount)} + ${reviewSearches.duplicatesRemoved} + ${formalDuplicateCount} + ${reviewSearches.automationRemoved} + ${reviewSearches.otherRemoved}) then (${Number(linkedCount)} + ${reviewSearches.duplicatesRemoved} + ${formalDuplicateCount} + ${reviewSearches.automationRemoved} + ${reviewSearches.otherRemoved}) else (case when ${reviewSearches.recordsRetrieved} < ${retrievedInBatch} then ${retrievedInBatch} else ${reviewSearches.recordsRetrieved} end) end`,
+      })
+      .where(
+        and(
+          eq(reviewSearches.id, validSearch.id),
+          eq(reviewSearches.reviewId, reviewId),
+          eq(reviewSearches.tenantId, tenantId),
+        ),
+      );
+  }
+
+  return { addedNew, linkedExisting, promotedExploratory, formalDuplicateCount };
+}
+
+export async function saveImportBatchDraft(input: {
+  tenantSlug: string;
+  reviewId: string;
+  format: string;
+  fileName?: string;
+  text: string;
+  pool: string;
+  sourceSearchId?: string;
+  discoveryMethod: string;
+  isReview: boolean;
+  isFoundational: boolean;
+  isPrimary: boolean;
+}): Promise<ReviewImportPreview> {
+  const { ctx, access } = await loadReview(input.tenantSlug, input.reviewId);
+  const { review } = access;
+
+  const formatParsed = FormatSchema.safeParse(input.format);
+  const poolParsed = z.enum(REVIEW_STUDY_POOLS).safeParse(input.pool);
+  const methodParsed = z.enum(REVIEW_DISCOVERY_METHODS).safeParse(input.discoveryMethod);
+  if (!formatParsed.success || !poolParsed.success || !methodParsed.success) {
+    return { error: "Invalid import options." };
+  }
+  if (typeof input.text !== "string" || !input.text.trim()) {
+    return { error: "Paste or upload bibliographic records first." };
+  }
+  if (Buffer.byteLength(input.text, "utf8") > MAX_IMPORT_BYTES) {
+    return { error: "The file is bigger than 4 MB." };
+  }
+
+  const limit = await rateLimit("reviewImport", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
+  if (!limit.ok) return { error: limit.message };
+
+  let validSearchId: string | null = null;
+  if (input.sourceSearchId) {
+    const [searchRow] = await db
+      .select({ id: reviewSearches.id })
+      .from(reviewSearches)
+      .where(
+        and(
+          eq(reviewSearches.id, input.sourceSearchId),
+          eq(reviewSearches.reviewId, review.id),
+          eq(reviewSearches.tenantId, ctx.tenant.id),
+        ),
+      );
+    if (!searchRow) return { error: "The selected search log entry does not belong to this review." };
+    validSearchId = searchRow.id;
+  }
+
+  const parsed = parseImportLenient(formatParsed.data, input.text);
+  if (!parsed.ok) return { error: parsed.error };
+
+  const existing = await loadExistingStudySnapshots(ctx.tenant.id, review.id);
+  const records = classifyImportRecords(parsed.entries, existing, poolParsed.data);
+  const summary = summarizeClassifiedRecords(records);
+
+  const [batch] = await db.transaction(async (tx) => {
+    const inserted = await tx
+      .insert(reviewImportBatches)
+      .values({
+        tenantId: ctx.tenant.id,
+        reviewId: review.id,
+        searchId: validSearchId,
+        format: formatParsed.data,
+        fileName: input.fileName?.trim().slice(0, 180) || null,
+        pool: poolParsed.data,
+        discoveryMethod: methodParsed.data,
+        isReview: !!input.isReview,
+        isFoundational: !!input.isFoundational,
+        isPrimary: !!input.isPrimary || (!input.isReview && !input.isFoundational),
+        status: "draft",
+        records,
+        totalCount: records.length,
+        createdById: ctx.user.id,
+      })
+      .returning({ id: reviewImportBatches.id });
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `saved draft import batch (${records.length} record${records.length === 1 ? "" : "s"})`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+    return inserted;
+  });
+
+  refreshAll(ctx.basePath, review.id, review.groupId);
+  return {
+    batchId: batch.id,
+    total: records.length,
+    summary,
+    success: `Saved ${records.length} record${records.length === 1 ? "" : "s"} to the draft import queue.`,
+  };
+}
+
+export async function updateImportBatchDraft(input: {
+  tenantSlug: string;
+  reviewId: string;
+  batchId: string;
+  searchId?: string | null;
+  pool?: string;
+  discoveryMethod?: string;
+  recordIndex?: number;
+  resolution?: string;
+  mergeMissing?: boolean;
+  removeRecord?: boolean;
+  editFields?: { title: string; year: string; authors: string; doi: string };
+}): Promise<{ ok?: boolean; error?: string; success?: string }> {
+  const { ctx, access } = await loadReview(input.tenantSlug, input.reviewId);
+  const { review } = access;
+
+  const [batch] = await db
+    .select()
+    .from(reviewImportBatches)
+    .where(
+      and(
+        eq(reviewImportBatches.id, input.batchId),
+        eq(reviewImportBatches.reviewId, review.id),
+        eq(reviewImportBatches.tenantId, ctx.tenant.id),
+        eq(reviewImportBatches.status, "draft"),
+      ),
+    );
+  if (!batch) return { error: "Draft import batch not found." };
+
+  let nextSearchId = batch.searchId;
+  if (input.searchId !== undefined) {
+    if (!input.searchId) {
+      nextSearchId = null;
+    } else {
+      const [searchRow] = await db
+        .select({ id: reviewSearches.id })
+        .from(reviewSearches)
+        .where(
+          and(
+            eq(reviewSearches.id, input.searchId),
+            eq(reviewSearches.reviewId, review.id),
+            eq(reviewSearches.tenantId, ctx.tenant.id),
+          ),
+        );
+      if (!searchRow) return { error: "Selected search run does not belong to this review." };
+      nextSearchId = searchRow.id;
+    }
+  }
+
+  let nextPool = batch.pool;
+  if (input.pool) {
+    const parsed = z.enum(REVIEW_STUDY_POOLS).safeParse(input.pool);
+    if (parsed.success) nextPool = parsed.data;
+  }
+
+  let nextMethod = batch.discoveryMethod;
+  if (input.discoveryMethod) {
+    const parsed = z.enum(REVIEW_DISCOVERY_METHODS).safeParse(input.discoveryMethod);
+    if (parsed.success) nextMethod = parsed.data;
+  }
+
+  const nextRecords = [...batch.records];
+  if (typeof input.recordIndex === "number") {
+    const idx = nextRecords.findIndex((r) => r.index === input.recordIndex);
+    if (idx === -1) return { error: "Record not found in draft batch." };
+
+    if (input.removeRecord) {
+      nextRecords.splice(idx, 1);
+    } else {
+      const current = { ...nextRecords[idx] };
+      if (input.resolution) {
+        const resParsed = ResolutionSchema.safeParse(input.resolution);
+        if (!resParsed.success) return { error: "Invalid resolution choice." };
+        current.resolution = resParsed.data as ImportRecordResolution;
+      }
+      if (typeof input.mergeMissing === "boolean") {
+        current.mergeMissing = input.mergeMissing;
+      }
+      if (input.editFields) {
+        const title = input.editFields.title.trim().slice(0, 500);
+        const yearStr = input.editFields.year.trim();
+        const year = yearStr ? Number.parseInt(yearStr, 10) : null;
+        const authors = input.editFields.authors.trim().slice(0, 2000) || null;
+        const doi = normalizeDoi(input.editFields.doi) ?? null;
+        const validationErrors = validateImportRecordFields({
+          title,
+          year: Number.isNaN(year) ? 0 : year,
+        });
+        current.title = title;
+        current.year = Number.isNaN(year) ? null : year;
+        current.authors = authors;
+        current.doi = doi;
+        current.validationErrors = validationErrors;
+        if (validationErrors.length === 0 && current.classification === "invalid_metadata") {
+          current.classification = "new";
+          current.resolution = "auto_new";
+        } else if (validationErrors.length > 0) {
+          current.classification = "invalid_metadata";
+          current.resolution = "decide_later";
+        }
+      }
+      nextRecords[idx] = current;
+    }
+  }
+
+  await db
+    .update(reviewImportBatches)
+    .set({
+      searchId: nextSearchId,
+      pool: nextPool,
+      discoveryMethod: nextMethod,
+      records: nextRecords,
+      totalCount: nextRecords.length,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(reviewImportBatches.id, batch.id), eq(reviewImportBatches.tenantId, ctx.tenant.id)));
+
+  refreshAll(ctx.basePath, review.id, review.groupId);
+  return { ok: true, success: "Draft batch updated" };
+}
+
+export async function releaseImportBatch(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const batchId = String(formData.get("batchId") ?? "");
+
+  const outcome = await db.transaction(async (tx): Promise<{ ok: true; msg: string } | { ok: false; err: string }> => {
+    const [batch] = await tx
+      .select()
+      .from(reviewImportBatches)
+      .where(
+        and(
+          eq(reviewImportBatches.id, batchId),
+          eq(reviewImportBatches.reviewId, review.id),
+          eq(reviewImportBatches.tenantId, ctx.tenant.id),
+          eq(reviewImportBatches.status, "draft"),
+        ),
+      );
+    if (!batch) return { ok: false, err: "Draft import batch not found or already released." };
+
+    let validSearch: { id: string; phase: "exploratory" | "formal"; databaseName: string; runNumber: number } | null =
+      null;
+    if (batch.searchId) {
+      const [s] = await tx
+        .select({
+          id: reviewSearches.id,
+          phase: reviewSearches.phase,
+          databaseName: reviewSearches.databaseName,
+          runNumber: reviewSearches.runNumber,
+        })
+        .from(reviewSearches)
+        .where(
+          and(
+            eq(reviewSearches.id, batch.searchId),
+            eq(reviewSearches.reviewId, review.id),
+            eq(reviewSearches.tenantId, ctx.tenant.id),
+          ),
+        );
+      validSearch = s ?? null;
+    }
+
+    const readiness = evaluateDraftBatchReadiness(
+      { pool: batch.pool, discoveryMethod: batch.discoveryMethod, records: batch.records },
+      {
+        protocolLocked: !!review.protocolLockedAt,
+        hasLinkedFormalSearch: validSearch?.phase === "formal",
+      },
+    );
+    if (!readiness.canRelease) return { ok: false, err: readiness.blockers[0] };
+
+    const result = await executeReleaseRecords({
+      tx,
+      tenantId: ctx.tenant.id,
+      userId: ctx.user.id,
+      canManage: access.canManage,
+      reviewId: review.id,
+      groupId: review.groupId,
+      pool: batch.pool,
+      discoveryMethod: batch.discoveryMethod,
+      validSearch,
+      importBatchId: batch.id,
+      isReview: batch.isReview,
+      isFoundational: batch.isFoundational,
+      isPrimary: batch.isPrimary,
+      records: batch.records,
+    });
+
+    await tx
+      .update(reviewImportBatches)
+      .set({
+        status: "released",
+        releasedNewCount: result.addedNew,
+        releasedLinkedCount: result.linkedExisting,
+        releasedPromotedCount: result.promotedExploratory,
+        releasedById: ctx.user.id,
+        releasedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(reviewImportBatches.id, batch.id), eq(reviewImportBatches.tenantId, ctx.tenant.id)));
+
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+
+    const msg = `Released batch: ${result.addedNew} new${result.promotedExploratory ? `, ${result.promotedExploratory} exploratory sent to screening` : ""}${result.linkedExisting ? `, ${result.linkedExisting} duplicate source${result.linkedExisting === 1 ? "" : "s"} linked` : ""}.`;
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: msg.toLowerCase(),
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+    return { ok: true, msg };
+  });
+
+  if (!outcome.ok) return { message: outcome.err };
+  refreshAll(ctx.basePath, review.id, review.groupId);
+  return { success: outcome.msg };
+}
+
+export async function discardImportBatch(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const batchId = String(formData.get("batchId") ?? "");
+
+  await db
+    .update(reviewImportBatches)
+    .set({ status: "discarded", updatedAt: new Date() })
+    .where(
+      and(
+        eq(reviewImportBatches.id, batchId),
+        eq(reviewImportBatches.reviewId, review.id),
+        eq(reviewImportBatches.tenantId, ctx.tenant.id),
+        eq(reviewImportBatches.status, "draft"),
+      ),
+    );
+
+  refreshAll(ctx.basePath, review.id, review.groupId);
+  return { success: "Draft import batch discarded." };
 }
 
 export async function commitReviewImport(input: {
@@ -368,7 +1132,9 @@ export async function commitReviewImport(input: {
   reviewId: string;
   keep?: number[];
   merge?: boolean;
+  resolutions?: Record<number, ImportRecordResolution>;
   format: string;
+  fileName?: string;
   text: string;
   pool: string;
   sourceSearchId?: string;
@@ -398,11 +1164,16 @@ export async function commitReviewImport(input: {
   const limit = await rateLimit("reviewImport", ctx.user.id, ctx.user.id, { tenantId: ctx.tenant.id });
   if (!limit.ok) return { error: limit.message };
 
-  let validSearchId: string | null = null;
-  let validSearchPhase: "exploratory" | "formal" | null = null;
+  let validSearch: { id: string; phase: "exploratory" | "formal"; databaseName: string; runNumber: number } | null =
+    null;
   if (input.sourceSearchId) {
     const [searchRow] = await db
-      .select({ id: reviewSearches.id, phase: reviewSearches.phase, recordsRetrieved: reviewSearches.recordsRetrieved })
+      .select({
+        id: reviewSearches.id,
+        phase: reviewSearches.phase,
+        databaseName: reviewSearches.databaseName,
+        runNumber: reviewSearches.runNumber,
+      })
       .from(reviewSearches)
       .where(
         and(
@@ -412,154 +1183,63 @@ export async function commitReviewImport(input: {
         ),
       );
     if (!searchRow) return { error: "The selected search log entry does not belong to this review." };
-    validSearchId = searchRow.id;
-    validSearchPhase = searchRow.phase;
+    validSearch = searchRow;
+  }
+
+  if (poolParsed.data === "formal" && methodParsed.data === "database" && validSearch?.phase !== "formal") {
+    return {
+      error:
+        "Link this formal database import to a documented formal search run first, or save it to the draft import queue.",
+    };
   }
 
   const parsed = parseImportText(formatParsed.data, input.text);
   if (!parsed.ok) return { error: parsed.error };
 
-  const existingStudies = await loadExistingReviewStudies(ctx.tenant.id, review.id);
-  const plan = planStudyDeduplication(parsed.entries, existingStudies, new Set(Array.isArray(input.keep) ? input.keep : []));
-  const fresh: ImportedRecord[] = plan.fresh;
-
-  // Ensure at least one overlapping type checkbox stays true
-  const isReview = !!input.isReview;
-  const isFoundational = !!input.isFoundational;
-  const isPrimary = !!input.isPrimary || (!isReview && !isFoundational);
-
-  const insertedCount = await db.transaction(async (tx) => {
-    if (input.merge === true)
-      for (const { entry, matched, duplicateReason } of plan.items) {
-        if (!duplicateReason || !matched?.id) continue;
-        const [study] = await tx
-          .select()
-          .from(reviewStudies)
-          .where(
-            and(
-              eq(reviewStudies.id, matched.id),
-              eq(reviewStudies.tenantId, ctx.tenant.id),
-              eq(reviewStudies.reviewId, review.id),
-            ),
-          );
-        if (!study) continue;
-        if (!study.abstract && entry.abstract)
-          await tx.update(reviewStudies).set({ abstract: entry.abstract }).where(eq(reviewStudies.id, study.id));
-        if (!matched.doi && entry.doi && access.canManage)
-          await tx
-            .update(libraryReferences)
-            .set({ doi: entry.doi })
-            .where(
-              and(
-                eq(libraryReferences.id, study.referenceId),
-                eq(libraryReferences.groupId, review.groupId),
-                eq(libraryReferences.tenantId, ctx.tenant.id),
-                sql`${libraryReferences.doi} is null`,
-              ),
-            );
-      }
-    const groupRefs = await tx
-      .select({ id: libraryReferences.id, key: libraryReferences.citationKey, doi: libraryReferences.doi })
-      .from(libraryReferences)
-      .where(and(eq(libraryReferences.tenantId, ctx.tenant.id), eq(libraryReferences.groupId, review.groupId)));
-
-    const takenKeys = new Set(groupRefs.map((r) => r.key.toLowerCase()));
-    const refIdByDoi = new Map<string, string>();
-    for (const r of groupRefs) {
-      const d = normalizeDoi(r.doi)?.toLowerCase();
-      if (d) refIdByDoi.set(d, r.id);
+  const existingSnapshots = await loadExistingStudySnapshots(ctx.tenant.id, review.id);
+  const keepSet = new Set(Array.isArray(input.keep) ? input.keep : []);
+  const classified = classifyImportRecords(parsed.entries, existingSnapshots, poolParsed.data).map((rec) => {
+    const next = { ...rec, mergeMissing: input.merge === true };
+    const override = input.resolutions?.[rec.index];
+    if (override) {
+      const ok = ResolutionSchema.safeParse(override);
+      if (ok.success) next.resolution = ok.data as ImportRecordResolution;
+    } else if (keepSet.has(rec.index) && rec.classification !== "exact_formal_doi" && rec.classification !== "invalid_metadata") {
+      next.resolution = "keep_separate";
+    } else if (rec.resolution === "decide_later" && rec.classification !== "invalid_metadata") {
+      // Direct commit without explicit draft review defaults uncertain matches conservatively to same_paper only if explicitly merged; otherwise require review via draft queue.
+      return next;
     }
+    return next;
+  });
 
-    const codes = await nextPaperCodes(review.id, fresh.length, tx);
-    let added = 0;
+  const unresolved = classified.filter(
+    (r) =>
+      (r.classification === "uncertain_duplicate" || r.classification === "related_version_candidate") &&
+      r.resolution === "decide_later",
+  );
+  if (unresolved.length > 0) {
+    return {
+      error: `Review ${unresolved.length} uncertain duplicate or related-version match${unresolved.length === 1 ? "" : "es"} before importing, or save to the draft import queue.`,
+    };
+  }
 
-    for (let i = 0; i < fresh.length; i++) {
-      const entry = fresh[i];
-      const normDoi = normalizeDoi(entry.doi)?.toLowerCase() ?? null;
-      let referenceId = normDoi ? refIdByDoi.get(normDoi) : undefined;
-
-      if (!referenceId) {
-        const key = allocateLocalKey(
-          takenKeys,
-          entry.citationKey || makeCitationKey(entry.authors, entry.year, entry.title),
-        );
-        // Never spread `abstract` into libraryReferences (it has no abstract column)
-        const [newRef] = await tx
-          .insert(libraryReferences)
-          .values({
-            tenantId: ctx.tenant.id,
-            groupId: review.groupId,
-            citationKey: key,
-            entryType: entry.entryType,
-            title: entry.title,
-            authors: entry.authors,
-            year: entry.year,
-            venue: entry.venue,
-            volume: entry.volume,
-            pages: entry.pages,
-            doi: entry.doi,
-            url: entry.url,
-            bibtexRaw: entry.bibtexRaw,
-            addedById: ctx.user.id,
-          })
-          .returning({ id: libraryReferences.id });
-        referenceId = newRef.id;
-        if (normDoi) refIdByDoi.set(normDoi, referenceId);
-      }
-
-      const [existingLink] = await tx
-        .select({ id: reviewStudies.id })
-        .from(reviewStudies)
-        .where(and(eq(reviewStudies.reviewId, review.id), eq(reviewStudies.referenceId, referenceId)));
-      if (existingLink) continue;
-
-      await tx.insert(reviewStudies).values({
-        tenantId: ctx.tenant.id,
-        reviewId: review.id,
-        referenceId,
-        paperCode: codes[i],
-        pool: poolParsed.data,
-        sourceSearchId: validSearchId,
-        discoveryMethod: methodParsed.data,
-        isReview,
-        isFoundational,
-        isPrimary,
-        abstract: entry.abstract,
-        readingStatus: poolParsed.data === "exploratory" ? "background_only" : "not_screened",
-        screeningStage: "title_abstract",
-        finalDecision: poolParsed.data === "exploratory" ? "background_only" : "pending",
-        fullTextStatus: "unknown",
-        addedById: ctx.user.id,
-      });
-      added++;
-    }
-
-    if (validSearchId && validSearchPhase === "formal" && poolParsed.data === "formal" && methodParsed.data === "database") {
-      const [{ linkedCount }] = await tx
-        .select({ linkedCount: sql<number>`count(*)` })
-        .from(reviewStudies)
-        .where(
-          and(
-            eq(reviewStudies.tenantId, ctx.tenant.id),
-            eq(reviewStudies.reviewId, review.id),
-            eq(reviewStudies.pool, "formal"),
-            eq(reviewStudies.sourceSearchId, validSearchId),
-          ),
-        );
-      await tx
-        .update(reviewSearches)
-        .set({
-          duplicatesRemoved: sql`${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount}`,
-          recordsRetrieved: sql`case when ${reviewSearches.recordsRetrieved} < (${Number(linkedCount)} + ${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount} + ${reviewSearches.automationRemoved} + ${reviewSearches.otherRemoved}) then (${Number(linkedCount)} + ${reviewSearches.duplicatesRemoved} + ${plan.duplicateCount} + ${reviewSearches.automationRemoved} + ${reviewSearches.otherRemoved}) else ${reviewSearches.recordsRetrieved} end`,
-        })
-        .where(
-          and(
-            eq(reviewSearches.id, validSearchId),
-            eq(reviewSearches.reviewId, review.id),
-            eq(reviewSearches.tenantId, ctx.tenant.id),
-          ),
-        );
-    }
+  const result = await db.transaction(async (tx) => {
+    const outcome = await executeReleaseRecords({
+      tx,
+      tenantId: ctx.tenant.id,
+      userId: ctx.user.id,
+      canManage: access.canManage,
+      reviewId: review.id,
+      groupId: review.groupId,
+      pool: poolParsed.data,
+      discoveryMethod: methodParsed.data,
+      validSearch,
+      isReview: input.isReview,
+      isFoundational: input.isFoundational,
+      isPrimary: input.isPrimary,
+      records: classified,
+    });
 
     await tx
       .update(literatureReviews)
@@ -570,7 +1250,7 @@ export async function commitReviewImport(input: {
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `imported ${added} ${poolParsed.data} stud${added === 1 ? "y" : "ies"} (${plan.duplicateCount} duplicates skipped)`,
+        action: `imported ${outcome.addedNew} ${poolParsed.data} stud${outcome.addedNew === 1 ? "y" : "ies"}${outcome.promotedExploratory ? ` (${outcome.promotedExploratory} exploratory sent to screening)` : ""} (${outcome.linkedExisting} duplicate${outcome.linkedExisting === 1 ? "" : "s"} linked)`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
@@ -578,15 +1258,22 @@ export async function commitReviewImport(input: {
       tx,
     );
 
-    return added;
+    return outcome;
   });
 
   refreshAll(ctx.basePath, review.id, review.groupId);
+  const parts = [`Imported ${result.addedNew} stud${result.addedNew === 1 ? "y" : "ies"}`];
+  if (result.promotedExploratory > 0) {
+    parts.push(`${result.promotedExploratory} exploratory sent to screening`);
+  }
+  if (result.linkedExisting > 0) {
+    parts.push(`skipped ${result.linkedExisting} duplicate${result.linkedExisting === 1 ? "" : "s"}`);
+  }
   return {
-    total: plan.items.length,
-    freshCount: insertedCount,
-    duplicateCount: plan.duplicateCount,
-    success: `Imported ${insertedCount} stud${insertedCount === 1 ? "y" : "ies"}${plan.duplicateCount ? `, skipped ${plan.duplicateCount} duplicate${plan.duplicateCount === 1 ? "" : "s"}` : ""}.`,
+    total: classified.length,
+    freshCount: result.addedNew + result.promotedExploratory,
+    duplicateCount: result.linkedExisting,
+    success: `${parts.join(", ")}.`,
   };
 }
 
@@ -626,18 +1313,30 @@ export async function addStudyFromLibrary(_prev: FormState, formData: FormData):
     const codes = await nextPaperCodes(review.id, referenceIds.length, tx);
     for (const [index, referenceId] of referenceIds.entries()) {
       const paperCode = codes[index];
-      await tx.insert(reviewStudies).values({
+      const [inserted] = await tx
+        .insert(reviewStudies)
+        .values({
+          tenantId: ctx.tenant.id,
+          reviewId: review.id,
+          referenceId,
+          paperCode,
+          pool: poolParsed.data,
+          discoveryMethod: methodParsed.data,
+          isReview,
+          isFoundational,
+          isPrimary,
+          readingStatus: poolParsed.data === "exploratory" ? "background_only" : "not_screened",
+          finalDecision: poolParsed.data === "exploratory" ? "background_only" : "pending",
+          addedById: ctx.user.id,
+        })
+        .returning({ id: reviewStudies.id });
+      await recordStudySource(tx, {
         tenantId: ctx.tenant.id,
         reviewId: review.id,
-        referenceId,
-        paperCode,
-        pool: poolParsed.data,
+        studyId: inserted.id,
         discoveryMethod: methodParsed.data,
-        isReview,
-        isFoundational,
-        isPrimary,
-        readingStatus: poolParsed.data === "exploratory" ? "background_only" : "not_screened",
-        finalDecision: poolParsed.data === "exploratory" ? "background_only" : "pending",
+        sourceLabel: "Group reference library",
+        matchKind: "initial",
         addedById: ctx.user.id,
       });
     }
@@ -701,6 +1400,15 @@ export async function promoteExploratoryToFormal(formData: FormData): Promise<Fo
           eq(reviewStudies.tenantId, ctx.tenant.id),
         ),
       );
+    await recordStudySource(tx, {
+      tenantId: ctx.tenant.id,
+      reviewId: review.id,
+      studyId: study.id,
+      discoveryMethod: "manual",
+      sourceLabel: "Promoted from exploratory pool",
+      matchKind: "exploratory_promoted",
+      addedById: ctx.user.id,
+    });
     await logActivity(
       {
         tenantId: ctx.tenant.id,
@@ -1051,7 +1759,19 @@ export async function importOpenAlexCitations(_prev: FormState, formData: FormDa
         })
         .onConflictDoNothing()
         .returning({ id: reviewStudies.id });
-      if (created) inserted += 1;
+      if (created) {
+        await recordStudySource(tx, {
+          tenantId: ctx.tenant.id,
+          reviewId: review.id,
+          studyId: created.id,
+          discoveryMethod: direction === "backward" ? "backward_citation" : "forward_citation",
+          sourceLabel: `OpenAlex ${direction} citation`,
+          externalIdentifier: normDoi,
+          matchKind: "initial",
+          addedById: ctx.user.id,
+        });
+        inserted += 1;
+      }
     }
 
     await tx

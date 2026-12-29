@@ -5,8 +5,9 @@ import { useDraftAction, DraftStatus } from "../draft";
 import type { FormState } from "@/lib/form-state";
 import { useActionState, useMemo, useState, useTransition } from "react";
 import { useResultToast, useToast } from "@/components/toast";
-import { Button, Card, Field, FormMessage, SelectField, TextAreaField } from "@/components/ui";
+import { Button, Card, Field, FormMessage, SelectField, TextAreaField, cn } from "@/components/ui";
 import { DATABASE_PRESETS, DISCOVERY_METHOD_LABELS, buildBooleanQuery, externalSearchLinks } from "@/lib/prisma";
+import type { ImportRecordResolution } from "@/db/schema";
 import {
   addReviewSearch,
   findDoi,
@@ -15,9 +16,11 @@ import {
   discoverOpenAlexCitations,
   importOpenAlexCitations,
   previewReviewImport,
+  saveImportBatchDraft,
   type OpenAlexPreviewState,
   type ReviewImportPreview,
 } from "./actions";
+import { DuplicateComparisonCard, classificationBadge } from "./draft-import-queue";
 
 type ConceptRow = { concept: string; synonyms: string };
 
@@ -359,17 +362,23 @@ export function BatchImportCard({
   locked: boolean;
   tenantSlug: string;
   reviewId: string;
-  searches: { id: string; databaseName: string; phase: string }[];
+  searches: { id: string; databaseName: string; phase: string; runNumber: number; searchedDate: string }[];
 }) {
   const toast = useToast();
+  const latestFormalSearch = searches.find((s) => s.phase === "formal")?.id ?? "";
   const [format, setFormat] = useState<string>("ris");
+  const [fileName, setFileName] = useState<string>("");
   const [keep, setKeep] = useState<number[]>([]);
+  const [resolutions, setResolutions] = useState<Record<number, ImportRecordResolution>>({});
+  const [previewFilter, setPreviewFilter] = useState<string>("all");
   const [merge, setMerge] = useState(false);
   const [doi, setDoi] = useState("");
   const [text, setText] = useState("");
   const [pool, setPool] = useState<"formal" | "exploratory">(locked ? "formal" : "exploratory");
-  const [sourceSearchId, setSourceSearchId] = useState("");
+  const [sourceSearchId, setSourceSearchId] = useState<string | null>(null);
   const [discoveryMethod, setDiscoveryMethod] = useState("database");
+  const effectiveSearchId =
+    sourceSearchId ?? (locked && pool === "formal" && discoveryMethod === "database" ? latestFormalSearch : "");
   const [isReview, setIsReview] = useState(false);
   const [isFoundational, setIsFoundational] = useState(false);
   const [isPrimary, setIsPrimary] = useState(true);
@@ -417,6 +426,7 @@ export function BatchImportCard({
     if (file.name.toLowerCase().endsWith(".bib")) setFormat("bibtex");
     else if (file.name.toLowerCase().endsWith(".ris")) setFormat("ris");
     else if (file.name.toLowerCase().endsWith(".csv")) setFormat("csv");
+    setFileName(file.name);
     setText(await file.text());
     setPreview(null);
   };
@@ -440,7 +450,7 @@ export function BatchImportCard({
               setMerge(false);
               setFormat("bibtex");
               setText(res.text);
-              setPreview(await previewReviewImport(tenantSlug, reviewId, "bibtex", res.text));
+              setPreview(await previewReviewImport(tenantSlug, reviewId, "bibtex", res.text, pool));
             })
           }
         >
@@ -493,14 +503,14 @@ export function BatchImportCard({
           />
           <SelectField
             id="import-search"
-            label="Link to search log"
+            label="Link to search run"
             name="sourceSearchId"
-            placeholder="None"
-            value={sourceSearchId}
+            placeholder="None (save to draft queue)"
+            value={effectiveSearchId}
             onChange={(e) => setSourceSearchId(e.target.value)}
             options={searches.map((s) => ({
               value: s.id,
-              label: `${s.databaseName} (${s.phase})`,
+              label: `${s.databaseName} · Run #${s.runNumber} (${s.searchedDate}, ${s.phase})`,
             }))}
           />
         </div>
@@ -578,14 +588,51 @@ export function BatchImportCard({
                   return;
                 }
                 setKeep([]);
+                setResolutions({});
+                setPreviewFilter("all");
                 setMerge(false);
-                const res = await previewReviewImport(tenantSlug, reviewId, data.format, data.text);
+                const res = await previewReviewImport(tenantSlug, reviewId, data.format, data.text, pool);
                 setPreview(res);
                 if (res.error) toast.error(res.error);
               })
             }
           >
             {isPending ? "Checking..." : "Preview & check duplicates"}
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={isPending || !text.trim()}
+            onClick={() =>
+              startTransition(async () => {
+                const data = payload();
+                if (!data) {
+                  toast.error("Invalid EndNote XML or unsupported DOCTYPE.");
+                  return;
+                }
+                const res = await saveImportBatchDraft({
+                  tenantSlug,
+                  reviewId,
+                  ...data,
+                  fileName: fileName || undefined,
+                  pool,
+                  sourceSearchId: effectiveSearchId || undefined,
+                  discoveryMethod,
+                  isReview,
+                  isFoundational,
+                  isPrimary,
+                });
+                if (res.error) toast.error(res.error);
+                else {
+                  toast.success(res.success ?? "Saved to draft queue");
+                  setText("");
+                  setFileName("");
+                  setPreview(res);
+                }
+              })
+            }
+          >
+            Save to draft queue
           </Button>
           {preview?.entries && ((preview.freshCount ?? 0) + keep.length > 0 || merge) && (
             <Button
@@ -599,10 +646,12 @@ export function BatchImportCard({
                     tenantSlug,
                     reviewId,
                     ...data,
+                    fileName: fileName || undefined,
                     keep,
+                    resolutions,
                     merge,
                     pool,
-                    sourceSearchId: sourceSearchId || undefined,
+                    sourceSearchId: effectiveSearchId || undefined,
                     discoveryMethod,
                     isReview,
                     isFoundational,
@@ -613,6 +662,8 @@ export function BatchImportCard({
                   else {
                     toast.success(res.success ?? "Import complete");
                     setText("");
+                    setFileName("");
+                    setResolutions({});
                   }
                 })
               }
@@ -627,43 +678,113 @@ export function BatchImportCard({
         </div>
 
         {preview?.entries && (
-          <div className="rounded-md border border-slate-200 p-3">
-            <p className="mb-2 text-xs font-medium text-slate-700">
-              Preview: {preview.freshCount} new · {preview.duplicateCount} duplicate{preview.duplicateCount === 1 ? "" : "s"}{" "}
-              skipped
-            </p>
+          <div className="space-y-3 rounded-md border border-slate-200 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <p className="font-medium text-slate-700">
+                Preview: {preview.freshCount} new · {preview.duplicateCount} duplicate{preview.duplicateCount === 1 ? "" : "s"}{" "}
+                skipped
+                {preview.summary && preview.summary.exploratoryMatchCount > 0 && (
+                  <> · {preview.summary.exploratoryMatchCount} exploratory match</>
+                )}
+                {preview.summary && preview.summary.uncertainTotal > 0 && (
+                  <> · {preview.summary.uncertainTotal} review needed</>
+                )}
+                {preview.summary && preview.summary.invalidCount > 0 && (
+                  <> · {preview.summary.invalidCount} error{preview.summary.invalidCount === 1 ? "" : "s"}</>
+                )}
+              </p>
+              {preview.summary && (
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ["all", `All (${preview.summary.total})`],
+                      ["new", `New (${preview.summary.newCount})`],
+                      ["duplicates", `Duplicates (${preview.summary.exactFormalCount})`],
+                      ["exploratory", `Exploratory (${preview.summary.exploratoryMatchCount})`],
+                      ["uncertain", `Uncertain (${preview.summary.uncertainTotal})`],
+                      ["errors", `Errors (${preview.summary.invalidCount})`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setPreviewFilter(key)}
+                      className={cn(
+                        "rounded-full border px-2 py-0.5 font-medium",
+                        previewFilter === key
+                          ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                          : "border-slate-200 bg-surface text-slate-600 hover:bg-slate-50",
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             {!!preview.duplicateCount && (
-              <label className="block py-2 text-sm">
+              <label className="block py-1 text-sm">
                 <input type="checkbox" checked={merge} onChange={(e) => setMerge(e.target.checked)} /> Fill missing abstracts
                 on matched records and missing library DOIs if you manage this review
               </label>
             )}
-            <ul className="max-h-60 divide-y divide-slate-100 overflow-y-auto text-xs">
-              {preview.entries.map((e, i) => (
-                <li key={`${e.citationKey}-${i}`} className="flex flex-wrap items-center justify-between gap-2 py-1.5">
-                  <span className={e.duplicateReason ? "text-slate-400 line-through" : "text-slate-800"}>
-                    {e.title} {e.year ? `(${e.year})` : ""}
-                  </span>
-                  {e.matchedTitle && <span>Existing study · {e.matchedTitle}</span>}
-                  {e.matchedTitle && e.duplicateReason && e.duplicateReason !== "Duplicate DOI" && (
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={keep.includes(i)}
-                        onChange={(ev) => setKeep(ev.target.checked ? [...keep, i] : keep.filter((k) => k !== i))}
-                      />{" "}
-                      Keep as separate study
-                    </label>
-                  )}
-                  {e.duplicateReason ? (
-                    <span className="rounded-full bg-amber-50 px-2 py-0.5 font-medium text-amber-800">
-                      {e.duplicateReason}
+            <ul className="max-h-96 space-y-2 overflow-y-auto text-xs">
+              {(preview.classifiedRecords ?? []).map((rec) => {
+                if (previewFilter === "new" && rec.classification !== "new") return null;
+                if (previewFilter === "duplicates" && rec.classification !== "exact_formal_doi") return null;
+                if (previewFilter === "exploratory" && rec.classification !== "exploratory_match") return null;
+                if (
+                  previewFilter === "uncertain" &&
+                  rec.classification !== "uncertain_duplicate" &&
+                  rec.classification !== "related_version_candidate"
+                )
+                  return null;
+                if (previewFilter === "errors" && rec.classification !== "invalid_metadata") return null;
+
+                if (
+                  rec.classification === "uncertain_duplicate" ||
+                  rec.classification === "related_version_candidate"
+                ) {
+                  const chosenRes = resolutions[rec.index] ?? rec.resolution;
+                  return (
+                    <li key={`${rec.citationKey}-${rec.index}`}>
+                      <DuplicateComparisonCard
+                        record={rec}
+                        resolution={chosenRes}
+                        onResolve={(next) => {
+                          setResolutions((prev) => ({ ...prev, [rec.index]: next }));
+                          if (next === "keep_separate") {
+                            setKeep((prev) => (prev.includes(rec.index) ? prev : [...prev, rec.index]));
+                          } else {
+                            setKeep((prev) => prev.filter((k) => k !== rec.index));
+                          }
+                        }}
+                      />
+                    </li>
+                  );
+                }
+
+                const badge = classificationBadge(rec.classification);
+                return (
+                  <li
+                    key={`${rec.citationKey}-${rec.index}`}
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 py-1.5"
+                  >
+                    <span className={rec.classification === "exact_formal_doi" ? "text-slate-400 line-through" : "text-slate-800"}>
+                      {rec.title || "(missing title)"} {rec.year ? `(${rec.year})` : ""}
                     </span>
-                  ) : (
-                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-800">New</span>
-                  )}
-                </li>
-              ))}
+                    {rec.matchedTitle && (
+                      <span className="text-slate-500">
+                        Existing {rec.matchedPool} · {rec.matchedTitle}
+                      </span>
+                    )}
+                    {rec.classification === "invalid_metadata" && (
+                      <span className="text-rose-700">{rec.validationErrors.join(" ")} — save to draft queue to fix</span>
+                    )}
+                    <span className={cn("rounded-full px-2 py-0.5 font-medium", badge.cls)}>{badge.label}</span>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}

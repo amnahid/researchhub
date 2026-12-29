@@ -31,7 +31,7 @@ test("recover a private rationale after a failed save and submit exactly once", 
   await page.getByRole("button", { name: "Restore draft" }).click();
   await page.getByText("Add exclusion criterion / note").click();
   await expect(note).toHaveValue("Needs a closer look");
-  await page.getByRole("button", { name: "Include → Full-text" }).first().click();
+  await page.getByRole("button", { name: "Send to full text" }).first().click();
   await expect
     .poll(
       async () =>
@@ -112,7 +112,7 @@ test("a paper decided elsewhere retains the unsent rationale", async ({ page }) 
   await dbQuery("UPDATE review_studies SET final_decision='excluded_ta' WHERE review_id=? AND paper_code='P002'", [
     "review-uav-vio",
   ]);
-  await page.getByRole("button", { name: "Include → Full-text" }).first().click();
+  await page.getByRole("button", { name: "Send to full text" }).first().click();
   await expect(page.getByText(/no longer pending at that stage/).first()).toBeVisible();
   await page.goto(tPath(review));
   await page.getByText("Private draft · vote").click();

@@ -653,6 +653,28 @@ export function renderPrismaSvg(counts: PrismaCounts): string {
 </svg>`;
 }
 
+export type ResolutionQueueKind =
+  | "decision_conflict"
+  | "reason_conflict"
+  | "protocol_escalation"
+  | "insufficient_information"
+  | "retrieval_issue";
+
+export function conflictKindLabel(kind: ResolutionQueueKind): string {
+  switch (kind) {
+    case "decision_conflict":
+      return "Decision conflict";
+    case "reason_conflict":
+      return "Reason conflict";
+    case "protocol_escalation":
+      return "Protocol escalation";
+    case "insufficient_information":
+      return "Insufficient information";
+    case "retrieval_issue":
+      return "Retrieval issue";
+  }
+}
+
 export function screeningConflict(
   votes: { reviewerId: string; vote: VoteChoice; criterionId: string | null; reason: string | null }[],
   stage: "title_abstract" | "full_text",

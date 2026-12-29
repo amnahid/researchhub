@@ -4,9 +4,11 @@ import {
   reviewCriteria,
   reviewDirections,
   reviewExtractionFields,
+  reviewImportBatches,
   reviewObjectives,
   reviewProtocolImports,
   reviewQuestions,
+  reviewScreeningEscalations,
   reviewSearches,
   reviewStudies as studies,
   reviewScreeningVotes as votes,
@@ -30,13 +32,26 @@ export async function Dashboard({
   canContribute: boolean;
   questions: number;
 }) {
-  const [papers, decisions, draftImports, directions, rqs, criteria, objectives, extFields, searches] = await Promise.all([
+  const [
+    papers,
+    decisions,
+    draftImports,
+    draftSearchBatches,
+    openEscalations,
+    directions,
+    rqs,
+    criteria,
+    objectives,
+    extFields,
+    searches,
+  ] = await Promise.all([
     db
       .select({
         id: studies.id,
         stage: studies.screeningStage,
         decision: studies.finalDecision,
         retrieval: studies.fullTextStatus,
+        pdfFileName: studies.pdfFileName,
         assigned: studies.assignedReviewerId,
       })
       .from(studies)
@@ -49,6 +64,26 @@ export async function Dashboard({
       .select({ status: reviewProtocolImports.status, items: reviewProtocolImports.items })
       .from(reviewProtocolImports)
       .where(and(eq(reviewProtocolImports.reviewId, review.id), eq(reviewProtocolImports.tenantId, review.tenantId))),
+    db
+      .select({ id: reviewImportBatches.id })
+      .from(reviewImportBatches)
+      .where(
+        and(
+          eq(reviewImportBatches.reviewId, review.id),
+          eq(reviewImportBatches.tenantId, review.tenantId),
+          eq(reviewImportBatches.status, "draft"),
+        ),
+      ),
+    db
+      .select({ id: reviewScreeningEscalations.id })
+      .from(reviewScreeningEscalations)
+      .where(
+        and(
+          eq(reviewScreeningEscalations.reviewId, review.id),
+          eq(reviewScreeningEscalations.tenantId, review.tenantId),
+          eq(reviewScreeningEscalations.status, "open"),
+        ),
+      ),
     db
       .select({ id: reviewDirections.id })
       .from(reviewDirections)
@@ -161,6 +196,9 @@ export async function Dashboard({
                       : papers.some((p) => p.decision === "included")
                         ? ["Review included studies", "/studies?pool=included"]
                         : ["Check screening outcomes", "/screening?view=decided"];
+  const missingFullTextCount = papers.filter(
+    (p) => p.decision === "pending" && p.stage === "full_text" && p.retrieval !== "not_retrieved" && !p.pdfFileName,
+  ).length;
   return (
     <NextStep
       priority={priority}
@@ -169,6 +207,9 @@ export async function Dashboard({
       done={done}
       conflicts={conflicts}
       assigned={assigned}
+      draftImportBatches={draftSearchBatches.length}
+      openEscalations={openEscalations.length}
+      missingFullText={missingFullTextCount}
     />
   );
 }
