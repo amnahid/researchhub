@@ -8,7 +8,7 @@
 import { sha256 } from "@/lib/crypto";
 
 import { revalidatePath } from "next/cache";
-import { and, eq, inArray, isNull, max } from "drizzle-orm";
+import { and, eq, inArray, isNull, max, ne, or } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -33,7 +33,11 @@ import { hasExtractionValueChanged } from "@/lib/extraction-verification";
 import type { FormState } from "@/lib/form-state";
 import { rateLimit } from "@/lib/rate-limit";
 import { requireReviewAccess } from "@/lib/review-access";
-import { flagImpactedFindingsForExtractionValue } from "@/lib/review-impact";
+import {
+  flagImpactedFindingsForExtractionField,
+  flagImpactedFindingsForExtractionValue,
+  flagImpactedFindingsForOutcome,
+} from "@/lib/review-impact";
 import { validateReviewStudyLink } from "@/lib/reviews";
 import { denyAccess } from "@/lib/security-log";
 import { researchDestination } from "@/lib/drive-policy";
@@ -319,11 +323,86 @@ export async function deleteExtractionField(formData: FormData): Promise<FormSta
   const fieldId = String(formData.get("fieldId") ?? "");
 
   const deleted = await db.transaction(async (tx) => {
+    const [existingField] = await tx
+      .select({ id: reviewExtractionFields.id, label: reviewExtractionFields.label })
+      .from(reviewExtractionFields)
+      .where(
+        and(
+          eq(reviewExtractionFields.id, fieldId),
+          eq(reviewExtractionFields.tenantId, ctx.tenant.id),
+          eq(reviewExtractionFields.reviewId, review.id),
+        ),
+      );
+    if (!existingField) return null;
+
+    const [fieldObs, fieldEvs] = await Promise.all([
+      tx
+        .select({ id: reviewObservations.id })
+        .from(reviewObservations)
+        .where(and(eq(reviewObservations.reviewId, review.id), eq(reviewObservations.fieldId, existingField.id))),
+      tx
+        .select({ id: reviewExtractionValues.id })
+        .from(reviewExtractionValues)
+        .where(
+          and(
+            eq(reviewExtractionValues.tenantId, ctx.tenant.id),
+            eq(reviewExtractionValues.reviewId, review.id),
+            eq(reviewExtractionValues.fieldId, existingField.id),
+          ),
+        ),
+    ]);
+    const obsIds = fieldObs.map((o) => o.id);
+    const evIds = fieldEvs.map((v) => v.id);
+    const derivedFilter =
+      obsIds.length > 0 && evIds.length > 0
+        ? or(inArray(reviewOutcomes.sourceObservationId, obsIds), inArray(reviewOutcomes.replacesExtractionValueId, evIds))
+        : obsIds.length > 0
+          ? inArray(reviewOutcomes.sourceObservationId, obsIds)
+          : evIds.length > 0
+            ? inArray(reviewOutcomes.replacesExtractionValueId, evIds)
+            : null;
+    const derivedOutcomes = derivedFilter
+      ? await tx
+          .select({ id: reviewOutcomes.id, metric: reviewOutcomes.metric })
+          .from(reviewOutcomes)
+          .where(and(eq(reviewOutcomes.reviewId, review.id), derivedFilter))
+      : [];
+
+    const impact = await flagImpactedFindingsForExtractionField(tx, {
+      tenantId: ctx.tenant.id,
+      reviewId: review.id,
+      fieldId: existingField.id,
+      reason: `Extraction field "${existingField.label}" was deleted`,
+    });
+    const flaggedIds = new Set(impact.flaggedFindingIds);
+    for (const out of derivedOutcomes) {
+      const outImpact = await flagImpactedFindingsForOutcome(tx, {
+        tenantId: ctx.tenant.id,
+        reviewId: review.id,
+        outcomeId: out.id,
+        reason: `Derived measurement "${out.metric}" was removed because extraction field "${existingField.label}" was deleted`,
+      });
+      for (const fid of outImpact.flaggedFindingIds) flaggedIds.add(fid);
+    }
+    if (derivedOutcomes.length > 0) {
+      await tx
+        .delete(reviewOutcomes)
+        .where(
+          and(
+            eq(reviewOutcomes.reviewId, review.id),
+            inArray(
+              reviewOutcomes.id,
+              derivedOutcomes.map((o) => o.id),
+            ),
+          ),
+        );
+    }
+
     const [row] = await tx
       .delete(reviewExtractionFields)
       .where(
         and(
-          eq(reviewExtractionFields.id, fieldId),
+          eq(reviewExtractionFields.id, existingField.id),
           eq(reviewExtractionFields.tenantId, ctx.tenant.id),
           eq(reviewExtractionFields.reviewId, review.id),
         ),
@@ -339,19 +418,24 @@ export async function deleteExtractionField(formData: FormData): Promise<FormSta
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `removed extraction field "${row.label}"`,
+        action: `removed extraction field "${row.label}"${flaggedIds.size > 0 ? ` (${flaggedIds.size} finding${flaggedIds.size === 1 ? "" : "s"} flagged for review)` : ""}`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
       },
       tx,
     );
-    return row;
+    return { label: row.label, flaggedCount: flaggedIds.size };
   });
   if (!deleted) return { message: "Extraction field not found." };
 
   refreshTracker(ctx.basePath, review.id);
-  return { success: `Removed field "${deleted.label}"` };
+  return {
+    success:
+      deleted.flaggedCount > 0
+        ? `Removed field "${deleted.label}" (${deleted.flaggedCount} finding${deleted.flaggedCount === 1 ? "" : "s"} flagged for impact review)`
+        : `Removed field "${deleted.label}"`,
+  };
 }
 
 // ---------------- UPDATE STUDY READING, PROVENANCE & SHEET 3 GAPS ----------------
@@ -658,11 +742,14 @@ export async function saveStudyExtractionBatch(
           (priorByField.get(item.fieldId)?.revision ?? 0),
       )
     )
-      return { ok: false as const, revisions: {} as Record<string, number>, flaggedCount: 0 };
+      return { ok: false as const, error: "A teammate changed an extraction value. Copy your draft and reload to compare.", revisions: {} as Record<string, number>, flaggedCount: 0 };
 
     const nextRevisions: Record<string, number> = {};
-    let changedCount = 0;
-    let flaggedCount = 0;
+    const pendingWrites: {
+      row: (typeof upserts)[number];
+      priorRow: (typeof prior)[number] | undefined;
+      materialChanged: boolean;
+    }[] = [];
     for (const row of upserts) {
       const priorRow = priorByField.get(row.fieldId);
       if (!priorRow && row.status === "empty") {
@@ -674,7 +761,20 @@ export async function saveStudyExtractionBatch(
         nextRevisions[row.fieldId] = priorRow.revision;
         continue;
       }
+      if (priorRow?.supersededAt) {
+        return {
+          ok: false as const,
+          error: `"${row.fieldLabel}" was superseded by condition-specific measurements and is read-only. Edit the replacement rows in Repeated outcomes and excerpts instead.`,
+          revisions: {} as Record<string, number>,
+          flaggedCount: 0,
+        };
+      }
+      pendingWrites.push({ row, priorRow, materialChanged });
+    }
 
+    let changedCount = 0;
+    let flaggedCount = 0;
+    for (const { row, priorRow, materialChanged } of pendingWrites) {
       const nextRev = priorRow ? priorRow.revision + 1 : 1;
       const { fieldLabel, ...dbRow } = row;
       await tx
@@ -740,7 +840,7 @@ export async function saveStudyExtractionBatch(
     }
     return { ok: true as const, revisions: nextRevisions, flaggedCount };
   });
-  if (!saved.ok) return { message: "A teammate changed an extraction value. Copy your draft and reload to compare." };
+  if (!saved.ok) return { message: saved.error };
   refreshTracker(ctx.basePath, review.id);
   return {
     success:
@@ -862,8 +962,15 @@ export async function quickSaveExtractionCell(_prev: FormState, formData: FormDa
       .from(reviewExtractionValues)
       .where(and(eq(reviewExtractionValues.reviewId, review.id), eq(reviewExtractionValues.studyId, study.id)));
     const priorRow = prior.find((p) => p.fieldId === row.fieldId);
+    if (priorRow?.supersededAt) {
+      return {
+        ok: false as const,
+        error: `"${field.label}" was superseded by condition-specific measurements and is read-only. Edit the replacement rows in Repeated outcomes and excerpts instead.`,
+        flaggedCount: 0,
+      };
+    }
     if (Number(formData.get("revision") ?? -1) !== (priorRow?.revision ?? 0))
-      return { ok: false as const, flaggedCount: 0 };
+      return { ok: false as const, error: "A teammate changed an extraction value. Copy your draft and reload to compare.", flaggedCount: 0 };
     const materialChanged = priorRow ? hasExtractionValueChanged(priorRow, row) : true;
     const nextRev = priorRow ? priorRow.revision + 1 : 1;
     await tx
@@ -912,7 +1019,7 @@ export async function quickSaveExtractionCell(_prev: FormState, formData: FormDa
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
     return { ok: true as const, flaggedCount };
   });
-  if (!saved.ok) return { message: "A teammate changed an extraction value. Copy your draft and reload to compare." };
+  if (!saved.ok) return { message: saved.error };
   refreshTracker(ctx.basePath, review.id);
   return {
     success:
@@ -1209,7 +1316,17 @@ export async function graduatePilotExtraction(_prev: FormState, formData: FormDa
       .set({ isPilot: false, updatedAt: new Date() })
       .where(where)
       .returning({ id: reviewExtractionValues.id });
-    if (rows.length > 0) {
+    const obsWhere = and(
+      eq(reviewObservations.reviewId, review.id),
+      eq(reviewObservations.isPilot, true),
+      studyId ? eq(reviewObservations.studyId, studyId) : undefined,
+    );
+    const obsRows = await tx
+      .update(reviewObservations)
+      .set({ isPilot: false })
+      .where(obsWhere)
+      .returning({ id: reviewObservations.id });
+    if (rows.length > 0 || obsRows.length > 0) {
       await tx
         .update(literatureReviews)
         .set({ updatedAt: new Date() })
@@ -1218,7 +1335,7 @@ export async function graduatePilotExtraction(_prev: FormState, formData: FormDa
         {
           tenantId: ctx.tenant.id,
           actorId: ctx.user.id,
-          action: `graduated ${rows.length} pilot extraction value${rows.length === 1 ? "" : "s"} to formal extraction`,
+          action: `graduated ${rows.length} pilot extraction value${rows.length === 1 ? "" : "s"}${obsRows.length > 0 ? ` and ${obsRows.length} observation${obsRows.length === 1 ? "" : "s"}` : ""} to formal extraction`,
           entityType: "review",
           entityId: review.id,
           groupId: review.groupId,
@@ -1226,7 +1343,7 @@ export async function graduatePilotExtraction(_prev: FormState, formData: FormDa
         tx,
       );
     }
-    return rows.length;
+    return rows.length + obsRows.length;
   });
 
   if (updated === 0) return { message: "No pilot extraction values found to graduate." };
@@ -1247,31 +1364,14 @@ export async function verifyExtractionValue(_prev: FormState, formData: FormData
   if (decision !== "verified" && decision !== "needs_revision") {
     return { message: "Choose a valid verification status." };
   }
-
-  const [row] = await db
-    .select({
-      id: reviewExtractionValues.id,
-      status: reviewExtractionValues.status,
-      updatedById: reviewExtractionValues.updatedById,
-      fieldId: reviewExtractionValues.fieldId,
-    })
-    .from(reviewExtractionValues)
-    .where(
-      and(
-        eq(reviewExtractionValues.id, valueId),
-        eq(reviewExtractionValues.tenantId, ctx.tenant.id),
-        eq(reviewExtractionValues.reviewId, review.id),
-        eq(reviewExtractionValues.studyId, studyId),
-      ),
-    );
-  if (!row) return { message: "Extraction value not found." };
-  if (row.status === "empty") return { message: "Cannot verify an empty cell." };
-  if (row.updatedById && row.updatedById === ctx.user.id) {
-    return { message: "A second reviewer must verify values you extracted." };
+  const rawExpectedRev = String(formData.get("expectedRevision") ?? "").trim();
+  const expectedRevision = /^\d+$/.test(rawExpectedRev) ? Number.parseInt(rawExpectedRev, 10) : NaN;
+  if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
+    return { message: "Missing revision check. Reload the page and inspect the latest value before verifying." };
   }
 
-  await db.transaction(async (tx) => {
-    await tx
+  const outcome = await db.transaction(async (tx): Promise<{ ok: true } | { ok: false; message: string }> => {
+    const updated = await tx
       .update(reviewExtractionValues)
       .set({
         verificationStatus: decision,
@@ -1279,22 +1379,75 @@ export async function verifyExtractionValue(_prev: FormState, formData: FormData
         verifiedAt: new Date(),
         verificationNote: note || null,
       })
-      .where(and(eq(reviewExtractionValues.id, row.id), eq(reviewExtractionValues.tenantId, ctx.tenant.id)));
+      .where(
+        and(
+          eq(reviewExtractionValues.id, valueId),
+          eq(reviewExtractionValues.tenantId, ctx.tenant.id),
+          eq(reviewExtractionValues.reviewId, review.id),
+          eq(reviewExtractionValues.studyId, studyId),
+          eq(reviewExtractionValues.revision, expectedRevision),
+          ne(reviewExtractionValues.status, "empty"),
+          isNull(reviewExtractionValues.supersededAt),
+          or(isNull(reviewExtractionValues.updatedById), ne(reviewExtractionValues.updatedById, ctx.user.id)),
+        ),
+      )
+      .returning({ id: reviewExtractionValues.id });
+
+    if (updated.length === 0) {
+      const [current] = await tx
+        .select({
+          status: reviewExtractionValues.status,
+          updatedById: reviewExtractionValues.updatedById,
+          revision: reviewExtractionValues.revision,
+          supersededAt: reviewExtractionValues.supersededAt,
+        })
+        .from(reviewExtractionValues)
+        .where(
+          and(
+            eq(reviewExtractionValues.id, valueId),
+            eq(reviewExtractionValues.tenantId, ctx.tenant.id),
+            eq(reviewExtractionValues.reviewId, review.id),
+            eq(reviewExtractionValues.studyId, studyId),
+          ),
+        );
+      if (!current) return { ok: false, message: "Extraction value not found." };
+      if (current.status === "empty") return { ok: false, message: "Cannot verify an empty cell." };
+      if (current.supersededAt) {
+        return {
+          ok: false,
+          message: "Cannot verify a superseded extraction value. Review the replacement measurements in Repeated outcomes and excerpts instead.",
+        };
+      }
+      if (current.updatedById && current.updatedById === ctx.user.id) {
+        return { ok: false, message: "A second reviewer must verify values you extracted." };
+      }
+      if (current.revision !== expectedRevision) {
+        return {
+          ok: false,
+          message: `This value changed from rev ${expectedRevision} to rev ${current.revision}. Reload and review the latest revision before verifying.`,
+        };
+      }
+      return { ok: false, message: "Could not verify value. Reload and try again." };
+    }
+
     await logActivity(
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
         action:
           decision === "verified"
-            ? "verified an extracted value as second reviewer"
-            : "flagged an extracted value as needing revision",
+            ? `verified extraction rev ${expectedRevision} as second reviewer`
+            : `flagged extraction rev ${expectedRevision} as needing revision`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,
       },
       tx,
     );
+    return { ok: true };
   });
+
+  if (!outcome.ok) return { message: outcome.message };
 
   refreshTracker(ctx.basePath, review.id);
   return { success: decision === "verified" ? "Value verified" : "Flagged for revision" };
@@ -1304,6 +1457,30 @@ export async function verifyStudyExtractions(_prev: FormState, formData: FormDat
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
   const studyId = String(formData.get("studyId") ?? "").trim();
+  const rawExpected = String(formData.get("expectedRevisions") ?? "").trim();
+
+  const expectedRevisions: Record<string, number> = {};
+  if (!rawExpected) {
+    return { message: "Missing revision snapshot. Reload the study and review all values before batch verifying." };
+  }
+  try {
+    const parsed = JSON.parse(rawExpected) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { message: "Invalid revision snapshot." };
+    }
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 1) {
+        return { message: "Invalid revision snapshot entry." };
+      }
+      expectedRevisions[k] = v;
+    }
+  } catch {
+    return { message: "Invalid revision snapshot." };
+  }
+  const expectedEntries = Object.entries(expectedRevisions);
+  if (expectedEntries.length === 0) {
+    return { message: "No values are eligible for verification by you (values you extracted need another reviewer)." };
+  }
 
   const [study] = await db
     .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
@@ -1313,61 +1490,61 @@ export async function verifyStudyExtractions(_prev: FormState, formData: FormDat
     );
   if (!study) return { message: "Study not found." };
 
-  const candidates = await db
-    .select({
-      id: reviewExtractionValues.id,
-      status: reviewExtractionValues.status,
-      updatedById: reviewExtractionValues.updatedById,
-      verificationStatus: reviewExtractionValues.verificationStatus,
-    })
-    .from(reviewExtractionValues)
-    .where(
-      and(
-        eq(reviewExtractionValues.tenantId, ctx.tenant.id),
-        eq(reviewExtractionValues.reviewId, review.id),
-        eq(reviewExtractionValues.studyId, study.id),
-      ),
-    );
-
-  const eligibleIds = candidates
-    .filter((c) => c.status !== "empty" && c.verificationStatus !== "verified" && c.updatedById !== ctx.user.id)
-    .map((c) => c.id);
-
-  if (eligibleIds.length === 0) {
-    return { message: "No values are eligible for verification by you (values you extracted need another reviewer)." };
-  }
-
-  await db.transaction(async (tx) => {
-    await tx
-      .update(reviewExtractionValues)
-      .set({
-        verificationStatus: "verified",
-        verifiedById: ctx.user.id,
-        verifiedAt: new Date(),
-        verificationNote: "Batch verified by second reviewer",
-      })
-      .where(
-        and(
-          eq(reviewExtractionValues.tenantId, ctx.tenant.id),
-          eq(reviewExtractionValues.reviewId, review.id),
-          inArray(reviewExtractionValues.id, eligibleIds),
-        ),
+  const staleError =
+    "One or more extraction values changed since you opened this study — reload and review the latest revisions before batch verifying.";
+  const result = await db
+    .transaction(async (tx) => {
+      for (const [id, rev] of expectedEntries) {
+        const updated = await tx
+          .update(reviewExtractionValues)
+          .set({
+            verificationStatus: "verified",
+            verifiedById: ctx.user.id,
+            verifiedAt: new Date(),
+            verificationNote: "Batch verified by second reviewer",
+          })
+          .where(
+            and(
+              eq(reviewExtractionValues.id, id),
+              eq(reviewExtractionValues.tenantId, ctx.tenant.id),
+              eq(reviewExtractionValues.reviewId, review.id),
+              eq(reviewExtractionValues.studyId, study.id),
+              eq(reviewExtractionValues.revision, rev),
+              ne(reviewExtractionValues.status, "empty"),
+              ne(reviewExtractionValues.verificationStatus, "verified"),
+              isNull(reviewExtractionValues.supersededAt),
+              or(isNull(reviewExtractionValues.updatedById), ne(reviewExtractionValues.updatedById, ctx.user.id)),
+            ),
+          )
+          .returning({ id: reviewExtractionValues.id });
+        if (updated.length === 0) {
+          throw new Error("STALE_OR_INELIGIBLE");
+        }
+      }
+      await logActivity(
+        {
+          tenantId: ctx.tenant.id,
+          actorId: ctx.user.id,
+          action: `verified ${expectedEntries.length} extracted value${expectedEntries.length === 1 ? "" : "s"} for ${study.paperCode}`,
+          entityType: "review",
+          entityId: review.id,
+          groupId: review.groupId,
+        },
+        tx,
       );
-    await logActivity(
-      {
-        tenantId: ctx.tenant.id,
-        actorId: ctx.user.id,
-        action: `verified ${eligibleIds.length} extracted value${eligibleIds.length === 1 ? "" : "s"} for ${study.paperCode}`,
-        entityType: "review",
-        entityId: review.id,
-        groupId: review.groupId,
-      },
-      tx,
-    );
-  });
+      return { ok: true as const };
+    })
+    .catch((err: unknown) => {
+      if (err instanceof Error && err.message === "STALE_OR_INELIGIBLE") {
+        return { ok: false as const, message: staleError };
+      }
+      throw err;
+    });
+
+  if (!result.ok) return { message: result.message };
 
   refreshTracker(ctx.basePath, review.id);
-  return { success: `Verified ${eligibleIds.length} value${eligibleIds.length === 1 ? "" : "s"} for ${study.paperCode}` };
+  return { success: `Verified ${expectedEntries.length} value${expectedEntries.length === 1 ? "" : "s"} for ${study.paperCode}` };
 }
 
 export async function submitIndependentExtraction(_prev: FormState, formData: FormData): Promise<FormState> {
@@ -1504,150 +1681,206 @@ export async function reconcileDualExtraction(_prev: FormState, formData: FormDa
     return { message: "Enter the agreed canonical value (or mark NR/NA)." };
   }
 
-  const outcome = await db.transaction(async (tx) => {
-    const pair = await tx
-      .select()
-      .from(reviewObservations)
-      .where(
-        and(
-          eq(reviewObservations.reviewId, review.id),
-          eq(reviewObservations.studyId, study.id),
-          eq(reviewObservations.fieldId, field.id),
-        ),
-      );
-    if (pair.length < 2) {
-      return { ok: false as const, err: "Wait for both independent reviewers before reconciling." };
-    }
-
-    const now = new Date();
-    let flaggedCount = 0;
-
-    if (disposition === "kept_both_conditions") {
-      for (const obs of pair) {
-        await tx.insert(reviewOutcomes).values({
-          reviewId: review.id,
-          studyId: study.id,
-          metric: field.label.slice(0, 150),
-          value: obs.value.slice(0, 500),
-          unit: (obs.unit ?? "").slice(0, 100),
-          conditionNote: (obs.conditionNote ?? "").slice(0, 500),
-          quote: (obs.note ?? "").slice(0, 4000),
-          page: (obs.sourceLocation ?? "").slice(0, 40),
-        });
-      }
-    } else {
-      const [priorRow] = await tx
+  class AlreadyReconciledError extends Error {}
+  let outcome: { ok: true; flaggedCount: number } | { ok: false; err: string };
+  try {
+    outcome = await db.transaction(async (tx) => {
+      const pair = await tx
         .select()
-        .from(reviewExtractionValues)
-        .where(and(eq(reviewExtractionValues.studyId, study.id), eq(reviewExtractionValues.fieldId, field.id)));
-
-      let pdfVersionId: string | null = null;
-      if (pdfVersionRaw) {
-        const [pv] = await tx
-          .select({ id: studyPdfHistory.id })
-          .from(studyPdfHistory)
-          .where(and(eq(studyPdfHistory.id, pdfVersionRaw), eq(studyPdfHistory.studyId, study.id)));
-        if (pv) pdfVersionId = pv.id;
+        .from(reviewObservations)
+        .where(
+          and(
+            eq(reviewObservations.reviewId, review.id),
+            eq(reviewObservations.studyId, study.id),
+            eq(reviewObservations.fieldId, field.id),
+          ),
+        );
+      if (new Set(pair.map((p) => p.reviewerId)).size < 2) {
+        return { ok: false as const, err: "Wait for both independent reviewers before reconciling." };
+      }
+      if (pair.every((p) => Boolean(p.reconciledAt))) {
+        return { ok: false as const, err: "Dual extraction for this field has already been reconciled." };
       }
 
-      const nextRow = {
-        tenantId: ctx.tenant.id,
-        reviewId: review.id,
-        studyId: study.id,
-        fieldId: field.id,
-        status: canonicalStatus,
-        value: canonicalStatus === "extracted" ? value : null,
-        unit: canonicalStatus === "extracted" ? unit || null : null,
-        conditionNote: canonicalStatus === "extracted" ? conditionNote || null : null,
-        sourceLocation: sourceLocation || null,
-        pdfVersionId,
-        isPilot: pair.some((p) => p.isPilot),
-        verificationStatus: "verified" as const,
-        verifiedById: ctx.user.id,
-        verifiedAt: now,
-        verificationNote:
-          disposition === "agreed"
-            ? "Agreed by dual independent extraction"
-            : "Reconciled from dual independent extraction",
-        updatedById: ctx.user.id,
-        updatedAt: now,
-      };
-      const materialChanged = priorRow ? hasExtractionValueChanged(priorRow, nextRow) : true;
-      const nextRev = priorRow ? priorRow.revision + 1 : 1;
+      const now = new Date();
+      // Atomically claim the pending pair FIRST so sequential retries or concurrent
+      // sessions cannot insert duplicate condition-specific outcomes or overwrite values.
+      const claimed = await tx
+        .update(reviewObservations)
+        .set({
+          reconciledAt: now,
+          reconciledById: ctx.user.id,
+          reconciliationDisposition: disposition,
+        })
+        .where(
+          and(
+            eq(reviewObservations.reviewId, review.id),
+            eq(reviewObservations.studyId, study.id),
+            eq(reviewObservations.fieldId, field.id),
+            isNull(reviewObservations.reconciledAt),
+          ),
+        )
+        .returning({ id: reviewObservations.id });
+      if (claimed.length !== pair.length) {
+        throw new AlreadyReconciledError();
+      }
 
-      await tx
-        .insert(reviewExtractionValues)
-        .values({ ...nextRow, revision: nextRev })
-        .onConflictDoUpdate({
-          target: [reviewExtractionValues.studyId, reviewExtractionValues.fieldId],
-          set: {
-            revision: nextRev,
-            status: nextRow.status,
-            value: nextRow.value,
-            unit: nextRow.unit,
-            conditionNote: nextRow.conditionNote,
-            sourceLocation: nextRow.sourceLocation,
-            pdfVersionId: nextRow.pdfVersionId,
-            isPilot: nextRow.isPilot,
-            verificationStatus: nextRow.verificationStatus,
-            verifiedById: nextRow.verifiedById,
-            verifiedAt: nextRow.verifiedAt,
-            verificationNote: nextRow.verificationNote,
-            updatedById: nextRow.updatedById,
-            updatedAt: nextRow.updatedAt,
-          },
-        });
+      let flaggedCount = 0;
 
-      if (priorRow && materialChanged) {
-        const impact = await flagImpactedFindingsForExtractionValue(tx, {
+      if (disposition === "kept_both_conditions") {
+        const [priorRow] = await tx
+          .select()
+          .from(reviewExtractionValues)
+          .where(and(eq(reviewExtractionValues.studyId, study.id), eq(reviewExtractionValues.fieldId, field.id)));
+        const hasNonEmptyPrior = Boolean(priorRow && priorRow.status !== "empty");
+
+        for (const obs of pair) {
+          await tx.insert(reviewOutcomes).values({
+            reviewId: review.id,
+            studyId: study.id,
+            metric: field.label.slice(0, 150),
+            value: obs.value.slice(0, 500),
+            unit: (obs.unit ?? "").slice(0, 100),
+            conditionNote: (obs.conditionNote ?? "").slice(0, 500),
+            quote: (obs.note ?? "").slice(0, 4000),
+            page: (obs.sourceLocation ?? "").slice(0, 40),
+            sourceObservationId: obs.id,
+            replacesExtractionValueId: hasNonEmptyPrior && priorRow ? priorRow.id : null,
+            replacesExtractionRevision: hasNonEmptyPrior && priorRow ? priorRow.revision : null,
+          });
+        }
+        if (hasNonEmptyPrior && priorRow) {
+          const nextRev = priorRow.revision + 1;
+          await tx
+            .update(reviewExtractionValues)
+            .set({
+              revision: nextRev,
+              supersededAt: now,
+              verificationStatus: "unverified",
+              verifiedById: null,
+              verifiedAt: null,
+              verificationNote: "Superseded by condition-specific dual measurements (kept in Outcomes)",
+              updatedById: ctx.user.id,
+              updatedAt: now,
+            })
+            .where(eq(reviewExtractionValues.id, priorRow.id));
+          const impact = await flagImpactedFindingsForExtractionValue(tx, {
+            tenantId: ctx.tenant.id,
+            reviewId: review.id,
+            extractionValueId: priorRow.id,
+            reason: `${study.paperCode} · ${field.label} was superseded by condition-specific dual outcomes — update finding citations to the kept outcomes`,
+          });
+          flaggedCount = impact.flaggedFindingIds.length;
+        }
+      } else {
+        const [priorRow] = await tx
+          .select()
+          .from(reviewExtractionValues)
+          .where(and(eq(reviewExtractionValues.studyId, study.id), eq(reviewExtractionValues.fieldId, field.id)));
+
+        let pdfVersionId: string | null = null;
+        if (pdfVersionRaw) {
+          const [pv] = await tx
+            .select({ id: studyPdfHistory.id })
+            .from(studyPdfHistory)
+            .where(and(eq(studyPdfHistory.id, pdfVersionRaw), eq(studyPdfHistory.studyId, study.id)));
+          if (pv) pdfVersionId = pv.id;
+        }
+
+        const nextRow = {
           tenantId: ctx.tenant.id,
           reviewId: review.id,
-          extractionValueId: priorRow.id,
-          reason: `${study.paperCode} · ${field.label} reconciled (rev ${priorRow.revision} → rev ${nextRev})`,
-        });
-        flaggedCount = impact.flaggedFindingIds.length;
-      }
-    }
+          studyId: study.id,
+          fieldId: field.id,
+          status: canonicalStatus,
+          value: canonicalStatus === "extracted" ? value : null,
+          unit: canonicalStatus === "extracted" ? unit || null : null,
+          conditionNote: canonicalStatus === "extracted" ? conditionNote || null : null,
+          sourceLocation: sourceLocation || null,
+          pdfVersionId,
+          isPilot: pair.some((p) => p.isPilot),
+          verificationStatus: "verified" as const,
+          verifiedById: ctx.user.id,
+          verifiedAt: now,
+          verificationNote:
+            disposition === "agreed"
+              ? "Agreed by dual independent extraction"
+              : "Reconciled from dual independent extraction",
+          supersededAt: null,
+          updatedById: ctx.user.id,
+          updatedAt: now,
+        };
+        const materialChanged = priorRow ? hasExtractionValueChanged(priorRow, nextRow) : true;
+        const nextRev = priorRow ? priorRow.revision + 1 : 1;
 
-    await tx
-      .update(reviewObservations)
-      .set({
-        reconciledAt: now,
-        reconciledById: ctx.user.id,
-        reconciliationDisposition: disposition,
-      })
-      .where(
-        and(
-          eq(reviewObservations.reviewId, review.id),
-          eq(reviewObservations.studyId, study.id),
-          eq(reviewObservations.fieldId, field.id),
-        ),
+        await tx
+          .insert(reviewExtractionValues)
+          .values({ ...nextRow, revision: nextRev })
+          .onConflictDoUpdate({
+            target: [reviewExtractionValues.studyId, reviewExtractionValues.fieldId],
+            set: {
+              revision: nextRev,
+              status: nextRow.status,
+              value: nextRow.value,
+              unit: nextRow.unit,
+              conditionNote: nextRow.conditionNote,
+              sourceLocation: nextRow.sourceLocation,
+              pdfVersionId: nextRow.pdfVersionId,
+              isPilot: nextRow.isPilot,
+              verificationStatus: nextRow.verificationStatus,
+              verifiedById: nextRow.verifiedById,
+              verifiedAt: nextRow.verifiedAt,
+              verificationNote: nextRow.verificationNote,
+              supersededAt: null,
+              updatedById: nextRow.updatedById,
+              updatedAt: nextRow.updatedAt,
+            },
+          });
+
+        if (priorRow && materialChanged) {
+          const impact = await flagImpactedFindingsForExtractionValue(tx, {
+            tenantId: ctx.tenant.id,
+            reviewId: review.id,
+            extractionValueId: priorRow.id,
+            reason: `${study.paperCode} · ${field.label} reconciled (rev ${priorRow.revision} → rev ${nextRev})`,
+          });
+          flaggedCount = impact.flaggedFindingIds.length;
+        }
+      }
+
+      await logActivity(
+        {
+          tenantId: ctx.tenant.id,
+          actorId: ctx.user.id,
+          action:
+            disposition === "kept_both_conditions"
+              ? `kept both condition-specific measurements for ${study.paperCode} · ${field.label}`
+              : `reconciled dual extraction for ${study.paperCode} · ${field.label} (${disposition})`,
+          entityType: "review",
+          entityId: review.id,
+          groupId: review.groupId,
+        },
+        tx,
       );
 
-    await logActivity(
-      {
-        tenantId: ctx.tenant.id,
-        actorId: ctx.user.id,
-        action:
-          disposition === "kept_both_conditions"
-            ? `kept both condition-specific measurements for ${study.paperCode} · ${field.label}`
-            : `reconciled dual extraction for ${study.paperCode} · ${field.label} (${disposition})`,
-        entityType: "review",
-        entityId: review.id,
-        groupId: review.groupId,
-      },
-      tx,
-    );
-
-    return { ok: true as const, flaggedCount };
-  });
+      return { ok: true as const, flaggedCount };
+    });
+  } catch (err) {
+    if (err instanceof AlreadyReconciledError) {
+      outcome = { ok: false, err: "Dual extraction for this field has already been reconciled." };
+    } else {
+      throw err;
+    }
+  }
 
   if (!outcome.ok) return { message: outcome.err };
   refreshTracker(ctx.basePath, review.id);
   return {
     success:
       disposition === "kept_both_conditions"
-        ? `Saved both condition-specific measurements for ${field.label}`
+        ? outcome.flaggedCount > 0
+          ? `Saved both condition-specific measurements for ${field.label} (${outcome.flaggedCount} finding${outcome.flaggedCount === 1 ? "" : "s"} flagged for impact review)`
+          : `Saved both condition-specific measurements for ${field.label}`
         : outcome.flaggedCount > 0
           ? `Reconciled ${field.label} (${outcome.flaggedCount} finding${outcome.flaggedCount === 1 ? "" : "s"} flagged for impact review)`
           : `Reconciled and verified ${field.label}`,

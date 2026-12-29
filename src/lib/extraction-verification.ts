@@ -127,6 +127,7 @@ export function summarizeStudyExtractionVerification(
     status: string;
     isPilot?: boolean | null;
     verificationStatus?: string | null;
+    supersededAt?: Date | string | number | null;
   }[],
   observations: readonly {
     fieldId?: string | null;
@@ -143,7 +144,7 @@ export function summarizeStudyExtractionVerification(
   let unverifiedCount = 0;
 
   for (const v of values) {
-    if (v.status === "empty") continue;
+    if (v.status === "empty" || v.supersededAt) continue;
     nonEmptyCount += 1;
     if (v.isPilot) pilotCount += 1;
     const vs = v.verificationStatus ?? "unverified";
@@ -259,5 +260,215 @@ export function evaluateFinalExportReadiness({
   return {
     canExportFinal: blockers.length === 0,
     blockers,
+  };
+}
+
+export type ExtractionEvidenceEligibilityResult = {
+  eligible: boolean;
+  reason?: string;
+};
+
+export type DualExtractionFieldState = {
+  hasReconciledPair: boolean;
+};
+
+/**
+ * Returns true only when at least 2 distinct reviewers submitted non-pilot
+ * independent observations for a (study, field) and all are reconciled.
+ */
+export function isDualObservationPairReconciled(
+  observations: readonly {
+    reviewerId: string;
+    reconciledAt: Date | string | null;
+    isPilot?: boolean | null;
+  }[],
+): boolean {
+  if (observations.length < 2) return false;
+  const distinctReviewers = new Set(observations.map((o) => o.reviewerId));
+  if (distinctReviewers.size < 2) return false;
+  return observations.every((o) => Boolean(o.reconciledAt) && !o.isPilot);
+}
+
+/**
+ * Returns true when a (study, field) has been resolved by keeping two distinct,
+ * non-pilot independent observations as separate condition-specific outcomes.
+ */
+export function isDualFieldSupersededByConditionOutcomes(
+  observations: readonly {
+    reviewerId: string;
+    reconciledAt: Date | string | null;
+    isPilot?: boolean | null;
+    reconciliationDisposition?: string | null;
+  }[],
+): boolean {
+  return (
+    isDualObservationPairReconciled(observations) &&
+    observations.every((o) => o.reconciliationDisposition === "kept_both_conditions")
+  );
+}
+
+/**
+ * Single shared eligibility rule for synthesis options, finding creation/linking,
+ * final export filtering, and final-export readiness gates.
+ */
+export function evaluateExtractionEvidenceEligibility(
+  mode: "single" | "second_reviewer" | "dual_independent",
+  study: { pool: string; finalDecision: string },
+  ev: {
+    status: string;
+    isPilot?: boolean | null;
+    verificationStatus?: string | null;
+    supersededAt?: Date | string | null;
+  },
+  dualState: DualExtractionFieldState = { hasReconciledPair: false },
+): ExtractionEvidenceEligibilityResult {
+  if (study.pool !== "formal" || study.finalDecision !== "included") {
+    return { eligible: false, reason: "Only formally included studies can be cited in final synthesis." };
+  }
+  if (ev.status === "empty") {
+    return { eligible: false, reason: "Empty extraction cells cannot be cited." };
+  }
+  if (ev.supersededAt) {
+    return {
+      eligible: false,
+      reason: "This extraction value was superseded by condition-specific measurements and cannot enter synthesis or final exports.",
+    };
+  }
+  if (ev.isPilot) {
+    return { eligible: false, reason: "Pilot extraction values must be graduated to formal before entering synthesis." };
+  }
+  if (ev.verificationStatus === "needs_revision") {
+    return { eligible: false, reason: "Extraction values flagged as needing revision cannot enter synthesis." };
+  }
+  if (mode === "second_reviewer" && ev.verificationStatus !== "verified") {
+    return {
+      eligible: false,
+      reason: "Second-reviewer verification is required before this value can enter synthesis.",
+    };
+  }
+  if (mode === "dual_independent") {
+    if (!dualState.hasReconciledPair) {
+      return {
+        eligible: false,
+        reason: "Dual-independent mode requires two distinct, non-pilot, reconciled independent observations for this field.",
+      };
+    }
+    if (ev.verificationStatus !== "verified") {
+      return {
+        eligible: false,
+        reason: "Dual-independent verification must be reconciled and verified before entering synthesis.",
+      };
+    }
+  }
+  return { eligible: true };
+}
+
+/**
+ * Mode-independent eligibility check for a condition-specific outcome row.
+ * Derived outcomes retain a link to their source observation so pilot origin
+ * blocks final synthesis/export even after switching to single or second-reviewer mode.
+ */
+export function isOutcomeEligibleForFinalEvidence(
+  study: { pool: string; finalDecision: string },
+  outcome: { sourceObservationId?: string | null },
+  sourceObservation?: { isPilot?: boolean | null } | null,
+): ExtractionEvidenceEligibilityResult {
+  if (study.pool !== "formal" || study.finalDecision !== "included") {
+    return { eligible: false, reason: "Only formally included studies can be cited in final synthesis." };
+  }
+  if (outcome.sourceObservationId) {
+    if (!sourceObservation) {
+      return {
+        eligible: false,
+        reason: "The source observation for this derived measurement was deleted. Remove or re-record this measurement before final export.",
+      };
+    }
+    if (sourceObservation.isPilot) {
+      return {
+        eligible: false,
+        reason: "This measurement came from a pilot observation and must be graduated to formal before entering synthesis or final exports.",
+      };
+    }
+  }
+  return { eligible: true };
+}
+
+/**
+ * Returns true when a finding source originally cited a specific extraction value
+ * or condition-specific outcome (snapshot/revision recorded), and the target row
+ * was subsequently deleted (ON DELETE SET NULL cleared the foreign key).
+ * Distinct from an intentional whole-study citation, which has neither snapshot nor revision.
+ */
+export function isOrphanedMeasurementCitation(src: {
+  extractionValueId?: string | null;
+  outcomeId?: string | null;
+  citedRevision?: number | null;
+  citedValueSnapshot?: string | null;
+}): boolean {
+  return (
+    !src.extractionValueId &&
+    !src.outcomeId &&
+    ((src.citedRevision !== null && src.citedRevision !== undefined) || Boolean(src.citedValueSnapshot))
+  );
+}
+
+export type BlindableDualObservation = {
+  id: string;
+  fieldId: string | null;
+  reviewerId: string;
+  value: string;
+  unit: string | null;
+  conditionNote: string | null;
+  sourceLocation: string | null;
+  note: string | null;
+  isPilot: boolean;
+  reconciledAt: string | null;
+  reconciliationDisposition: string | null;
+};
+
+/**
+ * Redacts peer independent extraction observations on the SERVER before they
+ * reach the browser whenever fewer than 2 distinct reviewers have submitted
+ * for a given fieldId.
+ */
+export function redactBlindedDualObservations<T extends BlindableDualObservation>(
+  observations: readonly T[],
+  currentUserId: string,
+): {
+  observations: (T & { blinded?: boolean })[];
+  visibleReviewerIds: string[];
+} {
+  const reviewersByField = new Map<string, Set<string>>();
+  for (const o of observations) {
+    if (!o.fieldId) continue;
+    const set = reviewersByField.get(o.fieldId) ?? new Set<string>();
+    set.add(o.reviewerId);
+    reviewersByField.set(o.fieldId, set);
+  }
+
+  const visibleReviewerIds = new Set<string>();
+  const redacted = observations.map((o): T & { blinded?: boolean } => {
+    const distinctReviewers = o.fieldId ? (reviewersByField.get(o.fieldId)?.size ?? 0) : 0;
+    const isBlindedPeer = distinctReviewers < 2 && o.reviewerId !== currentUserId;
+    if (isBlindedPeer) {
+      return {
+        ...o,
+        reviewerId: "__blinded__",
+        value: "",
+        unit: null,
+        conditionNote: null,
+        sourceLocation: null,
+        note: null,
+        isPilot: false,
+        blinded: true,
+      };
+    }
+    visibleReviewerIds.add(o.reviewerId);
+    return { ...o, blinded: false };
+  });
+
+  return {
+    observations: redacted,
+    visibleReviewerIds: [...visibleReviewerIds],
   };
 }

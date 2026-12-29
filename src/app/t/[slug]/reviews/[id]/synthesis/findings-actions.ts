@@ -20,14 +20,22 @@ import {
   reviewExtractionValues,
   reviewFindings,
   reviewFindingSources,
+  reviewObservations,
   reviewOutcomes,
   reviewQuestions,
   reviewStudies,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import { formatExtractionCell } from "@/lib/extraction-templates";
+import {
+  evaluateExtractionEvidenceEligibility,
+  isDualObservationPairReconciled,
+  isOrphanedMeasurementCitation,
+  isOutcomeEligibleForFinalEvidence,
+} from "@/lib/extraction-verification";
 import type { FormState } from "@/lib/form-state";
 import { requireReviewAccess } from "@/lib/review-access";
+import { flagFindingNeedsReview } from "@/lib/review-impact";
 
 async function loadReview(formData: FormData) {
   return requireReviewAccess(formData, { actionLabel: "modify synthesis findings" });
@@ -95,7 +103,92 @@ export async function createFinding(_prev: FormState, formData: FormData): Promi
   if (!rq) return { message: "Selected research question does not belong to this review." };
 
   const extValIds = [...new Set(formData.getAll("extractionValueIds").map((v) => String(v).trim()).filter(Boolean))];
+  const outcomeIds = [...new Set(formData.getAll("outcomeIds").map((v) => String(v).trim()).filter(Boolean))];
   const studyIds = [...new Set(formData.getAll("studyIds").map((v) => String(v).trim()).filter(Boolean))];
+
+  // Validate evidence eligibility BEFORE inserting the finding (High #2)
+  const [allStudies, allObs] = await Promise.all([
+    db
+      .select({ id: reviewStudies.id, pool: reviewStudies.pool, finalDecision: reviewStudies.finalDecision, paperCode: reviewStudies.paperCode })
+      .from(reviewStudies)
+      .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id))),
+    review.extractionVerificationMode === "dual_independent" || outcomeIds.length > 0
+      ? db
+          .select({
+            id: reviewObservations.id,
+            studyId: reviewObservations.studyId,
+            fieldId: reviewObservations.fieldId,
+            reviewerId: reviewObservations.reviewerId,
+            isPilot: reviewObservations.isPilot,
+            reconciledAt: reviewObservations.reconciledAt,
+          })
+          .from(reviewObservations)
+          .where(eq(reviewObservations.reviewId, review.id))
+      : Promise.resolve([]),
+  ]);
+  const studyMap = new Map(allStudies.map((st) => [st.id, st]));
+  const obsById = new Map(allObs.map((o) => [o.id, o]));
+  const obsByStudyField = new Map<
+    string,
+    { reviewerId: string; isPilot: boolean; reconciledAt: Date | null }[]
+  >();
+  for (const o of allObs) {
+    if (!o.fieldId) continue;
+    const k = `${o.studyId}:${o.fieldId}`;
+    const arr = obsByStudyField.get(k) ?? [];
+    arr.push(o);
+    obsByStudyField.set(k, arr);
+  }
+  const hasReconciledDualPair = (sid: string, fid: string) =>
+    isDualObservationPairReconciled(obsByStudyField.get(`${sid}:${fid}`) ?? []);
+
+  if (extValIds.length > 0) {
+    const preEvRows = await db
+      .select()
+      .from(reviewExtractionValues)
+      .where(
+        and(
+          eq(reviewExtractionValues.tenantId, ctx.tenant.id),
+          eq(reviewExtractionValues.reviewId, review.id),
+          inArray(reviewExtractionValues.id, extValIds),
+        ),
+      );
+    for (const ev of preEvRows) {
+      const st = studyMap.get(ev.studyId);
+      if (!st) return { message: "Cited extraction value belongs to an invalid study." };
+      const elig = evaluateExtractionEvidenceEligibility(
+        review.extractionVerificationMode,
+        st,
+        ev,
+        { hasReconciledPair: hasReconciledDualPair(ev.studyId, ev.fieldId) },
+      );
+      if (!elig.eligible) {
+        return { message: `Cannot cite ${st.paperCode}: ${elig.reason}` };
+      }
+    }
+  }
+  if (outcomeIds.length > 0) {
+    const preOutcomes = await db
+      .select()
+      .from(reviewOutcomes)
+      .where(and(eq(reviewOutcomes.reviewId, review.id), inArray(reviewOutcomes.id, outcomeIds)));
+    for (const out of preOutcomes) {
+      const st = studyMap.get(out.studyId);
+      if (!st) return { message: "Cited measurement belongs to an invalid study." };
+      const srcObs = out.sourceObservationId ? obsById.get(out.sourceObservationId) : null;
+      const elig = isOutcomeEligibleForFinalEvidence(st, out, srcObs);
+      if (!elig.eligible) {
+        return { message: `Cannot cite ${st.paperCode} · ${out.metric}: ${elig.reason}` };
+      }
+    }
+  }
+  for (const sid of studyIds) {
+    const st = studyMap.get(sid);
+    if (!st) return { message: "Cited study does not belong to this review." };
+    if (st.pool !== "formal" || st.finalDecision !== "included") {
+      return { message: `Cannot cite ${st.paperCode}: only formally included studies can enter synthesis findings.` };
+    }
+  }
 
   await db.transaction(async (tx) => {
     const [posRow] = await tx
@@ -145,6 +238,27 @@ export async function createFinding(_prev: FormState, formData: FormData): Promi
           stance: d.sourceStance,
           pdfVersionId: ev.pdfVersionId,
           sourceLocation: ev.sourceLocation,
+        });
+      }
+    }
+
+    if (outcomeIds.length > 0) {
+      const outRows = await tx
+        .select()
+        .from(reviewOutcomes)
+        .where(and(eq(reviewOutcomes.reviewId, review.id), inArray(reviewOutcomes.id, outcomeIds)));
+      for (const out of outRows) {
+        coveredStudyIds.add(out.studyId);
+        await tx.insert(reviewFindingSources).values({
+          tenantId: ctx.tenant.id,
+          reviewId: review.id,
+          findingId: created.id,
+          studyId: out.studyId,
+          outcomeId: out.id,
+          citedRevision: out.revision,
+          citedValueSnapshot: snapshotOutcome(out),
+          stance: d.sourceStance,
+          sourceLocation: out.page || null,
         });
       }
     }
@@ -199,6 +313,7 @@ export async function addFindingSource(_prev: FormState, formData: FormData): Pr
   const findingId = String(formData.get("findingId") ?? "").trim();
   const studyId = String(formData.get("studyId") ?? "").trim();
   const extractionValueId = String(formData.get("extractionValueId") ?? "").trim();
+  const outcomeId = String(formData.get("outcomeId") ?? "").trim();
   const stanceParsed = z.enum(FINDING_SOURCE_STANCES).safeParse(String(formData.get("stance") ?? "supporting"));
   const note = String(formData.get("note") ?? "").trim().slice(0, 500);
   const stance = stanceParsed.success ? stanceParsed.data : "supporting";
@@ -215,6 +330,7 @@ export async function addFindingSource(_prev: FormState, formData: FormData): Pr
   let pdfVersionId: string | null = null;
   let sourceLocation: string | null = null;
   let resolvedEvId: string | null = null;
+  let resolvedOutcomeId: string | null = null;
 
   if (extractionValueId) {
     const [ev] = await db
@@ -228,20 +344,78 @@ export async function addFindingSource(_prev: FormState, formData: FormData): Pr
         ),
       );
     if (!ev) return { message: "Selected extraction value not found." };
+    const [evStudy] = await db
+      .select({ id: reviewStudies.id, pool: reviewStudies.pool, finalDecision: reviewStudies.finalDecision, paperCode: reviewStudies.paperCode })
+      .from(reviewStudies)
+      .where(and(eq(reviewStudies.id, ev.studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)));
+    if (!evStudy) return { message: "Study not found in this review." };
+    let hasReconciledPair = false;
+    if (review.extractionVerificationMode === "dual_independent") {
+      const obs = await db
+        .select({
+          reviewerId: reviewObservations.reviewerId,
+          isPilot: reviewObservations.isPilot,
+          reconciledAt: reviewObservations.reconciledAt,
+        })
+        .from(reviewObservations)
+        .where(
+          and(
+            eq(reviewObservations.reviewId, review.id),
+            eq(reviewObservations.studyId, ev.studyId),
+            eq(reviewObservations.fieldId, ev.fieldId),
+          ),
+        );
+      hasReconciledPair = isDualObservationPairReconciled(obs);
+    }
+    const elig = evaluateExtractionEvidenceEligibility(review.extractionVerificationMode, evStudy, ev, {
+      hasReconciledPair,
+    });
+    if (!elig.eligible) {
+      return { message: `Cannot cite ${evStudy.paperCode}: ${elig.reason}` };
+    }
     targetStudyId = ev.studyId;
     resolvedEvId = ev.id;
     citedRevision = ev.revision;
     citedValueSnapshot = snapshotExtractionValue(ev);
     pdfVersionId = ev.pdfVersionId;
     sourceLocation = ev.sourceLocation;
+  } else if (outcomeId) {
+    const [out] = await db
+      .select()
+      .from(reviewOutcomes)
+      .where(and(eq(reviewOutcomes.id, outcomeId), eq(reviewOutcomes.reviewId, review.id)));
+    if (!out) return { message: "Selected condition-specific outcome not found." };
+    const [outStudy] = await db
+      .select({ id: reviewStudies.id, pool: reviewStudies.pool, finalDecision: reviewStudies.finalDecision, paperCode: reviewStudies.paperCode })
+      .from(reviewStudies)
+      .where(and(eq(reviewStudies.id, out.studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)));
+    if (!outStudy) return { message: "Study not found in this review." };
+    const [srcObs] = out.sourceObservationId
+      ? await db
+          .select({ isPilot: reviewObservations.isPilot })
+          .from(reviewObservations)
+          .where(and(eq(reviewObservations.id, out.sourceObservationId), eq(reviewObservations.reviewId, review.id)))
+      : [];
+    const elig = isOutcomeEligibleForFinalEvidence(outStudy, out, srcObs ?? null);
+    if (!elig.eligible) {
+      return { message: `Cannot cite ${outStudy.paperCode} · ${out.metric}: ${elig.reason}` };
+    }
+    targetStudyId = out.studyId;
+    resolvedOutcomeId = out.id;
+    citedRevision = out.revision;
+    citedValueSnapshot = snapshotOutcome(out);
+    sourceLocation = out.page || null;
   }
 
-  if (!targetStudyId) return { message: "Choose a study or extraction value to link." };
+  if (!targetStudyId) return { message: "Choose a study, extraction value, or condition-specific outcome to link." };
   const [st] = await db
-    .select({ id: reviewStudies.id })
+    .select({ id: reviewStudies.id, pool: reviewStudies.pool, finalDecision: reviewStudies.finalDecision, paperCode: reviewStudies.paperCode })
     .from(reviewStudies)
     .where(and(eq(reviewStudies.id, targetStudyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)));
   if (!st) return { message: "Study not found in this review." };
+  if (st.pool !== "formal" || st.finalDecision !== "included") {
+    return { message: `Cannot cite ${st.paperCode}: only formally included studies can enter synthesis findings.` };
+  }
 
   await db.insert(reviewFindingSources).values({
     tenantId: ctx.tenant.id,
@@ -249,6 +423,7 @@ export async function addFindingSource(_prev: FormState, formData: FormData): Pr
     findingId: finding.id,
     studyId: st.id,
     extractionValueId: resolvedEvId,
+    outcomeId: resolvedOutcomeId,
     citedRevision,
     citedValueSnapshot,
     stance,
@@ -266,20 +441,30 @@ export async function removeFindingSource(formData: FormData): Promise<FormState
   const { review } = access;
   const sourceId = String(formData.get("sourceId") ?? "").trim();
 
-  const [deleted] = await db
-    .delete(reviewFindingSources)
-    .where(
-      and(
-        eq(reviewFindingSources.id, sourceId),
-        eq(reviewFindingSources.tenantId, ctx.tenant.id),
-        eq(reviewFindingSources.reviewId, review.id),
-      ),
-    )
-    .returning({ id: reviewFindingSources.id });
+  const deleted = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .delete(reviewFindingSources)
+      .where(
+        and(
+          eq(reviewFindingSources.id, sourceId),
+          eq(reviewFindingSources.tenantId, ctx.tenant.id),
+          eq(reviewFindingSources.reviewId, review.id),
+        ),
+      )
+      .returning({ id: reviewFindingSources.id, findingId: reviewFindingSources.findingId });
+    if (!row) return null;
+    await flagFindingNeedsReview(tx, {
+      tenantId: ctx.tenant.id,
+      reviewId: review.id,
+      findingId: row.findingId,
+      reason: "A cited evidence source was removed — confirm or replace this citation.",
+    });
+    return row;
+  });
   if (!deleted) return { message: "Source link not found." };
 
   refreshFindings(ctx.basePath, review.id);
-  return { success: "Removed source link" };
+  return { success: "Removed source link (finding flagged for impact review)" };
 }
 
 async function syncFindingSourceSnapshots(
@@ -339,6 +524,106 @@ async function syncFindingSourceSnapshots(
   }
 }
 
+type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function validateFindingSourcesForImpactClear(
+  tx: DbTx,
+  tenantId: string,
+  review: { id: string; extractionVerificationMode: "single" | "second_reviewer" | "dual_independent" },
+  findingId: string,
+): Promise<string | null> {
+  const sources = await tx
+    .select()
+    .from(reviewFindingSources)
+    .where(
+      and(
+        eq(reviewFindingSources.tenantId, tenantId),
+        eq(reviewFindingSources.reviewId, review.id),
+        eq(reviewFindingSources.findingId, findingId),
+      ),
+    );
+  if (sources.length === 0) {
+    return "Link at least one eligible evidence source before confirming this finding.";
+  }
+
+  const [allStudies, allEv, allOutcomes, allObs] = await Promise.all([
+    tx
+      .select({
+        id: reviewStudies.id,
+        pool: reviewStudies.pool,
+        finalDecision: reviewStudies.finalDecision,
+        paperCode: reviewStudies.paperCode,
+      })
+      .from(reviewStudies)
+      .where(and(eq(reviewStudies.tenantId, tenantId), eq(reviewStudies.reviewId, review.id))),
+    tx
+      .select()
+      .from(reviewExtractionValues)
+      .where(and(eq(reviewExtractionValues.tenantId, tenantId), eq(reviewExtractionValues.reviewId, review.id))),
+    tx.select().from(reviewOutcomes).where(eq(reviewOutcomes.reviewId, review.id)),
+    tx
+      .select({
+        id: reviewObservations.id,
+        studyId: reviewObservations.studyId,
+        fieldId: reviewObservations.fieldId,
+        reviewerId: reviewObservations.reviewerId,
+        isPilot: reviewObservations.isPilot,
+        reconciledAt: reviewObservations.reconciledAt,
+      })
+      .from(reviewObservations)
+      .where(eq(reviewObservations.reviewId, review.id)),
+  ]);
+
+  const studyMap = new Map(allStudies.map((s) => [s.id, s]));
+  const evMap = new Map(allEv.map((v) => [v.id, v]));
+  const outMap = new Map(allOutcomes.map((o) => [o.id, o]));
+  const obsById = new Map(allObs.map((o) => [o.id, o]));
+  const obsByStudyField = new Map<string, { reviewerId: string; isPilot: boolean; reconciledAt: Date | null }[]>();
+  for (const o of allObs) {
+    if (!o.fieldId) continue;
+    const k = `${o.studyId}:${o.fieldId}`;
+    const list = obsByStudyField.get(k) ?? [];
+    list.push(o);
+    obsByStudyField.set(k, list);
+  }
+
+  for (const src of sources) {
+    if (isOrphanedMeasurementCitation(src)) {
+      return "Cannot confirm finding while it references a deleted measurement or extraction value. Unlink the deleted citation and link replacement evidence first.";
+    }
+    const st = studyMap.get(src.studyId);
+    if (!st || st.pool !== "formal" || st.finalDecision !== "included") {
+      return `Cannot confirm finding while it cites non-included study${st ? ` ${st.paperCode}` : ""}. Unlink the obsolete citation first.`;
+    }
+    if (src.extractionValueId) {
+      const ev = evMap.get(src.extractionValueId);
+      if (!ev) {
+        return `Cannot confirm finding while it references a removed extraction value (${st.paperCode}). Unlink the obsolete citation first.`;
+      }
+      if (ev.supersededAt) {
+        return `Cannot confirm finding while it still cites superseded value (${st.paperCode}). Unlink the obsolete citation and link the replacement condition-specific outcome(s) first.`;
+      }
+      const elig = evaluateExtractionEvidenceEligibility(review.extractionVerificationMode, st, ev, {
+        hasReconciledPair: isDualObservationPairReconciled(obsByStudyField.get(`${ev.studyId}:${ev.fieldId}`) ?? []),
+      });
+      if (!elig.eligible) {
+        return `Cannot confirm finding while it cites ineligible evidence (${st.paperCode}): ${elig.reason}`;
+      }
+    } else if (src.outcomeId) {
+      const out = outMap.get(src.outcomeId);
+      if (!out) {
+        return `Cannot confirm finding while it references a removed measurement (${st.paperCode}). Unlink the obsolete citation first.`;
+      }
+      const srcObs = out.sourceObservationId ? obsById.get(out.sourceObservationId) : null;
+      const elig = isOutcomeEligibleForFinalEvidence(st, out, srcObs);
+      if (!elig.eligible) {
+        return `Cannot confirm finding while it cites ineligible evidence (${st.paperCode} · ${out.metric}): ${elig.reason}`;
+      }
+    }
+  }
+  return null;
+}
+
 export async function updateFinding(_prev: FormState, formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
@@ -362,7 +647,11 @@ export async function updateFinding(_prev: FormState, formData: FormData): Promi
       .where(
         and(eq(reviewFindings.id, findingId), eq(reviewFindings.tenantId, ctx.tenant.id), eq(reviewFindings.reviewId, review.id)),
       );
-    if (!existing) return null;
+    if (!existing) return { ok: false as const, err: "Finding not found." };
+    if (markImpactReviewed) {
+      const err = await validateFindingSourcesForImpactClear(tx, ctx.tenant.id, review, existing.id);
+      if (err) return { ok: false as const, err };
+    }
     const now = new Date();
     await tx
       .update(reviewFindings)
@@ -403,10 +692,10 @@ export async function updateFinding(_prev: FormState, formData: FormData): Promi
       },
       tx,
     );
-    return existing;
+    return { ok: true as const, existing };
   });
 
-  if (!updated) return { message: "Finding not found." };
+  if (!updated.ok) return { message: updated.err };
   refreshFindings(ctx.basePath, review.id);
   return { success: markImpactReviewed ? `Revised and confirmed "${title}"` : `Updated finding "${title}"` };
 }
@@ -429,7 +718,9 @@ export async function confirmFindingImpact(_prev: FormState, formData: FormData)
       .where(
         and(eq(reviewFindings.id, findingId), eq(reviewFindings.tenantId, ctx.tenant.id), eq(reviewFindings.reviewId, review.id)),
       );
-    if (!existing) return null;
+    if (!existing) return { ok: false as const, err: "Finding not found." };
+    const err = await validateFindingSourcesForImpactClear(tx, ctx.tenant.id, review, existing.id);
+    if (err) return { ok: false as const, err };
 
     const now = new Date();
     await tx
@@ -456,12 +747,12 @@ export async function confirmFindingImpact(_prev: FormState, formData: FormData)
       },
       tx,
     );
-    return existing;
+    return { ok: true as const, existing };
   });
 
-  if (!confirmed) return { message: "Finding not found." };
+  if (!confirmed.ok) return { message: confirmed.err };
   refreshFindings(ctx.basePath, review.id);
-  return { success: `Confirmed "${confirmed.title}" — impact review cleared for this finding` };
+  return { success: `Confirmed "${confirmed.existing.title}" — impact review cleared for this finding` };
 }
 
 export async function confirmAnswerImpact(_prev: FormState, formData: FormData): Promise<FormState> {

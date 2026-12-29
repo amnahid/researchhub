@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { DraftStatus, useDraftAction } from "../draft";
 import { startTransition, useEffect, useRef, useState } from "react";
 import { formatExtractionCell, type ExtractionValueStatus } from "@/lib/extraction-templates";
@@ -16,6 +17,8 @@ export function InlineExtractionCell({
   paperCode,
   field,
   cell,
+  outcomesHref,
+  replacementCount = 0,
   canContribute,
 }: {
   tenantSlug: string;
@@ -24,6 +27,8 @@ export function InlineExtractionCell({
   paperCode: string;
   field: FieldRow;
   cell?: ExtractionValueRow;
+  outcomesHref?: string;
+  replacementCount?: number;
   canContribute: boolean;
 }) {
   const toast = useToast();
@@ -101,6 +106,34 @@ export function InlineExtractionCell({
     ) : (
       <span className="text-slate-300">—</span>
     );
+
+  if (cell?.supersededAt) {
+    return (
+      <div className="space-y-1">
+        {formatted ? (
+          <div className="break-words text-slate-400 line-through">{formatted}</div>
+        ) : (
+          <span className="text-slate-400">—</span>
+        )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            title="This single cell was superseded by condition-specific measurements. Edit the replacement rows in Repeated outcomes and excerpts."
+            className="inline-flex rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900"
+          >
+            Superseded
+          </span>
+          {outcomesHref && (
+            <Link
+              href={outcomesHref}
+              className="text-[11px] font-medium text-indigo-600 underline hover:text-indigo-700"
+            >
+              Edit outcomes{replacementCount > 0 ? ` (${replacementCount})` : ""} →
+            </Link>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (!canContribute) {
     return displayContent;

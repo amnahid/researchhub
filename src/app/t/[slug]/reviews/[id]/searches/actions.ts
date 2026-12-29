@@ -12,6 +12,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
+  reviewAnswers,
   reviewImportBatches,
   reviewScreeningVotes,
   reviewStudySources,
@@ -43,6 +44,7 @@ import type { FormState } from "@/lib/form-state";
 import { fetchOpenAlexCitations, type CitationDirection } from "@/lib/openalex";
 import { rateLimit } from "@/lib/rate-limit";
 import { requireReviewAccess } from "@/lib/review-access";
+import { flagImpactedFindingsForStudy } from "@/lib/review-impact";
 import { nextPaperCodes, validateReviewReferenceLink, validateReviewStudyLink } from "@/lib/reviews";
 import {
   MAX_IMPORT_BYTES,
@@ -514,6 +516,12 @@ async function executeReleaseRecords(input: {
     .where(and(eq(libraryReferences.tenantId, tenantId), eq(libraryReferences.groupId, groupId)));
 
   const takenKeys = new Set(groupRefs.map((r) => r.key.toLowerCase()));
+  const existingStudyRefRows = await tx
+    .select({ referenceId: reviewStudies.referenceId, doi: libraryReferences.doi, paperCode: reviewStudies.paperCode })
+    .from(reviewStudies)
+    .innerJoin(libraryReferences, eq(reviewStudies.referenceId, libraryReferences.id))
+    .where(and(eq(reviewStudies.tenantId, tenantId), eq(reviewStudies.reviewId, reviewId)));
+  const existingStudyRefIds = new Set(existingStudyRefRows.map((r) => r.referenceId));
   const refIdByDoi = new Map<string, string>();
   for (const r of groupRefs) {
     const d = normalizeDoi(r.doi)?.toLowerCase();
@@ -662,7 +670,12 @@ async function executeReleaseRecords(input: {
     }
 
     const normDoi = normalizeDoi(rec.doi)?.toLowerCase() ?? null;
-    let referenceId = normDoi ? refIdByDoi.get(normDoi) : undefined;
+    const forceSeparateRef = rec.resolution === "keep_separate" || rec.resolution === "related_versions";
+    const candidateRefId = normDoi ? refIdByDoi.get(normDoi) : undefined;
+    let referenceId =
+      candidateRefId && !(forceSeparateRef && existingStudyRefIds.has(candidateRefId))
+        ? candidateRefId
+        : undefined;
     if (!referenceId) {
       const key = allocateLocalKey(
         takenKeys,
@@ -688,30 +701,33 @@ async function executeReleaseRecords(input: {
         })
         .returning({ id: libraryReferences.id });
       referenceId = newRef.id;
-      if (normDoi) refIdByDoi.set(normDoi, referenceId);
+      if (normDoi && !forceSeparateRef) refIdByDoi.set(normDoi, referenceId);
     }
 
-    const [existingLink] = await tx
-      .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode, pool: reviewStudies.pool })
-      .from(reviewStudies)
-      .where(and(eq(reviewStudies.reviewId, reviewId), eq(reviewStudies.referenceId, referenceId)));
-    if (existingLink) {
-      await recordStudySource(tx, {
-        tenantId,
-        reviewId,
-        studyId: existingLink.id,
-        searchId: validSearch?.id ?? null,
-        importBatchId,
-        discoveryMethod,
-        sourceLabel,
-        externalIdentifier: rec.doi,
-        matchKind: "exact_doi_linked",
-        addedById: userId,
-      });
-      linkedExisting++;
-      if (pool === "formal") formalDuplicateCount++;
-      continue;
+    if (!forceSeparateRef) {
+      const [existingLink] = await tx
+        .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode, pool: reviewStudies.pool })
+        .from(reviewStudies)
+        .where(and(eq(reviewStudies.reviewId, reviewId), eq(reviewStudies.referenceId, referenceId)));
+      if (existingLink) {
+        await recordStudySource(tx, {
+          tenantId,
+          reviewId,
+          studyId: existingLink.id,
+          searchId: validSearch?.id ?? null,
+          importBatchId,
+          discoveryMethod,
+          sourceLabel,
+          externalIdentifier: rec.doi,
+          matchKind: "exact_doi_linked",
+          addedById: userId,
+        });
+        linkedExisting++;
+        if (pool === "formal") formalDuplicateCount++;
+        continue;
+      }
     }
+    existingStudyRefIds.add(referenceId);
 
     const paperCode = codes[codeCursor++] ?? `P${Date.now().toString(36).slice(-4)}`;
     const [createdStudy] = await tx
@@ -974,15 +990,56 @@ export async function updateImportBatchDraft(input: {
         current.authors = authors;
         current.doi = doi;
         current.validationErrors = validationErrors;
-        if (validationErrors.length === 0 && current.classification === "invalid_metadata") {
-          current.classification = "new";
-          current.resolution = "auto_new";
-        } else if (validationErrors.length > 0) {
-          current.classification = "invalid_metadata";
-          current.resolution = "decide_later";
+        nextRecords[idx] = current;
+
+        // Reclassify the edited record against current review studies so fixed DOIs/titles
+        // update their duplicate/invalid status immediately instead of keeping stale flags.
+        const existingStudies = await loadExistingStudySnapshots(ctx.tenant.id, review.id);
+        const reclassified = classifyImportRecords(
+          nextRecords.map((r) => ({
+            citationKey: r.citationKey,
+            entryType: r.entryType as ReferenceType,
+            title: r.title,
+            authors: r.authors,
+            year: r.year,
+            venue: r.venue,
+            volume: r.volume,
+            pages: r.pages,
+            doi: r.doi,
+            url: r.url,
+            abstract: r.abstract,
+            bibtexRaw: r.bibtexRaw,
+          })),
+          existingStudies,
+          nextPool,
+        )[idx];
+        if (reclassified) {
+          const mergedErrors = [...new Set([...(reclassified.validationErrors ?? []), ...(current.validationErrors ?? [])])];
+          nextRecords[idx] = {
+            ...current,
+            classification: reclassified.classification,
+            matchedStudyId: reclassified.matchedStudyId,
+            matchedPaperCode: reclassified.matchedPaperCode,
+            matchedTitle: reclassified.matchedTitle,
+            matchedPool: reclassified.matchedPool,
+            matchedYear: reclassified.matchedYear,
+            matchedAuthors: reclassified.matchedAuthors,
+            matchedDoi: reclassified.matchedDoi,
+            matchedVenue: reclassified.matchedVenue,
+            matchedHasPdf: reclassified.matchedHasPdf,
+            matchedSourceCount: reclassified.matchedSourceCount,
+            validationErrors: mergedErrors,
+            resolution:
+              reclassified.classification === "invalid_metadata"
+                ? "decide_later"
+                : current.resolution === "keep_separate" && reclassified.classification !== "new"
+                  ? "keep_separate"
+                  : reclassified.resolution,
+          };
         }
+      } else {
+        nextRecords[idx] = current;
       }
-      nextRecords[idx] = current;
     }
   }
 
@@ -1050,6 +1107,26 @@ export async function releaseImportBatch(formData: FormData): Promise<FormState>
       },
     );
     if (!readiness.canRelease) return { ok: false, err: readiness.blockers[0] };
+
+    // Prevent "Keep separate" records from sharing an existing study's DOI in this review
+    const existingSnapshots = await loadExistingStudySnapshots(ctx.tenant.id, review.id, tx);
+    const existingByDoi = new Map<string, string>();
+    for (const s of existingSnapshots) {
+      const nd = normalizeDoi(s.doi)?.toLowerCase();
+      if (nd) existingByDoi.set(nd, s.paperCode);
+    }
+    for (const rec of batch.records) {
+      if (rec.classification === "invalid_metadata") continue;
+      if (rec.resolution === "keep_separate") {
+        const nd = normalizeDoi(rec.doi)?.toLowerCase();
+        if (nd && existingByDoi.has(nd)) {
+          return {
+            ok: false,
+            err: `Record #${rec.index + 1} shares DOI ${rec.doi} with existing study ${existingByDoi.get(nd)}. Correct or clear the DOI before keeping separate, or choose Confirm duplicate.`,
+          };
+        }
+      }
+    }
 
     const result = await executeReleaseRecords({
       tx,
@@ -1471,8 +1548,26 @@ export async function removeStudy(formData: FormData): Promise<FormState> {
     );
   if (!study) return { message: "Study not found." };
 
-  const history = await db.select().from(studyPdfHistory).where(eq(studyPdfHistory.studyId,study.id));
+  const history = await db.select().from(studyPdfHistory).where(eq(studyPdfHistory.studyId, study.id));
   await db.transaction(async (tx) => {
+    const impact = await flagImpactedFindingsForStudy(tx, {
+      tenantId: ctx.tenant.id,
+      reviewId: review.id,
+      studyId: study.id,
+      reason: `Study ${study.paperCode} was removed from the review`,
+    });
+    const answerRows = await tx
+      .select({ id: reviewAnswers.id, studyIds: reviewAnswers.studyIds })
+      .from(reviewAnswers)
+      .where(eq(reviewAnswers.reviewId, review.id));
+    for (const ans of answerRows) {
+      if (ans.studyIds.includes(study.id)) {
+        await tx
+          .update(reviewAnswers)
+          .set({ studyIds: ans.studyIds.filter((sid) => sid !== study.id) })
+          .where(eq(reviewAnswers.id, ans.id));
+      }
+    }
     await tx
       .delete(reviewStudies)
       .where(
@@ -1486,7 +1581,7 @@ export async function removeStudy(formData: FormData): Promise<FormState> {
       {
         tenantId: ctx.tenant.id,
         actorId: ctx.user.id,
-        action: `removed study ${study.paperCode} from review`,
+        action: `removed study ${study.paperCode} from review${impact.flaggedFindingIds.length > 0 ? ` (${impact.flaggedFindingIds.length} finding${impact.flaggedFindingIds.length === 1 ? "" : "s"} flagged for review)` : ""}`,
         entityType: "review",
         entityId: review.id,
         groupId: review.groupId,

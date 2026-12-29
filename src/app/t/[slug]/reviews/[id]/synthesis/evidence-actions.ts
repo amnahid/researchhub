@@ -150,6 +150,19 @@ export async function saveEvidence(fd: FormData) {
             row.quote.length > 4000)
         )
           return "Check the measurement and source fields.";
+        if (op === "remove") {
+          const [target] = await tx
+            .select({ id: reviewOutcomes.id, metric: reviewOutcomes.metric })
+            .from(reviewOutcomes)
+            .where(where);
+          if (!target) return "This measurement changed. Reload and compare before saving.";
+          await flagImpactedFindingsForOutcome(tx, {
+            tenantId: ctx.tenant.id,
+            reviewId,
+            outcomeId: target.id,
+            reason: `${study.paperCode} outcome "${target.metric}" was removed`,
+          });
+        }
         const saved =
           op === "remove"
             ? await tx.delete(reviewOutcomes).where(where).returning()
@@ -161,15 +174,12 @@ export async function saveEvidence(fd: FormData) {
                   .returning()
               : await tx.insert(reviewOutcomes).values(row).returning();
         if (!saved.length) return "This measurement changed. Reload and compare before saving.";
-        if (op === "remove" || get("id")) {
+        if (op !== "remove" && get("id")) {
           await flagImpactedFindingsForOutcome(tx, {
             tenantId: ctx.tenant.id,
             reviewId,
             outcomeId: saved[0].id,
-            reason:
-              op === "remove"
-                ? `${study.paperCode} outcome "${saved[0].metric}" was removed`
-                : `${study.paperCode} outcome "${saved[0].metric}" amended (rev ${saved[0].revision})`,
+            reason: `${study.paperCode} outcome "${saved[0].metric}" amended (rev ${saved[0].revision})`,
           });
         }
       } else if (op === "quality" || op === "extraction") {

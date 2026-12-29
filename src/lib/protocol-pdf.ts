@@ -25,14 +25,17 @@ export async function extractProtocolPagesFromFile(
       const doc = await loadingTask.promise;
       const pages: ProtocolDocumentPage[] = [];
       const maxPages = Math.min(doc.numPages, 40);
+      const { reconstructPdfPageLines } = await import("./protocol-import");
       for (let i = 1; i <= maxPages; i++) {
         const page = await doc.getPage(i);
         const content = await page.getTextContent();
-        const text = content.items
-          .map((item) => ("str" in item ? item.str : ""))
-          .join(" ")
-          .replace(/\s+/g, " ")
-          .trim();
+        const text = reconstructPdfPageLines(
+          content.items.map((item) =>
+            "str" in item
+              ? { str: item.str, hasEOL: item.hasEOL, transform: item.transform }
+              : { str: "" },
+          ),
+        );
         if (text) pages.push({ page: i, text });
       }
       await loadingTask.destroy();

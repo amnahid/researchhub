@@ -68,6 +68,7 @@ export type ExtractionValueRow = {
   verifiedById?: string | null;
   verificationNote?: string | null;
   updatedById?: string | null;
+  supersededAt?: string | null;
 };
 
 export type StudyOption = {
@@ -860,6 +861,7 @@ export function StudyFourPassReader({
                   const showRqHeading = groupByRq && isVisible && (prevVisible?.rqId ?? "__none__") !== rqGroupKey;
                   const rqMeta = field.rqId ? researchQuestions.find((q) => q.id === field.rqId) : null;
                   const existing = valueByField.get(field.id);
+                  const isSuperseded = Boolean(existing?.supersededAt);
                   const currentStatus = statuses[field.id] ?? existing?.status ?? "empty";
                   const selectedMulti = new Set(
                     (existing?.value ?? "")
@@ -882,9 +884,19 @@ export function StudyFourPassReader({
                           {rqMeta ? `${rqMeta.code}: ${rqMeta.question}` : "General / cross-RQ fields"}
                         </h4>
                       )}
-                      <div className="rounded-md border border-slate-200 bg-slate-50/50 p-3">
-                      <input type="hidden" name="fieldIds" value={field.id} />
-                      <input type="hidden" name={"revision__" + field.id} value={revisions.get(field.id) ?? 0} />
+                      <div className={cn("rounded-md border p-3", isSuperseded ? "border-amber-200 bg-amber-50/40" : "border-slate-200 bg-slate-50/50")}>
+                      {!isSuperseded && (
+                        <>
+                          <input type="hidden" name="fieldIds" value={field.id} />
+                          <input type="hidden" name={"revision__" + field.id} value={revisions.get(field.id) ?? 0} />
+                        </>
+                      )}
+                      {isSuperseded && (
+                        <div className="mb-2 rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
+                          <strong>Superseded (read-only):</strong> Replaced by condition-specific measurements. Edit the
+                          active rows in <strong>Repeated outcomes and excerpts</strong> below.
+                        </div>
+                      )}
                       {field.instructions && <p className="text-xs">{field.instructions}</p>}
                       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -907,6 +919,11 @@ export function StudyFourPassReader({
                           {field.rqId && rqCodeById.has(field.rqId) && (
                             <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
                               {rqCodeById.get(field.rqId)}
+                            </span>
+                          )}
+                          {isSuperseded && (
+                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                              Superseded
                             </span>
                           )}
                           {existing?.id && citedValueIdSet.has(existing.id) && (
@@ -933,9 +950,10 @@ export function StudyFourPassReader({
                           <div className="flex items-center gap-1">
                             <button
                               type="button"
+                              disabled={isSuperseded}
                               onClick={() => setFieldStatus(field.id, currentStatus === "nr" ? "empty" : "nr")}
                               className={cn(
-                                "rounded border px-1.5 py-0.5 text-[11px] font-semibold transition-colors",
+                                "rounded border px-1.5 py-0.5 text-[11px] font-semibold transition-colors disabled:opacity-50",
                                 currentStatus === "nr"
                                   ? "border-amber-300 bg-amber-100 text-amber-900"
                                   : "border-slate-200 bg-surface text-slate-600 hover:bg-amber-50",
@@ -945,9 +963,10 @@ export function StudyFourPassReader({
                             </button>
                             <button
                               type="button"
+                              disabled={isSuperseded}
                               onClick={() => setFieldStatus(field.id, currentStatus === "na" ? "empty" : "na")}
                               className={cn(
-                                "rounded border px-1.5 py-0.5 text-[11px] font-semibold transition-colors",
+                                "rounded border px-1.5 py-0.5 text-[11px] font-semibold transition-colors disabled:opacity-50",
                                 currentStatus === "na"
                                   ? "border-slate-400 bg-slate-200 text-slate-900"
                                   : "border-slate-200 bg-surface text-slate-600 hover:bg-slate-100",
@@ -962,9 +981,10 @@ export function StudyFourPassReader({
                           <select
                             id={statusId}
                             name={`status__${field.id}`}
+                            disabled={isSuperseded}
                             value={currentStatus}
                             onChange={(e) => setFieldStatus(field.id, e.target.value as ExtractionValueStatus)}
-                            className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900 disabled:opacity-60"
                           >
                             {Object.entries(EXTRACTION_VALUE_STATUS_LABELS).map(([val, lbl]) => (
                               <option key={val} value={val}>
@@ -977,6 +997,7 @@ export function StudyFourPassReader({
                               id={pilotId}
                               type="checkbox"
                               name={`pilot__${field.id}`}
+                              disabled={isSuperseded}
                               value="1"
                               defaultChecked={existing?.isPilot ?? false}
                               className="size-3.5 accent-indigo-600"
@@ -986,6 +1007,7 @@ export function StudyFourPassReader({
                         </div>
                       </div>
 
+                      <fieldset disabled={isSuperseded} className="min-w-0">
                       {(currentStatus === "empty" || currentStatus === "extracted") && (
                         <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                           <div className={field.fieldType === "number_unit" ? "sm:col-span-1" : "sm:col-span-2"}>
@@ -1144,6 +1166,7 @@ export function StudyFourPassReader({
                           />
                         </div>
                       )}
+                      </fieldset>
                       </div>
                     </div>
                   );

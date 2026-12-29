@@ -30,7 +30,7 @@ import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
 import { Button, Card, EmptyState, ProgressBar, cn } from "@/components/ui";
-import { deleteExternalManuscript, updateExternalManuscript } from "./actions";
+import { deleteExternalManuscript, savePrismaExceptionNote, updateExternalManuscript } from "./actions";
 import { ReviewHeader } from "../review-header";
 import {
   CreateEvidencePackageForm,
@@ -281,7 +281,7 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
 
         {/* ---------- 2. PRISMA 2020 Reconciliation ---------- */}
         <Card className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div id="prisma-reconciliation" className="scroll-mt-4 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-lg font-semibold text-slate-900">PRISMA 2020 flow reconciliation</h2>
               <p className="text-xs text-slate-600">
@@ -311,6 +311,42 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
               </div>
             ))}
           </div>
+          {review.prismaExceptionNote && (
+            <div className="rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-950">
+              <strong>Documented PRISMA exception:</strong> {review.prismaExceptionNote}
+              {!prismaReconciliation.reconciled &&
+                review.prismaExceptionSignature !== evalRes.prismaDiscrepancySignature && (
+                  <p className="mt-1 font-medium text-rose-800">
+                    Previous PRISMA exception is outdated because counts or failed checks changed. Review and save an
+                    updated note.
+                  </p>
+                )}
+            </div>
+          )}
+          {canContribute && (!prismaReconciliation.reconciled || review.prismaExceptionNote) && (
+            <details className="rounded-md border border-slate-200 bg-slate-50/50 p-2.5 text-xs">
+              <summary className="cursor-pointer font-medium text-indigo-700">
+                {review.prismaExceptionNote
+                  ? "Edit PRISMA reconciliation exception note"
+                  : "Document PRISMA reconciliation exception"}
+              </summary>
+              <ActionForm action={savePrismaExceptionNote} className="mt-2 space-y-2">
+                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                <input type="hidden" name="reviewId" value={review.id} />
+                <textarea
+                  name="prismaExceptionNote"
+                  rows={2}
+                  defaultValue={review.prismaExceptionNote ?? ""}
+                  placeholder="Explain why reported totals differ from live counts (at least 10 characters), or leave blank to clear."
+                  aria-label="PRISMA reconciliation exception note"
+                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                />
+                <Button type="submit" variant="secondary" className="px-2.5 py-1 text-xs">
+                  Save exception note
+                </Button>
+              </ActionForm>
+            </details>
+          )}
         </Card>
 
         {/* ---------- 3. External Manuscript Versions & Version-Scoped PRISMA Checklist ---------- */}
@@ -417,16 +453,18 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
                           type="url"
                           name="externalUrl"
                           defaultValue={selectedMs.externalUrl ?? ""}
+                          readOnly={confirmedCount > 0 || Boolean(selectedMs.externalUrl)}
                           placeholder="https:// (optional)"
                           aria-label={`Edit URL for v${selectedMs.versionNumber}`}
-                          className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                          className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900 read-only:bg-slate-100 read-only:text-slate-500"
                         />
                         <input
                           name="fileName"
                           defaultValue={selectedMs.fileName ?? ""}
+                          readOnly={confirmedCount > 0 || Boolean(selectedMs.fileName)}
                           placeholder="File name (optional)"
                           aria-label={`Edit file name for v${selectedMs.versionNumber}`}
-                          className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                          className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900 read-only:bg-slate-100 read-only:text-slate-500"
                         />
                         <input
                           name="notes"
@@ -435,6 +473,12 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
                           aria-label={`Edit notes for v${selectedMs.versionNumber}`}
                           className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
                         />
+                        {(confirmedCount > 0 || Boolean(selectedMs.externalUrl) || Boolean(selectedMs.fileName)) && (
+                          <p className="text-[11px] text-slate-500 sm:col-span-2 lg:col-span-4">
+                            URL and file name are locked to preserve PRISMA checklist provenance. Register a new version
+                            (v{selectedMs.versionNumber + 1}) to replace the document.
+                          </p>
+                        )}
                         <div className="sm:col-span-2 lg:col-span-4 flex justify-end">
                           <Button type="submit" variant="secondary" className="px-2.5 py-1 text-xs">
                             Save v{selectedMs.versionNumber} details

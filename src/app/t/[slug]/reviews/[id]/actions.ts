@@ -27,8 +27,10 @@ import {
   reviewChecklists,
   reviewCriteria,
   reviewExtractionFields,
+  reviewExtractionValues,
   reviewGaps,
   reviewObjectives,
+  reviewObservations,
   reviewProtocolChanges,
   reviewProtocolImports,
   reviewQuestions,
@@ -42,11 +44,13 @@ import {
   type ReviewFeatureKey,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
+import { isDualObservationPairReconciled } from "@/lib/extraction-verification";
 import type { FormState } from "@/lib/form-state";
 import { notify } from "@/lib/notify";
 import { summarizeProtocolImport } from "@/lib/protocol-import";
 import { evaluateProtocolReadiness, formatProtocolLockError } from "@/lib/protocol-readiness";
 import { requireReviewAccess } from "@/lib/review-access";
+import { flagImpactedFindingsForExtractionValue } from "@/lib/review-impact";
 import {
   FORMAL_POST_LOCK_PHASES,
   SLR_PROJECT_MILESTONES,
@@ -1129,6 +1133,81 @@ export async function saveProtocolDetails(_prev: FormState, formData: FormData):
       .update(literatureReviews)
       .set(changes)
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+
+    // When moving to a stricter extraction verification mode, invalidate prior verifications
+    // that no longer satisfy the new standard and flag any findings citing them for review.
+    const modeRank: Record<string, number> = { single: 0, second_reviewer: 1, dual_independent: 2 };
+    const prevRank = modeRank[review.extractionVerificationMode] ?? 0;
+    const nextRank = modeRank[d.extractionVerificationMode] ?? 0;
+    if (nextRank > prevRank) {
+      const [evRows, obsRows] = await Promise.all([
+        tx
+          .select({
+            id: reviewExtractionValues.id,
+            studyId: reviewExtractionValues.studyId,
+            fieldId: reviewExtractionValues.fieldId,
+            status: reviewExtractionValues.status,
+            verificationStatus: reviewExtractionValues.verificationStatus,
+            verifiedById: reviewExtractionValues.verifiedById,
+            updatedById: reviewExtractionValues.updatedById,
+          })
+          .from(reviewExtractionValues)
+          .where(
+            and(
+              eq(reviewExtractionValues.tenantId, ctx.tenant.id),
+              eq(reviewExtractionValues.reviewId, review.id),
+            ),
+          ),
+        d.extractionVerificationMode === "dual_independent"
+          ? tx
+              .select({
+                studyId: reviewObservations.studyId,
+                fieldId: reviewObservations.fieldId,
+                reviewerId: reviewObservations.reviewerId,
+                isPilot: reviewObservations.isPilot,
+                reconciledAt: reviewObservations.reconciledAt,
+              })
+              .from(reviewObservations)
+              .where(eq(reviewObservations.reviewId, review.id))
+          : Promise.resolve([]),
+      ]);
+      const obsByStudyField = new Map<
+        string,
+        { reviewerId: string; isPilot: boolean; reconciledAt: Date | null }[]
+      >();
+      for (const o of obsRows) {
+        if (!o.fieldId) continue;
+        const k = `${o.studyId}:${o.fieldId}`;
+        const list = obsByStudyField.get(k) ?? [];
+        list.push(o);
+        obsByStudyField.set(k, list);
+      }
+      for (const ev of evRows) {
+        if (ev.status === "empty" || ev.verificationStatus !== "verified") continue;
+        const validUnderNewMode =
+          d.extractionVerificationMode === "dual_independent"
+            ? isDualObservationPairReconciled(obsByStudyField.get(`${ev.studyId}:${ev.fieldId}`) ?? [])
+            : Boolean(ev.verifiedById && ev.verifiedById !== ev.updatedById);
+        if (!validUnderNewMode) {
+          await tx
+            .update(reviewExtractionValues)
+            .set({
+              verificationStatus: "unverified",
+              verifiedById: null,
+              verifiedAt: null,
+              verificationNote: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(reviewExtractionValues.id, ev.id));
+          await flagImpactedFindingsForExtractionValue(tx, {
+            tenantId: ctx.tenant.id,
+            reviewId: review.id,
+            extractionValueId: ev.id,
+            reason: `Verification mode changed from ${review.extractionVerificationMode} to ${d.extractionVerificationMode} — value must be re-verified under the new mode`,
+          });
+        }
+      }
+    }
 
     if (review.protocolLockedAt) {
       await tx.insert(reviewProtocolChanges).values({

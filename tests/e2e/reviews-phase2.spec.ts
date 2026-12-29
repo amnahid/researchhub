@@ -196,6 +196,17 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
     await expect(page.getByText("P002", { exact: true })).toBeVisible();
     await expect(page.getByRole("list").getByText("Arif Hasan")).toBeVisible();
     await expect(page.getByRole("list").getByText("Dr. Kamal Hossain")).toBeVisible();
+    // Direct adjudication without escalation or override must be refused first
+    await page.getByRole("button", { name: "Resolve conflict" }).click();
+    await expect(page.getByText(/Manager override|Request adjudication/i).first()).toBeVisible();
+
+    // Discard preserved draft if shown, then resolve via documented manager override
+    const discardBtn = page.getByRole("button", { name: "Discard draft" });
+    if (await discardBtn.isVisible().catch(() => false)) {
+      await discardBtn.click();
+    }
+    await page.getByLabel(/Override consensus workflow/).check();
+    await page.getByLabel("Resolution note").first().fill("Manager override to advance P002 to full-text.");
     await page.getByRole("button", { name: "Resolve conflict" }).click();
     await expect(page.getByText("Conflict resolved for P002")).toBeVisible();
 

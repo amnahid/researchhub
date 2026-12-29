@@ -1738,6 +1738,7 @@ export function ConflictResolveForm({
   reviewId,
   studyId,
   stage,
+  adjudicationRequested = false,
   exclusionCriteria,
   researchQuestions,
 }: {
@@ -1745,6 +1746,7 @@ export function ConflictResolveForm({
   reviewId: string;
   studyId: string;
   stage: "title_abstract" | "full_text";
+  adjudicationRequested?: boolean;
   exclusionCriteria: CriterionOption[];
   researchQuestions: RqOption[];
 }) {
@@ -1819,6 +1821,21 @@ export function ConflictResolveForm({
             </label>
           ))}
         </div>
+      )}
+
+      {!adjudicationRequested && (
+        <label className="flex items-start gap-2 rounded border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-950">
+          <input
+            type="checkbox"
+            name="adjudicationOverride"
+            value="1"
+            className="mt-0.5 size-3.5 accent-amber-600"
+          />
+          <span>
+            Override consensus workflow (direct manager adjudication — requires a written resolution note of at least
+            5 characters)
+          </span>
+        </label>
       )}
 
       <Button type="submit" disabled={pending} className="px-3 py-1.5 text-xs">

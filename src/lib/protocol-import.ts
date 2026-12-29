@@ -356,3 +356,57 @@ export const IMPORT_STATUS_META: Record<
   manual: { label: "Manually entered", badgeClass: "bg-indigo-50 text-indigo-700 ring-indigo-200" },
   rejected: { label: "Rejected", badgeClass: "bg-slate-100 text-slate-500 ring-slate-200 line-through" },
 };
+
+export type PdfTextItemLike = {
+  str?: string;
+  hasEOL?: boolean;
+  transform?: readonly number[];
+};
+
+/**
+ * Reconstructs line breaks from pdf.js text items using both `hasEOL` flags
+ * and vertical baseline (`transform[5]`) shifts so multi-field protocol PDFs
+ * parse identically to plain text instead of merging into one line.
+ */
+export function reconstructPdfPageLines(items: readonly PdfTextItemLike[]): string {
+  const lines: string[] = [];
+  let current = "";
+  let prevY: number | null = null;
+  let prevEndedLine = false;
+
+  const flush = () => {
+    const trimmed = current.replace(/[ \t]+/g, " ").trim();
+    if (trimmed) lines.push(trimmed);
+    current = "";
+  };
+
+  for (const item of items) {
+    const str = typeof item.str === "string" ? item.str : "";
+    const currY =
+      Array.isArray(item.transform) && item.transform.length >= 6 && typeof item.transform[5] === "number"
+        ? item.transform[5]
+        : null;
+
+    const yChanged = prevY !== null && currY !== null && Math.abs(currY - prevY) > 2.5;
+    if ((prevEndedLine || yChanged) && current.length > 0) {
+      flush();
+    }
+
+    if (str) {
+      if (current.length > 0 && !/\s$/.test(current) && !/^\s/.test(str)) {
+        current += " ";
+      }
+      current += str;
+    }
+
+    if (currY !== null) prevY = currY;
+    prevEndedLine = Boolean(item.hasEOL);
+    if (prevEndedLine && str.length === 0 && current.length > 0) {
+      flush();
+      prevEndedLine = false;
+    }
+  }
+  flush();
+
+  return lines.join("\n");
+}

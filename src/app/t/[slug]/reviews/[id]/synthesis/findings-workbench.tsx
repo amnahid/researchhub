@@ -21,11 +21,13 @@ export type FindingSourceDisplay = {
   studyId: string;
   paperCode: string;
   extractionValueId: string | null;
+  outcomeId?: string | null;
   fieldLabel: string | null;
   citedRevision: number | null;
   citedValueSnapshot: string | null;
   currentRevision: number | null;
   currentValueSnapshot: string | null;
+  obsoleteReason?: string | null;
   stance: FindingSourceStance;
   sourceLocation: string | null;
   note: string | null;
@@ -55,6 +57,17 @@ export type ExtractionValueOption = {
   fieldLabel: string;
   revision: number;
   summary: string;
+};
+
+export type OutcomeOption = {
+  id: string;
+  studyId: string;
+  paperCode: string;
+  metric: string;
+  value: string;
+  unit: string;
+  conditionNote: string;
+  revision: number;
 };
 
 export type FlaggedAnswerDisplay = {
@@ -343,6 +356,7 @@ export function FindingCard({
   reviewId,
   finding,
   extractionOptions,
+  outcomeOptions = [],
   studies,
   canContribute,
 }: {
@@ -350,6 +364,7 @@ export function FindingCard({
   reviewId: string;
   finding: FindingDisplay;
   extractionOptions: ExtractionValueOption[];
+  outcomeOptions?: OutcomeOption[];
   studies: { id: string; paperCode: string }[];
   canContribute: boolean;
 }) {
@@ -366,6 +381,7 @@ export function FindingCard({
   );
 
   const needsReview = finding.impactStatus === "needs_review";
+  const hasObsoleteSource = finding.sources.some((s) => Boolean(s.obsoleteReason));
 
   return (
     <div
@@ -462,6 +478,11 @@ export function FindingCard({
                     </span>
                   )}
                   {s.sourceLocation && <span className="text-slate-500">({s.sourceLocation})</span>}
+                  {s.obsoleteReason && (
+                    <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-800">
+                      {s.obsoleteReason}
+                    </span>
+                  )}
                 </div>
                 {canContribute && (
                   <ActionForm action={removeFindingSource}>
@@ -495,8 +516,8 @@ export function FindingCard({
         />
       )}
 
-      {canContribute && (studies.length > 0 || extractionOptions.length > 0) && (
-        <details className="border-t border-slate-100 pt-1.5 text-[11px]">
+      {canContribute && (studies.length > 0 || extractionOptions.length > 0 || outcomeOptions.length > 0) && (
+        <details open={hasObsoleteSource || (needsReview && finding.sources.length === 0)} className="border-t border-slate-100 pt-1.5 text-[11px]">
           <summary className="cursor-pointer text-slate-500 hover:text-indigo-700">Link another evidence source</summary>
           <form action={srcAction} className="mt-2 flex flex-wrap items-center gap-2">
             <input type="hidden" name="tenantSlug" value={tenantSlug} />
@@ -508,13 +529,30 @@ export function FindingCard({
               defaultValue=""
               className="max-w-xs rounded border border-slate-300 bg-surface px-2 py-1 text-[11px]"
             >
-              <option value="">Study-level citation only</option>
+              <option value="">Study-level or outcome citation</option>
               {extractionOptions.map((ev) => (
                 <option key={ev.id} value={ev.id}>
                   {ev.paperCode} · {ev.fieldLabel}: {ev.summary} (rev {ev.revision})
                 </option>
               ))}
             </select>
+            {outcomeOptions.length > 0 && (
+              <select
+                name="outcomeId"
+                aria-label="Condition-specific outcome to link"
+                defaultValue=""
+                className="max-w-xs rounded border border-slate-300 bg-surface px-2 py-1 text-[11px]"
+              >
+                <option value="">No condition-specific outcome</option>
+                {outcomeOptions.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.paperCode} · {o.metric}: {o.value}
+                    {o.unit ? ` ${o.unit}` : ""}
+                    {o.conditionNote ? ` [${o.conditionNote}]` : ""} (rev {o.revision})
+                  </option>
+                ))}
+              </select>
+            )}
             <select
               name="studyId"
               aria-label="Study to link"
@@ -556,6 +594,7 @@ export function AddFindingForm({
   questionId,
   questionCode,
   extractionOptions,
+  outcomeOptions = [],
   studies,
 }: {
   tenantSlug: string;
@@ -563,6 +602,7 @@ export function AddFindingForm({
   questionId: string;
   questionCode: string;
   extractionOptions: ExtractionValueOption[];
+  outcomeOptions?: OutcomeOption[];
   studies: { id: string; paperCode: string }[];
 }) {
   const toast = useToast();
@@ -676,6 +716,31 @@ export function AddFindingForm({
                   <span>
                     <strong>{ev.paperCode}</strong> · {ev.fieldLabel}: {ev.summary}{" "}
                     <span className="text-slate-400">(rev {ev.revision})</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+        )}
+        {outcomeOptions.length > 0 && (
+          <fieldset className="space-y-1">
+            <legend className="text-[11px] font-medium text-slate-700">
+              Link condition-specific outcomes
+            </legend>
+            <div className="max-h-36 space-y-1 overflow-y-auto rounded border border-slate-200 bg-surface p-2">
+              {outcomeOptions.map((o) => (
+                <label key={o.id} className="flex items-center gap-2 text-[11px] text-slate-700">
+                  <input
+                    type="checkbox"
+                    name="outcomeIds"
+                    value={o.id}
+                    className="size-3.5 accent-indigo-600"
+                  />
+                  <span>
+                    <strong>{o.paperCode}</strong> · {o.metric}: {o.value}
+                    {o.unit ? ` ${o.unit}` : ""}
+                    {o.conditionNote ? ` [${o.conditionNote}]` : ""}{" "}
+                    <span className="text-slate-400">(rev {o.revision})</span>
                   </span>
                 </label>
               ))}

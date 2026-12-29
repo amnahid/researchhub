@@ -178,9 +178,17 @@ test.describe("Systematic literature reviews (Release 6)", () => {
   test("traces an amended extraction value to two findings, confirming one leaves the other pending and blocks final export", async ({
     page,
   }) => {
-    // Satisfy Release 7 comprehensive final-export prerequisite: no pending formal screening records
+    test.setTimeout(60_000);
+    // Satisfy Release 7 & stabilization final-export prerequisites so this test isolates finding-amendment impact review
+    await dbQuery("UPDATE literature_reviews SET extraction_verification_mode='single' WHERE id='review-uav-vio'");
+    await dbQuery("UPDATE review_extraction_values SET is_pilot=0 WHERE review_id='review-uav-vio'");
     await dbQuery("UPDATE review_studies SET final_decision='excluded_ta' WHERE review_id='review-uav-vio' AND paper_code='P002'");
     await login(page, "arif@lab.test");
+    await page.goto(tPath("/reviews/review-uav-vio/reporting"), { waitUntil: "networkidle" });
+    await page.locator("summary", { hasText: "Document PRISMA reconciliation exception" }).click();
+    await page.getByLabel("PRISMA reconciliation exception note").fill("Seeded aggregate counts used for isolated E2E finding impact check.");
+    await page.getByRole("button", { name: "Save exception note" }).click();
+    await expect(page.getByText("PRISMA reconciliation exception saved")).toBeVisible();
 
     // Extract P001 Localization Accuracy = 0.12 m RMSE (rev 1)
     await page.goto(tPath("/reviews/review-uav-vio/studies?sheet=extraction&pool=included"), {

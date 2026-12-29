@@ -57,14 +57,26 @@ export function DuplicateComparisonCard({
   record,
   resolution,
   onResolve,
+  onSaveFields,
   disabled,
 }: {
   record: ImportBatchRecord;
   resolution: ImportRecordResolution;
   onResolve: (next: ImportRecordResolution) => void;
+  onSaveFields?: (fields: { title: string; year: string; authors: string; doi: string }) => void;
   disabled?: boolean;
 }) {
   const badge = classificationBadge(record.classification);
+  const [title, setTitle] = useState(record.title);
+  const [year, setYear] = useState(record.year ? String(record.year) : "");
+  const [authors, setAuthors] = useState(record.authors ?? "");
+  const [doi, setDoi] = useState(record.doi ?? "");
+  const hasSameDoi = Boolean(
+    record.doi &&
+      record.matchedDoi &&
+      record.doi.trim().toLowerCase() === record.matchedDoi.trim().toLowerCase(),
+  );
+  const shouldOpenEditor = resolution === "keep_separate" && hasSameDoi;
   return (
     <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/40 p-3 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -134,6 +146,66 @@ export function DuplicateComparisonCard({
           </button>
         ))}
       </div>
+
+      {onSaveFields && (
+        <details open={shouldOpenEditor} className="rounded-md border border-slate-200 bg-surface/80 p-2 text-xs">
+          <summary className="cursor-pointer font-medium text-indigo-700">
+            Edit / clear DOI &amp; metadata
+          </summary>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            <input
+              type="text"
+              value={doi}
+              onChange={(e) => setDoi(e.target.value)}
+              placeholder="DOI (leave blank to clear)"
+              aria-label={`Edit DOI for record ${record.index + 1}`}
+              className="rounded border border-slate-300 bg-surface px-2 py-1 text-slate-900"
+            />
+            <input
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Title"
+              aria-label={`Edit title for record ${record.index + 1}`}
+              className="rounded border border-slate-300 bg-surface px-2 py-1 text-slate-900"
+            />
+            <input
+              type="text"
+              value={year}
+              onChange={(e) => setYear(e.target.value)}
+              placeholder="Year"
+              aria-label={`Edit year for record ${record.index + 1}`}
+              className="rounded border border-slate-300 bg-surface px-2 py-1 text-slate-900"
+            />
+            <input
+              type="text"
+              value={authors}
+              onChange={(e) => setAuthors(e.target.value)}
+              placeholder="Authors"
+              aria-label={`Edit authors for record ${record.index + 1}`}
+              className="rounded border border-slate-300 bg-surface px-2 py-1 text-slate-900"
+            />
+          </div>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onSaveFields({ title, year, authors, doi })}
+              className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              Save &amp; reclassify
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => setDoi("")}
+              className="rounded-md border border-slate-300 bg-surface px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              Clear DOI
+            </button>
+          </div>
+        </details>
+      )}
     </div>
   );
 }
@@ -425,11 +497,12 @@ export function DraftImportQueueCard({
                     ) {
                       return (
                         <DuplicateComparisonCard
-                          key={rec.index}
+                          key={`${rec.index}:${rec.doi ?? ""}:${rec.title}`}
                           record={rec}
                           resolution={rec.resolution}
                           disabled={pending}
                           onResolve={(resolution) => mutate({ recordIndex: rec.index, resolution })}
+                          onSaveFields={(editFields) => mutate({ recordIndex: rec.index, editFields })}
                         />
                       );
                     }

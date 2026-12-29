@@ -8,7 +8,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { and, asc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -248,6 +248,7 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
             .update(reviewStudies)
             .set({
               screeningStage: "full_text",
+              adjudicationRequestedAt: null,
               fullTextStatus: study.fullTextStatus === "unknown" ? "sought" : study.fullTextStatus,
               readingStatus: "full_text_needed",
               updatedAt: new Date(),
@@ -328,6 +329,7 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
             .update(reviewStudies)
             .set({
               screeningStage: "full_text",
+              adjudicationRequestedAt: null,
               fullTextStatus: study.fullTextStatus === "unknown" ? "sought" : study.fullTextStatus,
               readingStatus: "full_text_needed",
               updatedAt: new Date(),
@@ -505,6 +507,13 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
       new Set(votes.map((v) => v.criterionId || v.reason?.toLowerCase())).size > 1;
     if (review.screeningMode !== "dual_blind" || (!disagreement && state !== "conflict"))
       return { ok: false, err: "There is no active conflict for this study." };
+    const adjudicationOverride = formData.get("adjudicationOverride") === "1";
+    if (!study.adjudicationRequestedAt && (!adjudicationOverride || d.reason.length < 5)) {
+      return {
+        ok: false,
+        err: "Request adjudication from reviewers or check Manager override with a rationale (at least 5 characters) before adjudicating directly.",
+      };
+    }
     const validForStage =
       study.screeningStage === "title_abstract"
         ? ["advance_ft", "excluded_ta", "background_only"].includes(d.resolution)
@@ -528,6 +537,7 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
         .update(reviewStudies)
         .set({
           screeningStage: "full_text",
+          adjudicationRequestedAt: null,
           finalDecision: "pending",
           fullTextStatus: study.fullTextStatus === "unknown" ? "sought" : study.fullTextStatus,
           readingStatus: "full_text_needed",
@@ -805,11 +815,17 @@ export async function reopenStudyScreening(formData: FormData): Promise<FormStat
       .update(reviewStudies)
       .set({
         screeningStage: d.targetStage,
+        screeningRound: sql`${reviewStudies.screeningRound} + 1`,
         finalDecision: "pending",
         readingStatus: d.targetStage === "full_text" ? "full_text_needed" : "not_screened",
         fullTextStatus: d.targetStage === "full_text" ? (study.pdfFileName ? "retrieved" : "sought") : "unknown",
         exclusionCriterionId: null,
         exclusionReason: null,
+        adjudicationRequestedAt: null,
+        resolvedById: null,
+        resolvedAt: null,
+        resolutionNote: null,
+        resolutionMethod: null,
         updatedAt: new Date(),
       })
       .where(and(eq(reviewStudies.id, study.id), eq(reviewStudies.tenantId, ctx.tenant.id)));
@@ -1461,7 +1477,7 @@ export async function postConflictMessage(_prev: FormState, formData: FormData):
   if (!stageParsed.success || !body) return { message: "Write a discussion comment first." };
 
   const [study] = await db
-    .select({ id: reviewStudies.id })
+    .select({ id: reviewStudies.id, screeningRound: reviewStudies.screeningRound })
     .from(reviewStudies)
     .where(
       and(eq(reviewStudies.id, studyId), eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id)),
@@ -1476,6 +1492,7 @@ export async function postConflictMessage(_prev: FormState, formData: FormData):
     reviewId: review.id,
     studyId: study.id,
     stage: stageParsed.data,
+    screeningRound: study.screeningRound,
     authorId: ctx.user.id,
     kind: "comment",
     body,
@@ -1500,7 +1517,12 @@ export async function proposeConflictConsensus(_prev: FormState, formData: FormD
   if (!d.reason) return { message: "Explain the rationale for your consensus proposal." };
 
   const [study] = await db
-    .select({ id: reviewStudies.id, screeningStage: reviewStudies.screeningStage, finalDecision: reviewStudies.finalDecision })
+    .select({
+      id: reviewStudies.id,
+      screeningStage: reviewStudies.screeningStage,
+      screeningRound: reviewStudies.screeningRound,
+      finalDecision: reviewStudies.finalDecision,
+    })
     .from(reviewStudies)
     .where(
       and(eq(reviewStudies.id, d.studyId), eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id)),
@@ -1532,6 +1554,7 @@ export async function proposeConflictConsensus(_prev: FormState, formData: FormD
     reviewId: review.id,
     studyId: study.id,
     stage: study.screeningStage,
+    screeningRound: study.screeningRound,
     authorId: ctx.user.id,
     kind: "consensus_proposal",
     body: d.reason,
@@ -1580,6 +1603,12 @@ export async function confirmConflictConsensus(_prev: FormState, formData: FormD
     if (!study || study.pool !== "formal" || study.finalDecision !== "pending") {
       return { ok: false, err: "This study is no longer pending." };
     }
+    if (proposal.stage !== study.screeningStage || proposal.screeningRound !== study.screeningRound) {
+      return {
+        ok: false,
+        err: `This consensus proposal belongs to an earlier screening round (round ${proposal.screeningRound}). Submit a new proposal for round ${study.screeningRound}.`,
+      };
+    }
 
     const votes = await tx
       .select()
@@ -1624,6 +1653,7 @@ export async function confirmConflictConsensus(_prev: FormState, formData: FormD
         .update(reviewStudies)
         .set({
           screeningStage: "full_text",
+          adjudicationRequestedAt: null,
           fullTextStatus: study.fullTextStatus === "unknown" ? "sought" : study.fullTextStatus,
           readingStatus: "full_text_needed",
           resolvedById: ctx.user.id,
@@ -1702,6 +1732,7 @@ export async function confirmConflictConsensus(_prev: FormState, formData: FormD
       reviewId: review.id,
       studyId: study.id,
       stage: study.screeningStage,
+      screeningRound: study.screeningRound,
       authorId: ctx.user.id,
       kind: "consensus_confirm",
       body: `Confirmed consensus: ${resolution.replace(/_/g, " ")}`,
@@ -1737,7 +1768,12 @@ export async function requestAdjudication(_prev: FormState, formData: FormData):
     .slice(0, 500);
 
   const [study] = await db
-    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode, screeningStage: reviewStudies.screeningStage })
+    .select({
+      id: reviewStudies.id,
+      paperCode: reviewStudies.paperCode,
+      screeningStage: reviewStudies.screeningStage,
+      screeningRound: reviewStudies.screeningRound,
+    })
     .from(reviewStudies)
     .where(
       and(eq(reviewStudies.id, studyId), eq(reviewStudies.reviewId, review.id), eq(reviewStudies.tenantId, ctx.tenant.id)),
@@ -1757,6 +1793,7 @@ export async function requestAdjudication(_prev: FormState, formData: FormData):
       reviewId: review.id,
       studyId: study.id,
       stage: study.screeningStage,
+      screeningRound: study.screeningRound,
       authorId: ctx.user.id,
       kind: "adjudication_request",
       body: note || "Escalated unresolved conflict to adjudicator.",

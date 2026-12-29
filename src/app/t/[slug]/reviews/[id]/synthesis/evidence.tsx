@@ -2,6 +2,7 @@ import { DraftForm } from "../draft";
 import { eq, and } from "drizzle-orm";
 import { db } from "@/db";
 import {
+  literatureReviews,
   QUALITY_JUDGMENTS,
   reviewQualityCriteria,
   reviewObservations,
@@ -15,6 +16,12 @@ import {
   reviewStudies,
 } from "@/db/schema";
 import { formatExtractionCell } from "@/lib/extraction-templates";
+import {
+  evaluateExtractionEvidenceEligibility,
+  isDualObservationPairReconciled,
+  isOrphanedMeasurementCitation,
+  isOutcomeEligibleForFinalEvidence,
+} from "@/lib/extraction-verification";
 import { Card, Button } from "@/components/ui";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
@@ -26,6 +33,7 @@ import {
   type ExtractionValueOption,
   type FindingDisplay,
   type FlaggedAnswerDisplay,
+  type OutcomeOption,
 } from "./findings-workbench";
 import { rubrics, summarizeNumbers } from "./methods";
 const input = "w-full rounded border border-slate-300 bg-surface px-2 py-1.5";
@@ -40,7 +48,14 @@ function ids(s: Scope, op: string, studyId = "") {
     </>
   );
 }
-export async function Measurements(s: Scope & { studyId: string; userId: string }) {
+export async function Measurements(
+  s: Scope & {
+    studyId: string;
+    userId: string;
+    showIndependentPanel?: boolean;
+    supersededFieldLabels?: string[];
+  },
+) {
   const { studyId, reviewId } = s;
   const [rows, observations, criteria, fields] = await Promise.all([
     db
@@ -71,16 +86,34 @@ export async function Measurements(s: Scope & { studyId: string; userId: string 
       ).map(([key, label]) => (
         <label key={key}>
           {label}
-          <input className={input} required={key === "metric" || key === "value"} name={key} defaultValue={row?.[key]} />
+          <input
+            className={input}
+            required={key === "metric" || key === "value"}
+            name={key}
+            defaultValue={
+              row?.[key] ??
+              (key === "metric" && rows.length === 0 && s.supersededFieldLabels?.length === 1
+                ? s.supersededFieldLabels[0]
+                : undefined)
+            }
+          />
         </label>
       ))}
       <Button type="submit">{row ? "Update measurement" : "Add measurement"}</Button>
     </DraftForm>
   );
   return (
+    <div id="repeated-outcomes">
     <Card className="space-y-3 text-sm">
       <details>
         <summary className="cursor-pointer font-semibold">Repeated outcomes and excerpts ({rows.length})</summary>
+        {rows.length === 0 && s.supersededFieldLabels && s.supersededFieldLabels.length > 0 && (
+          <p className="my-2 rounded border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900">
+            No active replacement measurements remain. Prior single-cell value(s) for{" "}
+            <strong>{s.supersededFieldLabels.join(", ")}</strong> are preserved as read-only superseded history — record
+            replacement measurement(s) below to restore them for synthesis and exports.
+          </p>
+        )}
         {rows.map((row) => (
           <details className="my-3 border-b pb-2" key={row.id}>
             <summary>
@@ -106,7 +139,7 @@ export async function Measurements(s: Scope & { studyId: string; userId: string 
         ))}
         {s.canContribute && form()}
       </details>
-      {s.canContribute && (
+      {s.canContribute && (s.showIndependentPanel ?? true) && (
         <details>
           <summary className="cursor-pointer font-semibold">Independent extraction and appraisal</summary>
           <p className="py-2">
@@ -200,6 +233,7 @@ export async function Measurements(s: Scope & { studyId: string; userId: string 
         </details>
       )}
     </Card>
+    </div>
   );
 }
 export function RubricPicker(s: Scope) {
@@ -220,7 +254,11 @@ export function RubricPicker(s: Scope) {
   ) : null;
 }
 export async function Answers(s: Scope) {
-  const [questions, answers, studies, findings, findingSources, extFields, extValues] = await Promise.all([
+  const [[rev], questions, answers, studies, findings, findingSources, extFields, extValues, observations, outcomes] = await Promise.all([
+    db
+      .select({ extractionVerificationMode: literatureReviews.extractionVerificationMode })
+      .from(literatureReviews)
+      .where(eq(literatureReviews.id, s.reviewId)),
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, s.reviewId)),
     db.select().from(reviewAnswers).where(eq(reviewAnswers.reviewId, s.reviewId)),
     db
@@ -237,15 +275,41 @@ export async function Answers(s: Scope) {
     db.select().from(reviewFindingSources).where(eq(reviewFindingSources.reviewId, s.reviewId)),
     db.select().from(reviewExtractionFields).where(eq(reviewExtractionFields.reviewId, s.reviewId)),
     db.select().from(reviewExtractionValues).where(eq(reviewExtractionValues.reviewId, s.reviewId)),
+    db.select().from(reviewObservations).where(eq(reviewObservations.reviewId, s.reviewId)),
+    db.select().from(reviewOutcomes).where(eq(reviewOutcomes.reviewId, s.reviewId)),
   ]);
 
+  const verificationMode = rev?.extractionVerificationMode ?? "single";
+  const studyById = new Map(studies.map((st) => [st.id, st]));
   const codeByStudyId = new Map(studies.map((st) => [st.id, st.paperCode]));
   const fieldById = new Map(extFields.map((f) => [f.id, f]));
   const evById = new Map(extValues.map((ev) => [ev.id, ev]));
+  const outcomeById = new Map(outcomes.map((o) => [o.id, o]));
+  const obsById = new Map(observations.map((o) => [o.id, o]));
   const qCodeById = new Map(questions.map((q) => [q.id, q.code]));
 
+  const obsByStudyField = new Map<string, (typeof observations)[number][]>();
+  for (const o of observations) {
+    if (!o.fieldId) continue;
+    const key = `${o.studyId}:${o.fieldId}`;
+    const list = obsByStudyField.get(key) ?? [];
+    list.push(o);
+    obsByStudyField.set(key, list);
+  }
+  const hasReconciledDualPair = (studyId: string, fieldId: string) =>
+    isDualObservationPairReconciled(obsByStudyField.get(`${studyId}:${fieldId}`) ?? []);
+
   const extractionOptions: ExtractionValueOption[] = extValues
-    .filter((ev) => ev.status !== "empty" && codeByStudyId.has(ev.studyId) && fieldById.has(ev.fieldId))
+    .filter((ev) => {
+      const st = studyById.get(ev.studyId);
+      if (!st || !fieldById.has(ev.fieldId)) return false;
+      return evaluateExtractionEvidenceEligibility(
+        verificationMode,
+        st,
+        ev,
+        { hasReconciledPair: hasReconciledDualPair(ev.studyId, ev.fieldId) },
+      ).eligible;
+    })
     .map((ev) => ({
       id: ev.id,
       studyId: ev.studyId,
@@ -255,6 +319,24 @@ export async function Answers(s: Scope) {
       summary:
         formatExtractionCell(ev) ||
         (ev.status === "nr" ? "NR (Not reported)" : ev.status === "na" ? "NA (Not applicable)" : "Empty"),
+    }));
+
+  const outcomeOptions: OutcomeOption[] = outcomes
+    .filter((out) => {
+      const st = studyById.get(out.studyId);
+      if (!st) return false;
+      const srcObs = out.sourceObservationId ? obsById.get(out.sourceObservationId) : null;
+      return isOutcomeEligibleForFinalEvidence(st, out, srcObs).eligible;
+    })
+    .map((out) => ({
+      id: out.id,
+      studyId: out.studyId,
+      paperCode: codeByStudyId.get(out.studyId)!,
+      metric: out.metric,
+      value: out.value,
+      unit: out.unit,
+      conditionNote: out.conditionNote,
+      revision: out.revision,
     }));
 
   const findingDisplays: FindingDisplay[] = findings.map((f) => ({
@@ -274,21 +356,47 @@ export async function Answers(s: Scope) {
     sources: findingSources
       .filter((src) => src.findingId === f.id)
       .map((src) => {
+        const st = studyById.get(src.studyId);
         const ev = src.extractionValueId ? evById.get(src.extractionValueId) : undefined;
+        const out = src.outcomeId ? outcomeById.get(src.outcomeId) : undefined;
         const field = ev ? fieldById.get(ev.fieldId) : undefined;
+        let obsoleteReason: string | null = null;
+        if (isOrphanedMeasurementCitation(src)) {
+          obsoleteReason = "Deleted measurement — unlink and replace citation";
+        } else if (src.extractionValueId) {
+          if (!ev) obsoleteReason = "Removed extraction value — unlink";
+          else if (ev.supersededAt) obsoleteReason = "Superseded — unlink and cite replacement outcome(s)";
+          else if (st) {
+            const elig = evaluateExtractionEvidenceEligibility(verificationMode, st, ev, {
+              hasReconciledPair: hasReconciledDualPair(ev.studyId, ev.fieldId),
+            });
+            if (!elig.eligible) obsoleteReason = elig.reason ?? "Ineligible extraction value";
+          }
+        } else if (src.outcomeId) {
+          if (!out) obsoleteReason = "Removed measurement — unlink";
+          else if (st) {
+            const srcObs = out.sourceObservationId ? obsById.get(out.sourceObservationId) : null;
+            const elig = isOutcomeEligibleForFinalEvidence(st, out, srcObs);
+            if (!elig.eligible) obsoleteReason = elig.reason ?? "Ineligible measurement";
+          }
+        }
         return {
           id: src.id,
           studyId: src.studyId,
           paperCode: codeByStudyId.get(src.studyId) ?? "Removed study",
           extractionValueId: src.extractionValueId,
-          fieldLabel: field?.label ?? null,
+          outcomeId: src.outcomeId,
+          fieldLabel: field?.label ?? out?.metric ?? null,
           citedRevision: src.citedRevision,
           citedValueSnapshot: src.citedValueSnapshot,
-          currentRevision: ev?.revision ?? null,
+          currentRevision: ev?.revision ?? out?.revision ?? null,
           currentValueSnapshot: ev
             ? formatExtractionCell(ev) ||
               (ev.status === "nr" ? "NR (Not reported)" : ev.status === "na" ? "NA (Not applicable)" : "Empty")
-            : null,
+            : out
+              ? `${out.value}${out.unit ? ` ${out.unit}` : ""}${out.conditionNote ? ` [${out.conditionNote}]` : ""}`
+              : null,
+          obsoleteReason,
           stance: src.stance,
           sourceLocation: src.sourceLocation,
           note: src.note,
@@ -345,6 +453,7 @@ export async function Answers(s: Scope) {
                       reviewId={s.reviewId}
                       finding={f}
                       extractionOptions={extractionOptions}
+                      outcomeOptions={outcomeOptions}
                       studies={studyOpts}
                       canContribute={s.canContribute}
                     />
@@ -358,6 +467,7 @@ export async function Answers(s: Scope) {
                   questionId={q.id}
                   questionCode={q.code}
                   extractionOptions={extractionOptions}
+                  outcomeOptions={outcomeOptions}
                   studies={studyOpts}
                 />
               )}

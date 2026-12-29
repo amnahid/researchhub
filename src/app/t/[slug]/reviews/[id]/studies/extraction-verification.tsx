@@ -37,6 +37,7 @@ export type VerificationValueItem = {
   verifiedById: string | null;
   verificationNote: string | null;
   updatedById: string | null;
+  supersededAt?: string | null;
 };
 
 export type DualObservationItem = {
@@ -51,6 +52,7 @@ export type DualObservationItem = {
   isPilot: boolean;
   reconciledAt: string | null;
   reconciliationDisposition: string | null;
+  blinded?: boolean;
 };
 
 export function PilotCalibrationBar({
@@ -58,6 +60,7 @@ export function PilotCalibrationBar({
   reviewId,
   studyId,
   pilotValueCount,
+  pilotObservationCount = 0,
   pilotStudyCount,
   canContribute,
 }: {
@@ -65,6 +68,7 @@ export function PilotCalibrationBar({
   reviewId: string;
   studyId?: string;
   pilotValueCount: number;
+  pilotObservationCount?: number;
   pilotStudyCount?: number;
   canContribute: boolean;
 }) {
@@ -81,10 +85,18 @@ export function PilotCalibrationBar({
 
   if (pilotValueCount === 0) return null;
 
+  const cellCount = Math.max(0, pilotValueCount - pilotObservationCount);
+  const summaryLabel =
+    pilotObservationCount > 0 && cellCount > 0
+      ? `${cellCount} pilot value${cellCount === 1 ? "" : "s"} and ${pilotObservationCount} pilot observation${pilotObservationCount === 1 ? "" : "s"}`
+      : pilotObservationCount > 0
+        ? `${pilotObservationCount} pilot observation${pilotObservationCount === 1 ? "" : "s"}`
+        : `${pilotValueCount} pilot value${pilotValueCount === 1 ? "" : "s"}`;
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 text-xs text-indigo-950">
       <div>
-        <strong>Pilot extraction active:</strong> {pilotValueCount} pilot value{pilotValueCount === 1 ? "" : "s"}
+        <strong>Pilot extraction active:</strong> {summaryLabel}
         {pilotStudyCount !== undefined
           ? ` across ${pilotStudyCount} stud${pilotStudyCount === 1 ? "y" : "ies"}`
           : ""}
@@ -176,6 +188,7 @@ function VerificationRow({
             <input type="hidden" name="reviewId" value={reviewId} />
             <input type="hidden" name="studyId" value={studyId} />
             <input type="hidden" name="valueId" value={item.id} />
+            <input type="hidden" name="expectedRevision" value={item.revision} />
             <input
               type="text"
               name="verificationNote"
@@ -249,10 +262,12 @@ export function SecondReviewerPanel({
     undefined,
   );
 
-  const nonEmpty = items.filter((i) => i.status !== "empty");
-  const eligibleCount = nonEmpty.filter(
+  const nonEmpty = items.filter((i) => i.status !== "empty" && !i.supersededAt);
+  const eligibleItems = nonEmpty.filter(
     (i) => i.verificationStatus !== "verified" && i.updatedById !== currentUserId,
-  ).length;
+  );
+  const eligibleCount = eligibleItems.length;
+  const expectedRevisionsJson = JSON.stringify(Object.fromEntries(eligibleItems.map((i) => [i.id, i.revision])));
   const verifiedCount = nonEmpty.filter((i) => i.verificationStatus === "verified").length;
 
   return (
@@ -271,6 +286,7 @@ export function SecondReviewerPanel({
             <input type="hidden" name="tenantSlug" value={tenantSlug} />
             <input type="hidden" name="reviewId" value={reviewId} />
             <input type="hidden" name="studyId" value={studyId} />
+            <input type="hidden" name="expectedRevisions" value={expectedRevisionsJson} />
             <Button type="submit" variant="secondary" disabled={batchPending} className="px-3 py-1.5 text-xs">
               {batchPending ? "Verifying…" : `Verify all eligible values (${eligibleCount})`}
             </Button>
@@ -337,9 +353,10 @@ function DualReconcileCard({
     undefined,
   );
 
-  const mine = pair.find((o) => o.reviewerId === currentUserId);
-  const reconciled = pair.length >= 2 && pair.every((o) => Boolean(o.reconciledAt));
-  if (pair.length < 2) {
+  const mine = pair.find((o) => !o.blinded && o.reviewerId === currentUserId);
+  const hasBlinded = pair.some((o) => o.blinded);
+  const reconciled = !hasBlinded && pair.length >= 2 && pair.every((o) => Boolean(o.reconciledAt));
+  if (pair.length < 2 || hasBlinded) {
     return (
       <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
         <strong>{fieldLabel}</strong> ·{" "}
@@ -371,6 +388,11 @@ function DualReconcileCard({
         <span className={cn("rounded-full px-2 py-0.5 text-[11px] font-medium", badgeStyle)}>{badgeText}</span>
       </div>
       {!reconciled && <p className="text-slate-600">{cmp.reason}</p>}
+      {reconciled && pair[0].reconciliationDisposition === "kept_both_conditions" && (
+        <p className="text-slate-600">
+          Saved as separate condition-specific outcomes (superseding any prior single-cell value for this field).
+        </p>
+      )}
       <div className="grid gap-2 sm:grid-cols-2">
         {pair.map((o) => (
           <div key={o.id} className="rounded border border-slate-100 bg-slate-50 p-2">

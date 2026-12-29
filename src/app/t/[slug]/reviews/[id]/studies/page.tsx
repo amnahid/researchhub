@@ -21,13 +21,17 @@ import {
   reviewExtractionValues,
   reviewFindingSources,
   reviewObservations,
+  reviewOutcomes,
   reviewQuestions,
   reviewStudies,
   studyPdfHistory,
   users,
 } from "@/db/schema";
 import { DISCOVERY_METHOD_LABELS, READING_STATUS_LABELS, RELEVANCE_LABELS } from "@/lib/extraction-templates";
-import { summarizeStudyExtractionVerification } from "@/lib/extraction-verification";
+import {
+  redactBlindedDualObservations,
+  summarizeStudyExtractionVerification,
+} from "@/lib/extraction-verification";
 import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { comparePaperCodes } from "@/lib/slr-ux";
@@ -84,6 +88,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
     fields,
     values,
     observations,
+    outcomes,
     findingSourceLinks,
     rqs,
     directions,
@@ -141,6 +146,14 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
       .where(and(eq(reviewExtractionValues.tenantId, ctx.tenant.id), eq(reviewExtractionValues.reviewId, review.id))),
     db.select().from(reviewObservations).where(eq(reviewObservations.reviewId, review.id)),
     db
+      .select({
+        id: reviewOutcomes.id,
+        studyId: reviewOutcomes.studyId,
+        replacesExtractionValueId: reviewOutcomes.replacesExtractionValueId,
+      })
+      .from(reviewOutcomes)
+      .where(eq(reviewOutcomes.reviewId, review.id)),
+    db
       .select({ extractionValueId: reviewFindingSources.extractionValueId })
       .from(reviewFindingSources)
       .where(and(eq(reviewFindingSources.tenantId, ctx.tenant.id), eq(reviewFindingSources.reviewId, review.id))),
@@ -171,7 +184,12 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
 
   const citedValueIds = [...new Set(findingSourceLinks.map((l) => l.extractionValueId).filter((v): v is string => Boolean(v)))];
   const pilotValuesAll = values.filter((v) => v.isPilot && v.status !== "empty");
-  const pilotStudyCount = new Set(pilotValuesAll.map((v) => v.studyId)).size;
+  const pilotObsAll = observations.filter((o) => o.isPilot);
+  const pilotTotalCount = pilotValuesAll.length + pilotObsAll.length;
+  const pilotStudyCount = new Set([
+    ...pilotValuesAll.map((v) => v.studyId),
+    ...pilotObsAll.map((o) => o.studyId),
+  ]).size;
   const fieldLabelById = new Map(fields.map((f) => [f.id, f.label]));
   const involvedUserIds = [
     ...new Set([
@@ -235,6 +253,18 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
   const pageStudies = filteredStudies.slice((page - 1) * 50, page * 50);
   const visibleFields = isStarterMode ? fields.filter((f) => f.isStarter) : fields;
   const selectedStudy = selectedStudyId ? (studies.find((s) => s.id === selectedStudyId) ?? null) : null;
+  const selectedStudyHasOutcomes = selectedStudy ? outcomes.some((o) => o.studyId === selectedStudy.id) : false;
+  const selectedStudySupersededLabels = selectedStudy
+    ? [
+        ...new Set(
+          values
+            .filter((v) => v.studyId === selectedStudy.id && Boolean(v.supersededAt))
+            .map((v) => fieldLabelById.get(v.fieldId))
+            .filter((lbl): lbl is string => Boolean(lbl)),
+        ),
+      ]
+    : [];
+  const selectedStudyHasSuperseded = selectedStudySupersededLabels.length > 0;
   const selectedPdfVersions = selectedStudy
     ? (
         await db
@@ -487,9 +517,9 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
         )}
 
         {/* Extraction Completion Progress Bar & Pilot Calibration */}
-        {activeSheet === "extraction" && (
+        {(activeSheet === "extraction" || Boolean(selectedStudy)) && (
           <div className="space-y-2.5">
-            {totalCells > 0 && (
+            {activeSheet === "extraction" && totalCells > 0 && (
               <Card className="p-3.5">
                 <ProgressBar
                   done={filledCells}
@@ -501,7 +531,8 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
             <PilotCalibrationBar
               tenantSlug={ctx.tenant.slug}
               reviewId={review.id}
-              pilotValueCount={pilotValuesAll.length}
+              pilotValueCount={pilotTotalCount}
+              pilotObservationCount={pilotObsAll.length}
               pilotStudyCount={pilotStudyCount}
               canContribute={canContribute}
             />
@@ -566,6 +597,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                   verifiedById: v.verifiedById,
                   verificationNote: v.verificationNote,
                   updatedById: v.updatedById,
+                  supersededAt: v.supersededAt ? v.supersededAt.toISOString() : null,
                 }))}
             />
             {review.extractionVerificationMode === "second_reviewer" && (
@@ -578,7 +610,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                 canContribute={canContribute}
                 userNamesById={userNamesById}
                 items={values
-                  .filter((v) => v.studyId === selectedStudy.id && fieldLabelById.has(v.fieldId))
+                  .filter((v) => v.studyId === selectedStudy.id && !v.supersededAt && fieldLabelById.has(v.fieldId))
                   .map((v) => ({
                     id: v.id,
                     fieldId: v.fieldId,
@@ -594,44 +626,56 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                     verifiedById: v.verifiedById,
                     verificationNote: v.verificationNote,
                     updatedById: v.updatedById,
+                    supersededAt: v.supersededAt ? v.supersededAt.toISOString() : null,
                   }))}
               />
             )}
-            {review.extractionVerificationMode === "dual_independent" && (
-              <DualIndependentPanel
-                tenantSlug={ctx.tenant.slug}
-                reviewId={review.id}
-                studyId={selectedStudy.id}
-                paperCode={selectedStudy.paperCode}
-                currentUserId={ctx.user.id}
-                canContribute={canContribute}
-                userNamesById={userNamesById}
-                pdfVersions={selectedPdfVersions}
-                fields={fields.map((f) => ({ id: f.id, label: f.label }))}
-                observations={observations
-                  .filter((o) => o.studyId === selectedStudy.id && o.fieldId)
-                  .map((o) => ({
-                    id: o.id,
-                    fieldId: o.fieldId!,
-                    reviewerId: o.reviewerId,
-                    value: o.value,
-                    unit: o.unit,
-                    conditionNote: o.conditionNote,
-                    sourceLocation: o.sourceLocation,
-                    note: o.note,
-                    isPilot: o.isPilot,
-                    reconciledAt: o.reconciledAt ? o.reconciledAt.toISOString() : null,
-                    reconciliationDisposition: o.reconciliationDisposition,
-                  }))}
-              />
-            )}
-            {features.advancedExtraction && (
+            {review.extractionVerificationMode === "dual_independent" && (() => {
+              const rawObs = observations
+                .filter((o) => o.studyId === selectedStudy.id && o.fieldId)
+                .map((o) => ({
+                  id: o.id,
+                  fieldId: o.fieldId!,
+                  reviewerId: o.reviewerId,
+                  value: o.value,
+                  unit: o.unit,
+                  conditionNote: o.conditionNote,
+                  sourceLocation: o.sourceLocation,
+                  note: o.note,
+                  isPilot: o.isPilot,
+                  reconciledAt: o.reconciledAt ? o.reconciledAt.toISOString() : null,
+                  reconciliationDisposition: o.reconciliationDisposition,
+                }));
+              const blindedResult = redactBlindedDualObservations(rawObs, ctx.user.id);
+              const visibleNames: Record<string, string> = Object.fromEntries(
+                blindedResult.visibleReviewerIds
+                  .filter((uid) => Object.hasOwn(userNamesById, uid))
+                  .map((uid) => [uid, userNamesById[uid]]),
+              );
+              return (
+                <DualIndependentPanel
+                  tenantSlug={ctx.tenant.slug}
+                  reviewId={review.id}
+                  studyId={selectedStudy.id}
+                  paperCode={selectedStudy.paperCode}
+                  currentUserId={ctx.user.id}
+                  canContribute={canContribute}
+                  userNamesById={visibleNames}
+                  pdfVersions={selectedPdfVersions}
+                  fields={fields.map((f) => ({ id: f.id, label: f.label }))}
+                  observations={blindedResult.observations}
+                />
+              );
+            })()}
+            {(features.advancedExtraction || selectedStudyHasOutcomes || selectedStudyHasSuperseded) && (
               <Measurements
                 tenantSlug={slug}
                 reviewId={review.id}
                 userId={ctx.user.id}
                 studyId={selectedStudy.id}
                 canContribute={canContribute}
+                showIndependentPanel={features.advancedExtraction}
+                supersededFieldLabels={selectedStudySupersededLabels}
               />
             )}
 
@@ -1086,6 +1130,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                                 cell={
                                   cell
                                     ? {
+                                        id: cell.id,
                                         fieldId: cell.fieldId,
                                         revision: cell.revision,
                                         status: cell.status,
@@ -1094,8 +1139,13 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
                                         conditionNote: cell.conditionNote,
                                         sourceLocation: cell.sourceLocation,
                                         isPilot: cell.isPilot,
+                                        supersededAt: cell.supersededAt ? cell.supersededAt.toISOString() : null,
                                       }
                                     : undefined
+                                }
+                                outcomesHref={`${buildHref({ study: s.id })}#repeated-outcomes`}
+                                replacementCount={
+                                  cell ? outcomes.filter((o) => o.replacesExtractionValueId === cell.id).length : 0
                                 }
                                 canContribute={canContribute}
                               />

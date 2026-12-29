@@ -35,6 +35,7 @@ export type ConflictMessageView = {
   authorId: string;
   authorName: string;
   kind: "comment" | "consensus_proposal" | "consensus_confirm" | "adjudication_request";
+  screeningRound: number;
   body: string;
   proposedResolution: string | null;
   proposedCriterionCode: string | null;
@@ -52,6 +53,7 @@ export type ConflictStudyCard = {
   abstract: string | null;
   pdfFileName: string | null;
   stage: "title_abstract" | "full_text";
+  screeningRound: number;
   kind: "decision_conflict" | "reason_conflict";
   adjudicationRequested: boolean;
   canSeeVotes: boolean;
@@ -127,18 +129,20 @@ function ConsensusPanel({
     undefined,
   );
 
-  const latestProposal = [...conflict.messages].reverse().find((m) => m.kind === "consensus_proposal");
+  const currentRoundMessages = conflict.messages.filter((m) => m.screeningRound === conflict.screeningRound);
+  const priorRoundMessages = conflict.messages.filter((m) => m.screeningRound < conflict.screeningRound);
+  const latestProposal = [...currentRoundMessages].reverse().find((m) => m.kind === "consensus_proposal");
 
   return (
     <div className="space-y-3 border-t border-slate-200 pt-3">
       {/* Discussion log */}
       <div className="space-y-2">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-600">
-          Discussion &amp; consensus ({conflict.messages.length})
+          Discussion &amp; consensus — Round {conflict.screeningRound} ({currentRoundMessages.length})
         </h3>
-        {conflict.messages.length > 0 && (
+        {currentRoundMessages.length > 0 && (
           <ul className="space-y-1.5 text-xs">
-            {conflict.messages.map((m) => (
+            {currentRoundMessages.map((m) => (
               <li
                 key={m.id}
                 className={cn(
@@ -168,6 +172,24 @@ function ConsensusPanel({
               </li>
             ))}
           </ul>
+        )}
+        {priorRoundMessages.length > 0 && (
+          <details className="rounded-md border border-slate-200 bg-slate-50/70 p-2 text-xs">
+            <summary className="cursor-pointer font-medium text-slate-600">
+              Prior rounds history ({priorRoundMessages.length} archived)
+            </summary>
+            <ul className="mt-2 space-y-1 text-[11px] text-slate-500">
+              {priorRoundMessages.map((m) => (
+                <li key={m.id} className="rounded border border-slate-200 bg-surface px-2 py-1">
+                  <strong>Round {m.screeningRound} · {m.authorName}</strong>{" "}
+                  {m.kind === "consensus_proposal" && (
+                    <span>(stale proposal: {m.proposedResolution?.replace(/_/g, " ")}) </span>
+                  )}
+                  — {m.body}
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
 
         <form action={msgAction} className="flex flex-wrap gap-2">
@@ -528,6 +550,7 @@ export function ConflictWorkbench({
                   reviewId={reviewId}
                   studyId={c.studyId}
                   stage={c.stage}
+                  adjudicationRequested={c.adjudicationRequested}
                   exclusionCriteria={exclusionCriteria.filter(
                     () => true,
                   )}

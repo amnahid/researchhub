@@ -182,8 +182,12 @@ export type ComprehensiveFinalExportBlockerCode =
   | "screening_pending"
   | "screening_conflicts"
   | "screening_escalations"
+  | "extraction_pilot_pending"
+  | "extraction_verification_pending"
   | "impact_findings"
-  | "impact_answers";
+  | "impact_answers"
+  | "findings_without_sources"
+  | "prisma_unreconciled";
 
 export type ComprehensiveFinalExportBlocker = {
   code: ComprehensiveFinalExportBlockerCode;
@@ -191,6 +195,16 @@ export type ComprehensiveFinalExportBlocker = {
   message: string;
   href: string;
 };
+
+export function buildPrismaDiscrepancySignature(
+  discrepancies: readonly Pick<PrismaReconciliationCheck, "key" | "detail">[],
+): string {
+  if (discrepancies.length === 0) return "";
+  return [...discrepancies]
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map((d) => `${d.key}:${d.detail}`)
+    .join("|");
+}
 
 export type ComprehensiveFinalExportInput = {
   protocolLockedAt: Date | string | null;
@@ -200,6 +214,15 @@ export type ComprehensiveFinalExportInput = {
   openEscalationsCount: number;
   unresolvedImpactFindings: number;
   unresolvedImpactAnswers: number;
+  findingsWithoutSourcesCount?: number;
+  pilotExtractionCount?: number;
+  unverifiedExtractionCount?: number;
+  prismaDiscrepanciesCount?: number;
+  prismaDiscrepancySummary?: string;
+  prismaDiscrepancySignature?: string;
+  prismaExceptionNote?: string | null;
+  prismaExceptionSignature?: string | null;
+  includedStudiesCount?: number;
 };
 
 export type ComprehensiveFinalExportReadiness = {
@@ -272,6 +295,61 @@ export function evaluateComprehensiveFinalExportReadiness(
       count: input.unresolvedImpactAnswers,
       message: `${input.unresolvedImpactAnswers} overall RQ answer${input.unresolvedImpactAnswers === 1 ? "" : "s"} require${input.unresolvedImpactAnswers === 1 ? "s" : ""} impact review after upstream changes.`,
       href: "/synthesis?view=answers#impact-review",
+    });
+  }
+
+  const pilotCount = input.pilotExtractionCount ?? 0;
+  if (pilotCount > 0) {
+    blockers.push({
+      code: "extraction_pilot_pending",
+      count: pilotCount,
+      message: `${pilotCount} pilot extraction value${pilotCount === 1 ? "" : "s"} on included studies must be graduated before final export.`,
+      href: "/studies?sheet=extraction&pool=included",
+    });
+  }
+
+  const unverifiedCount = input.unverifiedExtractionCount ?? 0;
+  if (unverifiedCount > 0) {
+    blockers.push({
+      code: "extraction_verification_pending",
+      count: unverifiedCount,
+      message: `${unverifiedCount} extraction value${unverifiedCount === 1 ? "" : "s"} or dual pair${unverifiedCount === 1 ? "" : "s"} on included studies require verification or reconciliation before final export.`,
+      href: "/studies?sheet=extraction&pool=included",
+    });
+  }
+
+  const unsourcedFindings = input.findingsWithoutSourcesCount ?? 0;
+  if (unsourcedFindings > 0) {
+    blockers.push({
+      code: "findings_without_sources",
+      count: unsourcedFindings,
+      message: `${unsourcedFindings} structured finding${unsourcedFindings === 1 ? " has" : "s have"} zero linked evidence sources.`,
+      href: "/synthesis?view=answers",
+    });
+  }
+
+  const prismaDiscrepancies = input.prismaDiscrepanciesCount ?? 0;
+  const hasNote = Boolean(input.prismaExceptionNote && input.prismaExceptionNote.trim().length >= 10);
+  const signatureMatches = Boolean(
+    input.prismaDiscrepancySignature &&
+      input.prismaExceptionSignature &&
+      input.prismaExceptionSignature === input.prismaDiscrepancySignature,
+  );
+  const hasValidException = hasNote && signatureMatches;
+  if (prismaDiscrepancies > 0 && !hasValidException) {
+    const emptyReview = (input.includedStudiesCount ?? 1) === 0;
+    const isStale = hasNote && !signatureMatches;
+    blockers.push({
+      code: "prisma_unreconciled",
+      count: prismaDiscrepancies,
+      message: isStale
+        ? emptyReview
+          ? "Previous PRISMA exception no longer applies because the review has zero formally included studies. Complete selection or document a fresh empty-review exception."
+          : "Previous PRISMA reconciliation exception no longer matches current discrepancies — review changed counts and re-confirm or reconcile."
+        : emptyReview
+          ? "No formally included studies yet — complete study selection or document an empty-review exception before final export."
+          : `PRISMA 2020 counts have ${prismaDiscrepancies} discrepanc${prismaDiscrepancies === 1 ? "y" : "ies"}${input.prismaDiscrepancySummary ? ` (${input.prismaDiscrepancySummary})` : ""}. Reconcile counts or document an exception.`,
+      href: "/reporting#prisma-reconciliation",
     });
   }
 

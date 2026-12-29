@@ -292,6 +292,8 @@ export type EvidencePackageManifest = {
   } | null;
   submissionId: string | null;
   prismaReconciled: boolean;
+  prismaExceptionNote?: string | null;
+  prismaExceptionSignature?: string | null;
   prismaCounts: Record<string, unknown>;
   counts: {
     totalStudies: number;
@@ -1345,6 +1347,8 @@ export const literatureReviews = sqliteTable(
     projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
     submissionId: text("submission_id").references(() => submissions.id, { onDelete: "set null" }),
     handoffManuscriptId: text("handoff_manuscript_id"),
+    prismaExceptionNote: text("prisma_exception_note"),
+    prismaExceptionSignature: text("prisma_exception_signature"),
     title: text("title").notNull(),
     topic: text("topic").notNull(),
     titleStyle: text("title_style", { enum: REVIEW_TITLE_STYLES }).notNull().default("descriptive"),
@@ -1543,6 +1547,7 @@ export const reviewStudies = sqliteTable(
     resolutionNote: text("resolution_note"),
     resolutionMethod: text("resolution_method", { enum: CONFLICT_RESOLUTION_METHODS }),
     adjudicationRequestedAt: integer("adjudication_requested_at", { mode: "timestamp" }),
+    screeningRound: integer("screening_round").notNull().default(1),
     retrievalNote: text("retrieval_note"),
     resolvedById: text("resolved_by_id").references(()=>users.id, {onDelete:"set null"}),
     assignedReviewerId: text("assigned_reviewer_id").references(()=>users.id, {onDelete:"set null"}),
@@ -1692,6 +1697,7 @@ export const reviewExtractionValues = sqliteTable(
     verifiedById: text("verified_by_id").references(() => users.id, { onDelete: "set null" }),
     verifiedAt: integer("verified_at", { mode: "timestamp" }),
     verificationNote: text("verification_note"),
+    supersededAt: integer("superseded_at", { mode: "timestamp" }),
     updatedById: text("updated_by_id").references(() => users.id, { onDelete: "set null" }),
     createdAt: createdAt(),
     updatedAt: integer("updated_at", { mode: "timestamp" })
@@ -2389,6 +2395,9 @@ export const reviewOutcomes = sqliteTable("review_outcomes", {
   quote: text("quote").notNull(),
   page: text("page").notNull(),
   revision: integer("revision").notNull().default(1),
+  sourceObservationId: text("source_observation_id"),
+  replacesExtractionValueId: text("replaces_extraction_value_id"),
+  replacesExtractionRevision: integer("replaces_extraction_revision"),
 }, t => [index("outcome_review").on(t.reviewId)]);
 
 export const reviewAnswers = sqliteTable("review_answers", {
@@ -2930,6 +2939,7 @@ export const reviewConflictMessages = sqliteTable(
       .notNull()
       .references(() => reviewStudies.id, { onDelete: "cascade" }),
     stage: text("stage", { enum: REVIEW_SCREENING_STAGES }).notNull(),
+    screeningRound: integer("screening_round").notNull().default(1),
     authorId: text("author_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),

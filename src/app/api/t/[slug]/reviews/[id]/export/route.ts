@@ -35,6 +35,7 @@ import {
   reviewGapLinks,
   reviewGaps,
   reviewObjectives,
+  reviewObservations,
   reviewQualityAssessments,
   reviewQualityCriteria,
   reviewQuestions,
@@ -55,6 +56,12 @@ import {
   formatExtractionCell,
   summarizeGapVerification,
 } from "@/lib/extraction-templates";
+import {
+  evaluateExtractionEvidenceEligibility,
+  isDualObservationPairReconciled,
+  isOutcomeEligibleForFinalEvidence,
+  isQualityCriterionApplicable,
+} from "@/lib/extraction-verification";
 import { loadReviewFinalExportReadiness } from "@/lib/export-readiness";
 import { computePrismaCounts, renderPrismaSvg } from "@/lib/prisma";
 import { rateLimit, tooManyRequests } from "@/lib/rate-limit";
@@ -158,6 +165,14 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
       { status: 409 },
     );
   }
+  if (isFinalRequested && params.get("scope") === "all") {
+    return Response.json(
+      {
+        error: "Final exports cannot use scope=all preview. Remove scope=all or request purpose=draft.",
+      },
+      { status: 400 },
+    );
+  }
 
   const exportPurposeHeader = isFinalRequested ? "final" : "draft";
   const draftFileSuffix = isFinalRequested ? "" : "-draft";
@@ -215,7 +230,16 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
   }
 
   if (format === "csv-inventory" || format === "csv-extraction" || format === "csv-gaps") {
-    const csvPool = params.get("pool") ?? "all";
+    const rawPoolParam = params.get("pool");
+    if (isFinalRequested && (format === "csv-extraction" || format === "csv-gaps") && rawPoolParam && rawPoolParam !== "included") {
+      return Response.json(
+        {
+          error: "Final synthesis CSV exports only support pool=included. Use purpose=draft for other pools.",
+        },
+        { status: 400 },
+      );
+    }
+    const csvPool = rawPoolParam ?? (isFinalRequested && (format === "csv-extraction" || format === "csv-gaps") ? "included" : "all");
     const starterOnly = params.get("starter") === "1";
 
     const [studies, criteria, rqs] = await Promise.all([
@@ -331,12 +355,12 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
         ];
       });
       return new Response(toCsv(header, csvRows), {
-        headers: headers("text/csv; charset=utf-8", "review-sheet1-inventory.csv"),
+        headers: headers("text/csv; charset=utf-8", `review-sheet1-inventory${draftFileSuffix}.csv`),
       });
     }
 
     if (format === "csv-extraction") {
-      const [fields, values] = await Promise.all([
+      const [fields, values, obsRows] = await Promise.all([
         db
           .select()
           .from(reviewExtractionFields)
@@ -350,9 +374,45 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
           .where(
             and(eq(reviewExtractionValues.tenantId, ctx.tenant.id), eq(reviewExtractionValues.reviewId, access.review.id)),
           ),
+        isFinalRequested
+          ? db
+              .select({
+                studyId: reviewObservations.studyId,
+                fieldId: reviewObservations.fieldId,
+                reviewerId: reviewObservations.reviewerId,
+                isPilot: reviewObservations.isPilot,
+                reconciledAt: reviewObservations.reconciledAt,
+              })
+              .from(reviewObservations)
+              .where(eq(reviewObservations.reviewId, access.review.id))
+          : Promise.resolve([]),
       ]);
+      const obsByKey = new Map<
+        string,
+        { reviewerId: string; isPilot: boolean; reconciledAt: Date | null }[]
+      >();
+      for (const o of obsRows) {
+        if (!o.fieldId) continue;
+        const k = `${o.studyId}:${o.fieldId}`;
+        const list = obsByKey.get(k) ?? [];
+        list.push(o);
+        obsByKey.set(k, list);
+      }
+      const studyById = new Map(filteredStudies.map((s) => [s.id, s]));
+      const eligibleValues = isFinalRequested
+        ? values.filter((v) => {
+            const st = studyById.get(v.studyId);
+            if (!st) return false;
+            return evaluateExtractionEvidenceEligibility(
+              access.review.extractionVerificationMode,
+              st,
+              v,
+              { hasReconciledPair: isDualObservationPairReconciled(obsByKey.get(`${v.studyId}:${v.fieldId}`) ?? []) },
+            ).eligible;
+          })
+        : values;
       const visibleFields = starterOnly ? fields.filter((f) => f.isStarter) : fields;
-      const valMap = new Map(values.map((v) => [`${v.studyId}:${v.fieldId}`, v]));
+      const valMap = new Map(eligibleValues.map((v) => [`${v.studyId}:${v.fieldId}`, v]));
       const header = ["Paper ID", "Title", "Year", ...visibleFields.map((f) => f.label)];
       const csvRows = filteredStudies.map((s) => [
         s.paperCode,
@@ -361,7 +421,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
         ...visibleFields.map((f) => formatExtractionCell(valMap.get(`${s.id}:${f.id}`))),
       ]);
       return new Response(toCsv(header, csvRows), {
-        headers: headers("text/csv; charset=utf-8", "review-sheet2-extraction.csv"),
+        headers: headers("text/csv; charset=utf-8", `review-sheet2-extraction${draftFileSuffix}.csv`),
       });
     }
 
@@ -393,7 +453,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
       s.relevanceReason ?? "",
     ]);
     return new Response(toCsv(header, csvRows), {
-      headers: headers("text/csv; charset=utf-8", "review-sheet3-gaps.csv"),
+      headers: headers("text/csv; charset=utf-8", `review-sheet3-gaps${draftFileSuffix}.csv`),
     });
   }
 
@@ -445,7 +505,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
       "Proposed scope",
     ]);
     return new Response(toCsv(header, csvRows), {
-      headers: headers("text/csv; charset=utf-8", "review-existing-reviews-matrix.csv"),
+      headers: headers("text/csv; charset=utf-8", `review-existing-reviews-matrix${draftFileSuffix}.csv`),
     });
   }
 
@@ -467,7 +527,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
     format === "latex" ||
     format === "vosviewer-csv"
   ) {
-    const [studies, qCriteria, qAssessments, taxNodes, taxLinks, extFields, extValues] = await Promise.all([
+    const [studies, qCriteria, qAssessments, taxNodes, taxLinks, extFields, extValues, extObs] = await Promise.all([
       db
         .select({
           id: reviewStudies.id,
@@ -551,11 +611,24 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
           condition: reviewExtractionValues.conditionNote,
           source: reviewExtractionValues.sourceLocation,
           pilot: reviewExtractionValues.isPilot,
+          verificationStatus: reviewExtractionValues.verificationStatus,
+          supersededAt: reviewExtractionValues.supersededAt,
         })
         .from(reviewExtractionValues)
         .where(
           and(eq(reviewExtractionValues.tenantId, ctx.tenant.id), eq(reviewExtractionValues.reviewId, access.review.id)),
         ),
+      db
+        .select({
+          id: reviewObservations.id,
+          studyId: reviewObservations.studyId,
+          fieldId: reviewObservations.fieldId,
+          reviewerId: reviewObservations.reviewerId,
+          isPilot: reviewObservations.isPilot,
+          reconciledAt: reviewObservations.reconciledAt,
+        })
+        .from(reviewObservations)
+        .where(eq(reviewObservations.reviewId, access.review.id)),
     ]);
 
     const includedStudies = studies.filter((s) => s.pool === "formal" && s.finalDecision === "included");
@@ -564,6 +637,36 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
     const scope = synthesisScope(previewAll, studies);
     const targetStudies = previewAll ? studies : includedStudies;
     const targetIds = targetStudies.map((s) => s.id);
+    const obsByKey = new Map<
+      string,
+      { reviewerId: string; isPilot: boolean; reconciledAt: Date | null }[]
+    >();
+    for (const o of extObs) {
+      if (!o.fieldId) continue;
+      const k = `${o.studyId}:${o.fieldId}`;
+      const list = obsByKey.get(k) ?? [];
+      list.push(o);
+      obsByKey.set(k, list);
+    }
+    const targetStudyById = new Map(targetStudies.map((s) => [s.id, s]));
+    const obsById = new Map(extObs.map((o) => [o.id, o]));
+    const eligibleExtValues = isFinalRequested
+      ? extValues.filter((v) => {
+          const st = targetStudyById.get(v.studyId);
+          if (!st) return false;
+          return evaluateExtractionEvidenceEligibility(
+            access.review.extractionVerificationMode,
+            st,
+            {
+              status: v.status,
+              isPilot: v.pilot,
+              verificationStatus: v.verificationStatus,
+              supersededAt: v.supersededAt,
+            },
+            { hasReconciledPair: isDualObservationPairReconciled(obsByKey.get(`${v.studyId}:${v.fieldId}`) ?? []) },
+          ).eligible;
+        })
+      : extValues;
     const studyDesignsById = new Map<string, string | null>(targetStudies.map((s) => [s.id, s.studyDesign]));
     const qualitySummary = summarizeQualityAssessments(qCriteria, targetIds, qAssessments, studyDesignsById);
 
@@ -590,7 +693,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
       }
       return { ...node, name: names.join(" / ") };
     });
-    const chartsData = computeSynthesisCharts(targetStudies, paths, taxLinks, extFields, extValues);
+    const chartsData = computeSynthesisCharts(targetStudies, paths, taxLinks, extFields, eligibleExtValues);
     if (format === "synthesis-svg") {
       return new Response(renderSynthesisSvg(chartsData, outLabel), {
         headers: headers("image/svg+xml; charset=utf-8", `review-synthesis-charts${outSuffix}.svg`),
@@ -725,6 +828,17 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
     const questions = new Map(rqs.map((q) => [q.id, q.code]));
     const judgments = new Map(qAssessments.map((row) => [row.studyId + ":" + row.criterionId, row]));
     const selected = new Set(targetIds);
+    const eligibleOutcomes = isFinalRequested
+      ? outcomes.filter((o) => {
+          const st = targetStudyById.get(o.studyId);
+          if (!st) return false;
+          return isOutcomeEligibleForFinalEvidence(
+            st,
+            o,
+            o.sourceObservationId ? obsById.get(o.sourceObservationId) : null,
+          ).eligible;
+        })
+      : outcomes.filter((o) => selected.has(o.studyId));
     const tables = {
       "Search log": [
         ["Source", "Query", "Retrieved", "Duplicates"],
@@ -738,6 +852,9 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
         ["Study", "Criterion", "Judgment", "Note"],
         ...targetStudies.flatMap((study) =>
           qCriteria.map((c) => {
+            if (!isQualityCriterionApplicable(c.applicableDesigns, study.studyDesign)) {
+              return [study.paperCode, c.code, "N/A (by design)", ""];
+            }
             const record = judgments.get(study.id + ":" + c.id);
             return [study.paperCode, c.code, record?.judgment ?? "Unassessed", record?.note];
           }),
@@ -778,13 +895,11 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
       ],
       Outcomes: [
         ["Study", "Metric", "Value", "Unit", "Conditions", "Quote", "Page"],
-        ...outcomes
-          .filter((o) => selected.has(o.studyId))
-          .map((o) => [code.get(o.studyId), o.metric, o.value, o.unit, o.conditionNote, o.quote, o.page]),
+        ...eligibleOutcomes.map((o) => [code.get(o.studyId), o.metric, o.value, o.unit, o.conditionNote, o.quote, o.page]),
       ],
       Extraction: [
         ["Study", "Field", "Status", "Value", "Unit", "Condition", "Source", "Pilot"],
-        ...extValues
+        ...eligibleExtValues
           .filter((v) => selected.has(v.studyId))
           .map((v) => [
             code.get(v.studyId),
@@ -877,18 +992,18 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
             answers,
             findings: findingsRows,
             findingSources: findingSourceRows,
-            outcomes,
+            outcomes: isFinalRequested ? eligibleOutcomes : outcomes,
             venues,
             changes,
             history,
             definitions,
-            extValues,
+            extValues: eligibleExtValues,
             fullGaps,
             links,
             qualityCriteria,
-            qAssessments,
+            qAssessments: isFinalRequested ? qAssessments.filter((q) => selected.has(q.studyId)) : qAssessments,
             taxNodes,
-            taxLinks,
+            taxLinks: isFinalRequested ? taxLinks.filter((l) => selected.has(l.studyId)) : taxLinks,
           },
           null,
           2,
@@ -977,10 +1092,10 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
 
   if (format === "bib") {
     return new Response(toBibtexFile(filtered), {
-      headers: headers("application/x-bibtex; charset=utf-8", "review-studies.bib"),
+      headers: headers("application/x-bibtex; charset=utf-8", `review-studies${draftFileSuffix}.bib`),
     });
   }
   return new Response(toRisFile(filtered), {
-    headers: headers("application/x-research-info-systems; charset=utf-8", "review-studies.ris"),
+    headers: headers("application/x-research-info-systems; charset=utf-8", `review-studies${draftFileSuffix}.ris`),
   });
 }

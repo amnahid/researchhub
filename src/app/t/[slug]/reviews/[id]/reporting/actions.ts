@@ -131,6 +131,45 @@ export async function updateExternalManuscript(formData: FormData): Promise<Form
   }
   const d = parsed.data;
 
+  const [existingMs] = await db
+    .select()
+    .from(reviewExternalManuscripts)
+    .where(
+      and(
+        eq(reviewExternalManuscripts.id, externalManuscriptId),
+        eq(reviewExternalManuscripts.tenantId, ctx.tenant.id),
+        eq(reviewExternalManuscripts.reviewId, review.id),
+      ),
+    );
+  if (!existingMs) return { message: "External manuscript version not found." };
+
+  const nextUrl = d.externalUrl || null;
+  const nextFile = d.fileName || null;
+  const docIdentityChanged = nextUrl !== existingMs.externalUrl || nextFile !== existingMs.fileName;
+  if (docIdentityChanged) {
+    const confirmedLocs = await db
+      .select({ id: reviewReportingLocations.id })
+      .from(reviewReportingLocations)
+      .where(
+        and(
+          eq(reviewReportingLocations.tenantId, ctx.tenant.id),
+          eq(reviewReportingLocations.reviewId, review.id),
+          eq(reviewReportingLocations.externalManuscriptId, existingMs.id),
+          eq(reviewReportingLocations.confirmed, true),
+        ),
+      )
+      .limit(1);
+    const replacingPopulatedDoc =
+      (existingMs.externalUrl !== null && nextUrl !== existingMs.externalUrl) ||
+      (existingMs.fileName !== null && nextFile !== existingMs.fileName);
+    if (confirmedLocs.length > 0 || replacingPopulatedDoc) {
+      return {
+        message:
+          "To replace the manuscript file or URL, register a new manuscript version (vN+1) so existing PRISMA confirmations stay pinned to the original document.",
+      };
+    }
+  }
+
   const [updated] = await db.transaction(async (tx) => {
     const rows = await tx
       .update(reviewExternalManuscripts)
@@ -403,6 +442,8 @@ export async function createEvidencePackage(_prev: FormState, formData: FormData
       : null,
     submissionId: review.submissionId,
     prismaReconciled: evalRes.prismaReconciliation.reconciled,
+    prismaExceptionNote: review.prismaExceptionNote,
+    prismaExceptionSignature: review.prismaExceptionSignature,
     prismaCounts: evalRes.prismaCounts as unknown as Record<string, unknown>,
     counts: {
       totalStudies: evalRes.counts.totalStudies,
@@ -663,4 +704,43 @@ export async function handoffExternalManuscriptToSubmission(_prev: FormState, fo
   return {
     success: `Created linked paper submission (${created.refCount} included reference${created.refCount === 1 ? "" : "s"} copied${linkedMs ? `, manuscript v${linkedMs.versionNumber}` : ""}).`,
   };
+}
+
+// ---------------- PRISMA RECONCILIATION EXCEPTION NOTE (Medium #7) ----------------
+
+export async function savePrismaExceptionNote(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const note = String(formData.get("prismaExceptionNote") ?? "").trim().slice(0, 1000);
+  if (note && note.length < 10) {
+    return { message: "Document a clear explanation (at least 10 characters), or leave blank to clear." };
+  }
+
+  const evalReadiness = await loadReviewFinalExportReadiness(ctx.tenant.id, review);
+  const nextSignature = note ? evalReadiness.prismaDiscrepancySignature || null : null;
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(literatureReviews)
+      .set({
+        prismaExceptionNote: note || null,
+        prismaExceptionSignature: nextSignature,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: note ? "documented a PRISMA reconciliation exception" : "cleared PRISMA reconciliation exception",
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshReporting(ctx.basePath, review.id);
+  return { success: note ? "PRISMA reconciliation exception saved" : "PRISMA reconciliation exception cleared" };
 }

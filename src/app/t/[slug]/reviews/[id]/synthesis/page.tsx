@@ -29,6 +29,9 @@ import {
 import { formatExtractionCell } from "@/lib/extraction-templates";
 import {
   STUDY_DESIGN_LABELS,
+  evaluateExtractionEvidenceEligibility,
+  isDualObservationPairReconciled,
+  isOutcomeEligibleForFinalEvidence,
   isQualityCriterionApplicable,
   type StudyDesignType,
 } from "@/lib/extraction-verification";
@@ -208,11 +211,39 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
   const studyIds = studies.map((s) => s.id);
   const studyDesignsById = new Map<string, string | null>(studies.map((s) => [s.id, s.studyDesign]));
 
+  const studyById = new Map(allStudies.map((s) => [s.id, s]));
+  const obsById = new Map(ratings.map((o) => [o.id, o]));
+  const evFieldIdById = new Map(extValues.map((v) => [v.id, v.fieldId]));
+  const obsByStudyField = new Map<string, { reviewerId: string; isPilot: boolean; reconciledAt: Date | null }[]>();
+  for (const o of ratings) {
+    if (!o.fieldId) continue;
+    const key = `${o.studyId}:${o.fieldId}`;
+    const list = obsByStudyField.get(key) ?? [];
+    list.push(o);
+    obsByStudyField.set(key, list);
+  }
+  const activeExtValues = extValues.filter((v) => {
+    if (v.supersededAt) return false;
+    if (scopeParam === "all") return true;
+    const st = studyById.get(v.studyId);
+    if (!st) return false;
+    return evaluateExtractionEvidenceEligibility(review.extractionVerificationMode, st, v, {
+      hasReconciledPair: isDualObservationPairReconciled(obsByStudyField.get(`${v.studyId}:${v.fieldId}`) ?? []),
+    }).eligible;
+  });
+  const activeOutcomes = outcomes.filter((o) => {
+    if (scopeParam === "all") return true;
+    const st = studyById.get(o.studyId);
+    if (!st) return false;
+    const srcObs = o.sourceObservationId ? obsById.get(o.sourceObservationId) : null;
+    return isOutcomeEligibleForFinalEvidence(st, o, srcObs).eligible;
+  });
+
   const qualitySummary = summarizeQualityAssessments(criteria, studyIds, assessments, studyDesignsById);
-  const valueMap = new Map(extValues.map((v) => [`${v.studyId}:${v.fieldId}`, v]));
+  const valueMap = new Map(activeExtValues.map((v) => [`${v.studyId}:${v.fieldId}`, v]));
   const contextFields = extFields.filter((f) => f.isComparisonContext);
   const comparability = checkComparisonComparability(studyIds, contextFields, valueMap);
-  const chartsData = computeSynthesisCharts(studies, taxNodes, taxLinks, extFields, extValues);
+  const chartsData = computeSynthesisCharts(studies, taxNodes, taxLinks, extFields, activeExtValues);
 
   const baseUrl = `${ctx.basePath}/reviews/${review.id}/synthesis`;
   const viewHref = (view: string, sc = scopeParam) => `${baseUrl}?view=${view}${sc === "all" ? "&scope=all" : ""}`;
@@ -949,8 +980,8 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
             {features.advancedExtraction && (
               <Statistics
                 rows={[
-                  ...outcomes.filter((o) => studyIds.includes(o.studyId)),
-                  ...extValues.flatMap((v) => {
+                  ...activeOutcomes.filter((o) => studyIds.includes(o.studyId)),
+                  ...activeExtValues.flatMap((v) => {
                     const f = extFields.find((f) => f.id === v.fieldId);
                     return studyIds.includes(v.studyId) && v.status === "extracted" && f?.fieldType === "number_unit"
                       ? [{ metric: f.label, value: v.value ?? "", conditionNote: v.conditionNote ?? "", unit: v.unit ?? "" }]
@@ -1057,6 +1088,24 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                           {extFields.map((f) => {
                             const cell = valueMap.get(`${st.id}:${f.id}`);
                             const text = formatExtractionCell(cell);
+                            const matchingOutcomes = !text
+                              ? activeOutcomes.filter((o) => {
+                                  if (o.studyId !== st.id) return false;
+                                  const derivedFieldId =
+                                    (o.sourceObservationId ? obsById.get(o.sourceObservationId)?.fieldId : null) ??
+                                    (o.replacesExtractionValueId ? evFieldIdById.get(o.replacesExtractionValueId) : null) ??
+                                    null;
+                                  if (derivedFieldId) return derivedFieldId === f.id;
+                                  if (o.sourceObservationId || o.replacesExtractionValueId) return false;
+                                  return o.metric.trim().toLowerCase() === f.label.trim().toLowerCase();
+                                })
+                              : [];
+                            const fallbackText = matchingOutcomes
+                              .map(
+                                (o) =>
+                                  `${o.value}${o.unit ? ` ${o.unit}` : ""}${o.conditionNote ? ` [${o.conditionNote}]` : ""}`,
+                              )
+                              .join("; ");
                             return (
                               <td
                                 key={f.id}
@@ -1065,7 +1114,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                                   f.isComparisonContext && "bg-amber-50/30",
                                 )}
                               >
-                                {text || <span className="text-slate-300">—</span>}
+                                {text || fallbackText || <span className="text-slate-300">—</span>}
                               </td>
                             );
                           })}

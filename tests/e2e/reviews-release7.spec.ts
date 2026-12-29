@@ -30,8 +30,8 @@ test.describe("Systematic literature reviews (Release 7)", () => {
 
     // PRISMA reconciliation table renders
     await expect(page.getByRole("heading", { name: "PRISMA 2020 flow reconciliation" })).toBeVisible();
-    await expect(page.getByText("Database identification vs. screened")).toBeVisible();
-    await expect(page.getByText("Formal screening completion")).toBeVisible();
+    await expect(page.getByText("Database identification vs. screened", { exact: true })).toBeVisible();
+    await expect(page.getByText("Formal screening completion", { exact: true })).toBeVisible();
 
     // Register external manuscript v1
     await page.locator("#ext-ms-label").fill("Initial submission draft");
@@ -88,11 +88,15 @@ test.describe("Systematic literature reviews (Release 7)", () => {
     await login(page, "arif@lab.test");
     await page.goto(tPath("/reviews/review-uav-vio/reporting"), { waitUntil: "networkidle" });
 
-    // /reporting UI displays all 3 blockers and locks final downloads
-    await expect(page.getByText("Final export blocked (3)")).toBeVisible();
+    // /reporting UI displays all 7 blockers (Release 7 + stabilization) and locks final downloads
+    await expect(page.getByText("Final export blocked (7)")).toBeVisible();
     await expect(page.getByText(/Complete 1 upgraded protocol core check.*Search strategy/)).toBeVisible();
     await expect(page.getByText(/1 formal record still pending screening decision/)).toBeVisible();
     await expect(page.getByText(/1 structured finding requires impact review/)).toBeVisible();
+    await expect(page.getByText(/1 pilot extraction value on included studies/)).toBeVisible();
+    await expect(page.getByText(/require verification or reconciliation before final export/)).toBeVisible();
+    await expect(page.getByText(/1 structured finding has zero linked evidence sources/)).toBeVisible();
+    await expect(page.getByText(/PRISMA 2020 counts have 2 discrepancies/)).toBeVisible();
     await expect(page.getByRole("button", { name: /Final submission bundle \(\.zip\) \(locked\)/ })).toBeDisabled();
 
     // Direct purpose=final returns HTTP 409 with named blockers
@@ -117,16 +121,21 @@ test.describe("Systematic literature reviews (Release 7)", () => {
     expect(draftMdRes.headers()["content-disposition"]).toContain("-draft");
     expect(draftMdRes.headers()["content-disposition"]).toContain(".md");
 
-    // Resolve all 3 blockers
-    await dbQuery(
-      "UPDATE literature_reviews SET search_strategy_notes='Concept blocks piloted in IEEE Xplore and Scopus.' WHERE id='review-uav-vio'",
-    );
+    // Resolve all 3 blockers + satisfy stabilization prerequisites (verified extractions, PRISMA exception via UI, sourced finding)
+    await dbQuery("UPDATE literature_reviews SET search_strategy_notes='Concept blocks piloted in IEEE Xplore and Scopus.' WHERE id='review-uav-vio'");
     await dbQuery(
       "UPDATE review_studies SET final_decision='excluded_ta' WHERE review_id='review-uav-vio' AND paper_code='P002'",
     );
-    await dbQuery("UPDATE review_findings SET impact_status='current' WHERE id='rf-block-test'");
+    await dbQuery(
+      "UPDATE review_extraction_values SET is_pilot=0, verification_status='verified', verified_by_id='user-kamal', verified_at=unixepoch() WHERE review_id='review-uav-vio' AND status!='empty'",
+    );
+    await dbQuery("DELETE FROM review_findings WHERE id='rf-block-test'");
 
     await page.reload({ waitUntil: "networkidle" });
+    await page.locator("summary", { hasText: "Document PRISMA reconciliation exception" }).click();
+    await page.getByLabel("PRISMA reconciliation exception note").fill("Seeded aggregate search totals documented for E2E verification.");
+    await page.getByRole("button", { name: "Save exception note" }).click();
+    await expect(page.getByText("PRISMA reconciliation exception saved")).toBeVisible();
     await expect(page.getByText("Ready for final export")).toBeVisible();
 
     const finalMdRes = await page.request.get(tApi("/reviews/review-uav-vio/export?format=markdown&purpose=final"));
@@ -144,13 +153,20 @@ test.describe("Systematic literature reviews (Release 7)", () => {
   test("preserves immutable evidence package snapshots when Submissions updates and manuscript handoff advances v1 -> v2", async ({
     page,
   }) => {
-    // Prepare review so final package #1 can be created
+    // Prepare review so final package #1 can be created (screening complete, extractions verified, PRISMA exception via UI)
     await dbQuery(
       "UPDATE review_studies SET final_decision='excluded_ta' WHERE review_id='review-uav-vio' AND paper_code='P002'",
+    );
+    await dbQuery(
+      "UPDATE review_extraction_values SET is_pilot=0, verification_status='verified', verified_by_id='user-kamal', verified_at=unixepoch() WHERE review_id='review-uav-vio' AND status!='empty'",
     );
 
     await login(page, "kamal@lab.test");
     await page.goto(tPath("/reviews/review-uav-vio/reporting"), { waitUntil: "networkidle" });
+    await page.locator("summary", { hasText: "Document PRISMA reconciliation exception" }).click();
+    await page.getByLabel("PRISMA reconciliation exception note").fill("Seeded aggregate search totals documented for E2E verification.");
+    await page.getByRole("button", { name: "Save exception note" }).click();
+    await expect(page.getByText("PRISMA reconciliation exception saved")).toBeVisible();
 
     // Register external manuscript v1
     await page.locator("#ext-ms-label").fill("Initial journal draft");

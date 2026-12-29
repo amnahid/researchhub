@@ -9,7 +9,7 @@ import "server-only";
 
 import { and, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
-import { reviewAnswers, reviewFindings, reviewFindingSources } from "@/db/schema";
+import { reviewAnswers, reviewExtractionValues, reviewFindings, reviewFindingSources } from "@/db/schema";
 
 type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0] | typeof db;
 
@@ -217,4 +217,120 @@ export async function flagImpactedFindingsForStudy(
   }
 
   return { flaggedFindingIds, flaggedQuestionIds };
+}
+
+export async function flagImpactedFindingsForExtractionField(
+  tx: DbTx,
+  {
+    tenantId,
+    reviewId,
+    fieldId,
+    reason,
+  }: {
+    tenantId: string;
+    reviewId: string;
+    fieldId: string;
+    reason: string;
+  },
+): Promise<{ flaggedFindingIds: string[]; flaggedQuestionIds: string[] }> {
+  const evRows = await tx
+    .select({ id: reviewExtractionValues.id })
+    .from(reviewExtractionValues)
+    .where(
+      and(
+        eq(reviewExtractionValues.tenantId, tenantId),
+        eq(reviewExtractionValues.reviewId, reviewId),
+        eq(reviewExtractionValues.fieldId, fieldId),
+      ),
+    );
+  const evIds = evRows.map((r) => r.id);
+  if (evIds.length === 0) return { flaggedFindingIds: [], flaggedQuestionIds: [] };
+
+  const sources = await tx
+    .select({ findingId: reviewFindingSources.findingId })
+    .from(reviewFindingSources)
+    .where(
+      and(
+        eq(reviewFindingSources.tenantId, tenantId),
+        eq(reviewFindingSources.reviewId, reviewId),
+        inArray(reviewFindingSources.extractionValueId, evIds),
+      ),
+    );
+  const findingIds = [...new Set(sources.map((s) => s.findingId))];
+  if (findingIds.length === 0) return { flaggedFindingIds: [], flaggedQuestionIds: [] };
+
+  const now = new Date();
+  const updated = await tx
+    .update(reviewFindings)
+    .set({
+      impactStatus: "needs_review",
+      impactReason: reason.slice(0, 500),
+      impactFlaggedAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(reviewFindings.tenantId, tenantId),
+        eq(reviewFindings.reviewId, reviewId),
+        inArray(reviewFindings.id, findingIds),
+      ),
+    )
+    .returning({ id: reviewFindings.id, questionId: reviewFindings.questionId });
+
+  const questionIds = [...new Set(updated.map((f) => f.questionId))];
+  if (questionIds.length > 0) {
+    await tx
+      .update(reviewAnswers)
+      .set({
+        impactStatus: "needs_review",
+        impactReason: reason.slice(0, 500),
+        impactFlaggedAt: now,
+      })
+      .where(and(eq(reviewAnswers.reviewId, reviewId), inArray(reviewAnswers.questionId, questionIds)));
+  }
+
+  return { flaggedFindingIds: updated.map((f) => f.id), flaggedQuestionIds: questionIds };
+}
+
+export async function flagFindingNeedsReview(
+  tx: DbTx,
+  {
+    tenantId,
+    reviewId,
+    findingId,
+    reason,
+  }: {
+    tenantId: string;
+    reviewId: string;
+    findingId: string;
+    reason: string;
+  },
+): Promise<void> {
+  const now = new Date();
+  const [updated] = await tx
+    .update(reviewFindings)
+    .set({
+      impactStatus: "needs_review",
+      impactReason: reason.slice(0, 500),
+      impactFlaggedAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(reviewFindings.tenantId, tenantId),
+        eq(reviewFindings.reviewId, reviewId),
+        eq(reviewFindings.id, findingId),
+      ),
+    )
+    .returning({ questionId: reviewFindings.questionId });
+  if (updated) {
+    await tx
+      .update(reviewAnswers)
+      .set({
+        impactStatus: "needs_review",
+        impactReason: reason.slice(0, 500),
+        impactFlaggedAt: now,
+      })
+      .where(and(eq(reviewAnswers.reviewId, reviewId), eq(reviewAnswers.questionId, updated.questionId)));
+  }
 }
