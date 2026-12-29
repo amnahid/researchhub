@@ -22,6 +22,7 @@ import {
   reviewAnswers,
   reviewOutcomes,
   reviewChecklists,
+  reviewEvidencePackages,
   reviewTargetVenues,
   reviewProtocolChanges,
   reviewManuscriptVersions,
@@ -54,7 +55,7 @@ import {
   formatExtractionCell,
   summarizeGapVerification,
 } from "@/lib/extraction-templates";
-import { evaluateFinalExportReadiness } from "@/lib/extraction-verification";
+import { loadReviewFinalExportReadiness } from "@/lib/export-readiness";
 import { computePrismaCounts, renderPrismaSvg } from "@/lib/prisma";
 import { rateLimit, tooManyRequests } from "@/lib/rate-limit";
 import {
@@ -97,49 +98,81 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
   const params = new URL(req.url).searchParams;
   const format = params.get("format") ?? "prisma-svg";
   const poolParam = params.get("pool") ?? "included";
-  const purposeParam = params.get("purpose") ?? "draft";
-
-  if (purposeParam === "final") {
-    const [flaggedFindings, flaggedAnswers] = await Promise.all([
-      db
-        .select({ id: reviewFindings.id })
-        .from(reviewFindings)
-        .where(
-          and(
-            eq(reviewFindings.tenantId, ctx.tenant.id),
-            eq(reviewFindings.reviewId, access.review.id),
-            eq(reviewFindings.impactStatus, "needs_review"),
-          ),
-        ),
-      db
-        .select({ id: reviewAnswers.id })
-        .from(reviewAnswers)
-        .where(and(eq(reviewAnswers.reviewId, access.review.id), eq(reviewAnswers.impactStatus, "needs_review"))),
-    ]);
-    const readiness = evaluateFinalExportReadiness({
-      unresolvedImpactFindings: flaggedFindings.length,
-      unresolvedImpactAnswers: flaggedAnswers.length,
-    });
-    if (!readiness.canExportFinal) {
-      return Response.json(
-        {
-          error: "Final export is blocked until unresolved impact reviews are completed.",
-          blockers: readiness.blockers,
-        },
-        { status: 409 },
-      );
-    }
-  }
+  const purposeParam = params.get("purpose");
 
   const prefix =
     access.review.title.replace(/[^a-z0-9]+/gi, "-").slice(0, 52) +
     "-" +
     access.review.id.slice(0, 8).replace(/[^a-z0-9]/gi, "");
+
+  // Authorized historical immutable package download (always permitted for review viewers)
+  if (format === "package-json") {
+    const packageId = params.get("packageId") ?? "";
+    if (!packageId) return Response.json({ error: "Missing packageId" }, { status: 400 });
+    const [pkg] = await db
+      .select()
+      .from(reviewEvidencePackages)
+      .where(
+        and(
+          eq(reviewEvidencePackages.id, packageId),
+          eq(reviewEvidencePackages.tenantId, ctx.tenant.id),
+          eq(reviewEvidencePackages.reviewId, access.review.id),
+        ),
+      );
+    if (!pkg) return Response.json({ error: "Evidence package not found" }, { status: 404 });
+    return new Response(
+      JSON.stringify(
+        {
+          packageNumber: pkg.packageNumber,
+          kind: pkg.kind,
+          label: pkg.label,
+          digest: pkg.digest,
+          protocolRevision: pkg.protocolRevision,
+          createdAt: pkg.createdAt.toISOString(),
+          manifest: pkg.manifest,
+        },
+        null,
+        2,
+      ),
+      {
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Disposition": `attachment; filename="${prefix}-package-${pkg.packageNumber}-${pkg.kind}.json"`,
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff",
+          "X-Export-Purpose": "historical-package",
+        },
+      },
+    );
+  }
+
+  // Comprehensive server-side final export gate (Release 7)
+  const isFinalRequested = purposeParam === "final";
+  const evalReadiness = await loadReviewFinalExportReadiness(ctx.tenant.id, access.review);
+  if (isFinalRequested && !evalReadiness.readiness.canExportFinal) {
+    return Response.json(
+      {
+        error: "Final export is blocked until all reporting readiness checks pass.",
+        blockers: evalReadiness.readiness.blockers,
+      },
+      { status: 409 },
+    );
+  }
+
+  const exportPurposeHeader = isFinalRequested ? "final" : "draft";
+  const draftFileSuffix = isFinalRequested ? "" : "-draft";
+  const draftBadgeLabel = isFinalRequested
+    ? "Final · Included studies"
+    : evalReadiness.readiness.canExportFinal
+      ? "Draft · Working export"
+      : "Draft · Incomplete review";
+
   const headers = (contentType: string, filename: string) => ({
     "Content-Type": contentType,
     "Content-Disposition": `attachment; filename="${prefix}-${filename}"`,
     "Cache-Control": "private, no-store",
     "X-Content-Type-Options": "nosniff",
+    "X-Export-Purpose": exportPurposeHeader,
   });
 
   if (format === "prisma-svg") {
@@ -176,8 +209,8 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
 
     const criteriaById = new Map(criteria.map((c) => [c.id, { code: c.code, description: c.description }]));
     const counts = computePrismaCounts(searches, studies, criteriaById);
-    return new Response(renderPrismaSvg(counts), {
-      headers: headers("image/svg+xml; charset=utf-8", "prisma-2020.svg"),
+    return new Response(renderPrismaSvg(counts, draftBadgeLabel), {
+      headers: headers("image/svg+xml; charset=utf-8", `prisma-2020${draftFileSuffix}.svg`),
     });
   }
 
@@ -534,9 +567,12 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
     const studyDesignsById = new Map<string, string | null>(targetStudies.map((s) => [s.id, s.studyDesign]));
     const qualitySummary = summarizeQualityAssessments(qCriteria, targetIds, qAssessments, studyDesignsById);
 
+    const outSuffix = scope.suffix || draftFileSuffix;
+    const outLabel = scope.suffix ? `${scope.label} · ${isFinalRequested ? "Final" : "Draft"}` : draftBadgeLabel;
+
     if (format === "quality-svg") {
-      return new Response(renderQualitySvg(qualitySummary, scope.label), {
-        headers: headers("image/svg+xml; charset=utf-8", `review-quality-appraisal${scope.suffix}.svg`),
+      return new Response(renderQualitySvg(qualitySummary, outLabel), {
+        headers: headers("image/svg+xml; charset=utf-8", `review-quality-appraisal${outSuffix}.svg`),
       });
     }
 
@@ -556,8 +592,8 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
     });
     const chartsData = computeSynthesisCharts(targetStudies, paths, taxLinks, extFields, extValues);
     if (format === "synthesis-svg") {
-      return new Response(renderSynthesisSvg(chartsData, scope.label), {
-        headers: headers("image/svg+xml; charset=utf-8", `review-synthesis-charts${scope.suffix}.svg`),
+      return new Response(renderSynthesisSvg(chartsData, outLabel), {
+        headers: headers("image/svg+xml; charset=utf-8", `review-synthesis-charts${outSuffix}.svg`),
       });
     }
 
@@ -572,7 +608,7 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
         namesByStudy.set(link.studyId, arr);
       }
       return new Response(buildVosviewerCsv(targetStudies, namesByStudy), {
-        headers: headers("text/csv; charset=utf-8", `review-vosviewer-scopus${scope.suffix}.csv`),
+        headers: headers("text/csv; charset=utf-8", `review-vosviewer-scopus${outSuffix}.csv`),
       });
     }
 
@@ -797,11 +833,17 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
       "csv-exclusions": "Exclusions",
     };
     if (Object.hasOwn(name, format))
-      return new Response(csv(sheets[name[format]]), { headers: headers("text/csv; charset=utf-8", format + ".csv") });
+      return new Response(csv(sheets[name[format]]), {
+        headers: headers("text/csv; charset=utf-8", `${format}${draftFileSuffix}.csv`),
+      });
     const binary = (data: Uint8Array, type: string, file: string) =>
       new Response(new Uint8Array(data), { headers: headers(type, file) });
     if (format === "xlsx")
-      return binary(workbook(sheets), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", `evidence${scope.suffix}.xlsx`);
+      return binary(
+        workbook(sheets),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        `evidence${outSuffix}.xlsx`,
+      );
     if (format === "json") {
       // Intentionally omit individual ballots, private observations and file storage paths.
       const [venues, changes, history, records, logs, definitions, fullGaps, links, qualityCriteria] = await Promise.all([
@@ -822,6 +864,8 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
         JSON.stringify(
           {
             schema: 1,
+            exportPurpose: exportPurposeHeader,
+            exportLabel: outLabel,
             review: access.review,
             rqs,
             criteria,
@@ -849,22 +893,22 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
           null,
           2,
         ),
-        { headers: headers("application/json", "review.json") },
+        { headers: headers("application/json", `review${draftFileSuffix}.json`) },
       );
     }
     const publication = {
       ...bundle,
-      title: scope.suffix ? `${scope.label} — ${bundle.title}` : bundle.title,
+      title: scope.suffix || !isFinalRequested ? `${outLabel} — ${bundle.title}` : bundle.title,
       tables,
     };
     const md = renderReviewMarkdown(publication);
     if (format === "markdown")
-      return new Response(md, { headers: headers("text/markdown; charset=utf-8", `review-manuscript${scope.suffix}.md`) });
+      return new Response(md, { headers: headers("text/markdown; charset=utf-8", `review-manuscript${outSuffix}.md`) });
     if (format === "docx")
       return binary(
         wordDocument(md),
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        `manuscript${scope.suffix}.docx`,
+        `manuscript${outSuffix}.docx`,
       );
     const latex = renderReviewLatex(publication, params.get("publisher"), prefix + "-review-studies");
     if (format === "bundle")
@@ -875,15 +919,15 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
           "manuscript.docx": wordDocument(md),
           [prefix + "-review-studies.bib"]: toBibtexFile(targetStudies),
           "evidence.xlsx": workbook(sheets),
-          "prisma.svg": renderPrismaSvg(prisma),
-          "quality.svg": renderQualitySvg(qualitySummary, scope.label),
-          "synthesis.svg": renderSynthesisSvg(chartsData, scope.label),
+          "prisma.svg": renderPrismaSvg(prisma, outLabel),
+          "quality.svg": renderQualitySvg(qualitySummary, outLabel),
+          "synthesis.svg": renderSynthesisSvg(chartsData, outLabel),
           ...Object.fromEntries(Object.entries(sheets).map(([name, rows]) => [name + ".csv", csv(rows)])),
         }),
         "application/zip",
-        `submission${scope.suffix}.zip`,
+        `submission${outSuffix}.zip`,
       );
-    return new Response(latex, { headers: headers("application/x-tex; charset=utf-8", `review-manuscript${scope.suffix}.tex`) });
+    return new Response(latex, { headers: headers("application/x-tex; charset=utf-8", `review-manuscript${outSuffix}.tex`) });
   }
 
   if (format !== "bib" && format !== "ris") {

@@ -123,9 +123,11 @@ test("a paper decided elsewhere retains the unsent rationale", async ({ page }) 
 });
 
 test("recover a protocol amendment without publishing or changing the lock", async ({ page }) => {
-  await page.goto(tPath(review + "/protocol"));
+  await page.goto(tPath(review + "/protocol"), { waitUntil: "networkidle" });
   const field = page.getByLabel(/Search strategy notes/);
+  await field.clear();
   await field.fill("Proposed search expansion");
+  await expect(field).toHaveValue("Proposed search expansion");
   await expect(page.getByText("Saved privately")).toBeVisible();
   await page.reload();
   await page.getByRole("button", { name: "Restore draft" }).click();

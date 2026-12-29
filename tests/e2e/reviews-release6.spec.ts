@@ -178,6 +178,8 @@ test.describe("Systematic literature reviews (Release 6)", () => {
   test("traces an amended extraction value to two findings, confirming one leaves the other pending and blocks final export", async ({
     page,
   }) => {
+    // Satisfy Release 7 comprehensive final-export prerequisite: no pending formal screening records
+    await dbQuery("UPDATE review_studies SET final_decision='excluded_ta' WHERE review_id='review-uav-vio' AND paper_code='P002'");
     await login(page, "arif@lab.test");
 
     // Extract P001 Localization Accuracy = 0.12 m RMSE (rev 1)

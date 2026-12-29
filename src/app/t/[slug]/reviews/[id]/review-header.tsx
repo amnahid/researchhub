@@ -22,6 +22,7 @@ type Props = {
     | "studies"
     | "landscape"
     | "synthesis"
+    | "reporting"
     | "manuscript"
     | "manage";
 };
@@ -53,6 +54,7 @@ export function ReviewHeader({
   if (features.recordManager) conduct.push(["/manage", "Manage records"]);
   const report: [string, string][] = [
     ["/synthesis", features.qualityAppraisal ? "Quality & Synthesis" : "Synthesis & Export"],
+    ["/reporting", "Reporting & PRISMA"],
   ];
   if (features.manuscriptWorkspace) report.push(["/manuscript", "Manuscript & Venues"]);
 

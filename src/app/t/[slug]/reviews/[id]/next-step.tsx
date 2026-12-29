@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { useState, useSyncExternalStore } from "react";
+import { DECISION_LABEL, type Decision, type SubmissionStatus } from "@/lib/pipeline";
+import { SubmissionStatusBadge } from "@/components/ui";
 import { useWorkspace } from "./workspace";
 
 export function NextStep({
@@ -16,6 +18,8 @@ export function NextStep({
   missingFullText = 0,
   unresolvedImpactCount = 0,
   pendingVerificationCount = 0,
+  evidencePackagesCount = 0,
+  linkedSubmission = null,
 }: {
   priority: string[] | null;
   guided: string[];
@@ -28,6 +32,13 @@ export function NextStep({
   missingFullText?: number;
   unresolvedImpactCount?: number;
   pendingVerificationCount?: number;
+  evidencePackagesCount?: number;
+  linkedSubmission?: {
+    id: string;
+    title: string;
+    status: SubmissionStatus;
+    latestDecision: { round: number; decision: Decision } | null;
+  } | null;
 }) {
   const { root, resume, store, prefs } = useWorkspace();
   useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
@@ -146,6 +157,32 @@ export function NextStep({
               {unresolvedImpactCount === 1 ? "" : "s"} need impact review →
             </Link>
           </p>
+        )}
+        {evidencePackagesCount > 0 && (
+          <p className="mt-1">
+            <Link className="text-indigo-700 underline" href={root + "/reporting"}>
+              {evidencePackagesCount} archived evidence package{evidencePackagesCount === 1 ? "" : "s"} →
+            </Link>
+          </p>
+        )}
+        {linkedSubmission && (
+          <div className="mt-3 border-t border-slate-100 pt-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-slate-800">Submission:</span>
+              <SubmissionStatusBadge status={linkedSubmission.status} />
+            </div>
+            {linkedSubmission.latestDecision && (
+              <p className="mt-0.5 text-xs text-slate-600">
+                Round {linkedSubmission.latestDecision.round}: {DECISION_LABEL[linkedSubmission.latestDecision.decision]}
+              </p>
+            )}
+            <Link
+              className="mt-1 inline-block text-xs text-indigo-700 underline"
+              href={root.replace(/\/reviews\/[^/]+$/, "") + "/submissions/" + linkedSubmission.id}
+            >
+              Open linked submission →
+            </Link>
+          </div>
         )}
       </section>
     </div>

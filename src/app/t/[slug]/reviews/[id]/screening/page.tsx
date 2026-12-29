@@ -743,6 +743,12 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2 print:hidden">
+                  <Link
+                    href={`${ctx.basePath}/reviews/${review.id}/reporting`}
+                    className="rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
+                  >
+                    Open Reporting &amp; PRISMA workspace →
+                  </Link>
                   <a
                     href={`/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=prisma-svg`}
                     download

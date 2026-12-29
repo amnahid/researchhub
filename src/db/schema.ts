@@ -270,6 +270,53 @@ export const EXTRACTION_RECONCILIATION_DISPOSITIONS = [
 export const IMPACT_REVIEW_STATUSES = ["current", "needs_review"] as const;
 export const FINDING_SOURCE_STANCES = ["supporting", "contradictory", "contextual"] as const;
 
+// Release 7 enums & types: external manuscript versions, reporting locations & immutable evidence packages
+export const EVIDENCE_PACKAGE_KINDS = ["draft", "final"] as const;
+
+export type EvidencePackageManifest = {
+  schemaVersion: number;
+  kind: "draft" | "final";
+  label: string;
+  generatedAt: string;
+  reviewId: string;
+  reviewTitle: string;
+  protocolLockedAt: string | null;
+  protocolAmendmentsCount: number;
+  protocolCoreComplete: boolean;
+  externalManuscript: {
+    id: string;
+    versionNumber: number;
+    label: string;
+    externalUrl: string | null;
+    fileName: string | null;
+  } | null;
+  submissionId: string | null;
+  prismaReconciled: boolean;
+  prismaCounts: Record<string, unknown>;
+  counts: {
+    totalStudies: number;
+    formalStudies: number;
+    includedStudies: number;
+    excludedTA: number;
+    excludedFT: number;
+    findings: number;
+    answers: number;
+    confirmedPrismaItems: number;
+  };
+  findingsSummary: {
+    id: string;
+    questionCode: string;
+    title: string;
+    revision: number;
+    impactStatus: string;
+  }[];
+  reportingLocations: {
+    itemKey: string;
+    location: string | null;
+    confirmed: boolean;
+  }[];
+};
+
 export type ReviewManuscriptDraft = {
   relatedWork?: string;
   threatsInternal?: string;
@@ -1297,6 +1344,7 @@ export const literatureReviews = sqliteTable(
       .references(() => researchGroups.id, { onDelete: "cascade" }),
     projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
     submissionId: text("submission_id").references(() => submissions.id, { onDelete: "set null" }),
+    handoffManuscriptId: text("handoff_manuscript_id"),
     title: text("title").notNull(),
     topic: text("topic").notNull(),
     titleStyle: text("title_style", { enum: REVIEW_TITLE_STYLES }).notNull().default("descriptive"),
@@ -2977,3 +3025,93 @@ export const reviewFindingSources = sqliteTable(
 
 export type ReviewFinding = typeof reviewFindings.$inferSelect;
 export type ReviewFindingSource = typeof reviewFindingSources.$inferSelect;
+
+// Release 7: external manuscript versions, version-scoped PRISMA reporting locations & immutable evidence packages
+export const reviewExternalManuscripts = sqliteTable(
+  "review_external_manuscripts",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    versionNumber: integer("version_number").notNull(),
+    label: text("label").notNull(),
+    externalUrl: text("external_url"),
+    fileName: text("file_name"),
+    notes: text("notes"),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("review_ext_ms_review_version_idx").on(t.reviewId, t.versionNumber),
+    index("review_ext_ms_tenant_review_idx").on(t.tenantId, t.reviewId),
+  ],
+);
+
+export const reviewReportingLocations = sqliteTable(
+  "review_reporting_locations",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    externalManuscriptId: text("external_manuscript_id")
+      .notNull()
+      .references(() => reviewExternalManuscripts.id, { onDelete: "cascade" }),
+    itemKey: text("item_key").notNull(),
+    location: text("location"),
+    confirmed: integer("confirmed", { mode: "boolean" }).notNull().default(false),
+    note: text("note"),
+    confirmedById: text("confirmed_by_id").references(() => users.id, { onDelete: "set null" }),
+    confirmedAt: integer("confirmed_at", { mode: "timestamp" }),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("review_reporting_loc_ms_item_idx").on(t.externalManuscriptId, t.itemKey),
+    index("review_reporting_loc_tenant_review_idx").on(t.tenantId, t.reviewId),
+  ],
+);
+
+export const reviewEvidencePackages = sqliteTable(
+  "review_evidence_packages",
+  {
+    id: id(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: text("review_id")
+      .notNull()
+      .references(() => literatureReviews.id, { onDelete: "cascade" }),
+    packageNumber: integer("package_number").notNull(),
+    kind: text("kind", { enum: EVIDENCE_PACKAGE_KINDS }).notNull().default("draft"),
+    label: text("label").notNull(),
+    externalManuscriptId: text("external_manuscript_id").references(() => reviewExternalManuscripts.id, {
+      onDelete: "set null",
+    }),
+    submissionId: text("submission_id").references(() => submissions.id, { onDelete: "set null" }),
+    protocolRevision: integer("protocol_revision").notNull().default(0),
+    includedCount: integer("included_count").notNull().default(0),
+    findingsCount: integer("findings_count").notNull().default(0),
+    digest: text("digest").notNull(),
+    manifest: text("manifest", { mode: "json" }).$type<EvidencePackageManifest>().notNull(),
+    createdById: text("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("review_evidence_pkg_review_num_idx").on(t.reviewId, t.packageNumber),
+    index("review_evidence_pkg_tenant_review_idx").on(t.tenantId, t.reviewId),
+  ],
+);
+
+export type ReviewExternalManuscript = typeof reviewExternalManuscripts.$inferSelect;
+export type ReviewReportingLocation = typeof reviewReportingLocations.$inferSelect;
+export type ReviewEvidencePackage = typeof reviewEvidencePackages.$inferSelect;

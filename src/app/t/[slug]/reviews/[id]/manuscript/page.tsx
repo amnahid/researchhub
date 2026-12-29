@@ -33,6 +33,7 @@ import {
   VENUE_REVIEW_POLICY_LABELS,
   submissionPackageChecklistRows,
 } from "@/lib/review-synthesis";
+import { loadReviewFinalExportReadiness } from "@/lib/export-readiness";
 import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
@@ -85,6 +86,7 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
   }
 
   const [
+    evalRes,
     targetVenues,
     tenantVenues,
     studies,
@@ -94,6 +96,7 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
     [approver],
     [locker],
   ] = await Promise.all([
+    loadReviewFinalExportReadiness(ctx.tenant.id, review),
     db
       .select()
       .from(reviewTargetVenues)
@@ -200,11 +203,29 @@ export default async function ReviewManuscriptPage(props: PageProps<"/t/[slug]/r
             <div>
               <h2 className="text-lg font-semibold text-slate-900">Export package &amp; publication pipeline</h2>
               <p className="text-xs text-slate-600">
-                Download your manuscript skeleton, diagrams, and bibliography, then promote directly to the group&apos;s
-                Submissions pipeline.
+                Download labeled draft/working files anytime, or open{" "}
+                <Link href={`${ctx.basePath}/reviews/${review.id}/reporting`} className="font-medium text-indigo-700 underline">
+                  Reporting &amp; PRISMA
+                </Link>{" "}
+                to track external manuscript versions, immutable evidence packages, and final export checks.
               </p>
             </div>
+            <Link
+              href={`${ctx.basePath}/reviews/${review.id}/reporting`}
+              className="rounded-md border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100"
+            >
+              Open Reporting &amp; PRISMA →
+            </Link>
           </div>
+          {!evalRes.readiness.canExportFinal && (
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+              <strong>Final publication export paused ({evalRes.readiness.blockers.length} blocker{evalRes.readiness.blockers.length === 1 ? "" : "s"}):</strong>{" "}
+              Draft downloads below remain enabled.{" "}
+              <Link href={`${ctx.basePath}/reviews/${review.id}/reporting`} className="font-semibold underline">
+                View blockers →
+              </Link>
+            </div>
+          )}
 
           <div className="flex flex-wrap gap-2">
             {[

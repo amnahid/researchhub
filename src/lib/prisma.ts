@@ -586,10 +586,11 @@ export function formatPrismaExclusionLines(
   ];
 }
 
-export function renderPrismaSvg(counts: PrismaCounts): string {
+export function renderPrismaSvg(counts: PrismaCounts, scopeBadge?: string): string {
   const dbReasons = formatPrismaExclusionLines(counts.dbExclusionReasons, 4, 30);
   const otherReasons = formatPrismaExclusionLines(counts.otherExclusionReasons, 3, 14);
   const otherTaNote = counts.otherExcludedTA > 0 ? `, other T/A excluded (n = ${counts.otherExcludedTA})` : "";
+  const titleText = scopeBadge ? `PRISMA 2020 Flow Diagram — ${scopeBadge}` : "PRISMA 2020 Flow Diagram";
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 620" width="920" height="620">
@@ -599,7 +600,7 @@ export function renderPrismaSvg(counts: PrismaCounts): string {
     </marker>
   </defs>
   <rect width="920" height="620" fill="#f8fafc"/>
-  <text x="460" y="28" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#0f172a">PRISMA 2020 Flow Diagram</text>
+  <text x="460" y="28" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#0f172a">${escXml(titleText)}</text>
 
   <!-- Section headers -->
   <rect x="65" y="44" width="490" height="28" rx="5" fill="#fef3c7" stroke="#d97706" stroke-width="1"/>

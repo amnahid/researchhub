@@ -1,8 +1,10 @@
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import {
   reviewCriteria,
+  reviewDecisions,
   reviewDirections,
+  reviewEvidencePackages,
   reviewExtractionFields,
   reviewExtractionValues,
   reviewFindings,
@@ -15,6 +17,7 @@ import {
   reviewSearches,
   reviewStudies as studies,
   reviewScreeningVotes as votes,
+  submissions,
   type LiteratureReview,
 } from "@/db/schema";
 import { screeningConflict } from "@/lib/prisma";
@@ -50,6 +53,9 @@ export async function Dashboard({
     extValues,
     flaggedFindings,
     flaggedAnswers,
+    evidencePackages,
+    linkedSubmissionRows,
+    latestDecisionRows,
   ] = await Promise.all([
     db
       .select({
@@ -132,6 +138,24 @@ export async function Dashboard({
       .select({ id: reviewAnswers.id })
       .from(reviewAnswers)
       .where(and(eq(reviewAnswers.reviewId, review.id), eq(reviewAnswers.impactStatus, "needs_review"))),
+    db
+      .select({ id: reviewEvidencePackages.id })
+      .from(reviewEvidencePackages)
+      .where(and(eq(reviewEvidencePackages.reviewId, review.id), eq(reviewEvidencePackages.tenantId, review.tenantId))),
+    review.submissionId
+      ? db
+          .select({ id: submissions.id, title: submissions.title, status: submissions.status })
+          .from(submissions)
+          .where(and(eq(submissions.id, review.submissionId), eq(submissions.tenantId, review.tenantId)))
+      : Promise.resolve([]),
+    review.submissionId
+      ? db
+          .select({ round: reviewDecisions.round, decision: reviewDecisions.decision })
+          .from(reviewDecisions)
+          .where(eq(reviewDecisions.submissionId, review.submissionId))
+          .orderBy(desc(reviewDecisions.round))
+          .limit(1)
+      : Promise.resolve([]),
   ]);
   const unresolvedImpactCount = flaggedFindings.length + flaggedAnswers.length;
   const pendingVerificationCount =
@@ -243,6 +267,15 @@ export async function Dashboard({
       missingFullText={missingFullTextCount}
       unresolvedImpactCount={unresolvedImpactCount}
       pendingVerificationCount={pendingVerificationCount}
+      evidencePackagesCount={evidencePackages.length}
+      linkedSubmission={
+        linkedSubmissionRows[0]
+          ? {
+              ...linkedSubmissionRows[0],
+              latestDecision: latestDecisionRows[0] ?? null,
+            }
+          : null
+      }
     />
   );
 }
