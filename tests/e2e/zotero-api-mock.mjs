@@ -51,8 +51,13 @@ globalThis.fetch = async (input, init) => {
       version: 10,
       data: { itemType: "book", title: "Field observations", creators: [{ lastName: "Palmer" }] },
     };
-    if (url.pathname.endsWith("/items/top"))
+    if (url.pathname.endsWith("/items/top")) {
+      const itemTypes = url.searchParams.getAll("itemType");
+      if (itemTypes.length > 1) return new Response("Cannot specify 'itemType' more than once", { status: 400 });
+      if (itemTypes[0] !== "-attachment || note || annotation")
+        return new Response("Unexpected itemType filter", { status: 400 });
       return Response.json(url.pathname.startsWith("/users/4321/") ? [paper] : []);
+    }
     if (url.pathname === "/users/4321/items/PAPR2345/children")
       return Response.json([
         {

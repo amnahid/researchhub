@@ -48,12 +48,10 @@ async function catalog(
   const params = new URLSearchParams({
     limit: "21",
     start: String(start),
-    itemType: "-attachment",
+    itemType: "-attachment || note || annotation",
     sort: "dateModified",
     direction: "desc",
   });
-  params.append("itemType", "-note");
-  params.append("itemType", "-annotation");
   if (q) params.set("q", q);
   const path = library.id + (selected ? "/collections/" + selected.key : "") + "/items/top?" + params;
   const items = await zoteroRead<Item[]>(token, path, signal);
@@ -82,7 +80,12 @@ export default async function ZoteroPage(props: PageProps<"/t/[slug]/library/zot
       })
       .from(papers)
       .where(and(eq(papers.tenantId, ctx.tenant.id), eq(papers.owner, actor), isNotNull(papers.remote))),
-    link ? catalog(link, textParam(params.library), textParam(params.collection), q, start).catch(() => null) : null,
+    link
+      ? catalog(link, textParam(params.library), textParam(params.collection), q, start).catch((err) => {
+          console.error("Zotero catalog load failed:", err instanceof Error ? err.message : "unknown");
+          return null;
+        })
+      : null,
   ]);
   const already = new Map(linked.map((p) => [p.remote, p.id]));
   const issues = linked.filter((p) => p.issue && p.account === link?.account);
