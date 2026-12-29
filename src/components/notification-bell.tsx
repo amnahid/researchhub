@@ -37,7 +37,7 @@ export async function NotificationBell({
       {n > 0 && (
         <span
           data-testid="unread-count"
-          className="absolute -top-0.5 -right-0.5 min-w-4 rounded-full bg-rose-600 px-1 text-center text-[10px] leading-4 font-semibold text-white"
+          className="absolute -top-0.5 -right-0.5 min-w-4 rounded-full bg-rose-600 px-1 text-center text-[10px] leading-4 font-semibold text-white dark:bg-[#e11d48] dark:text-white"
         >
           {n > 99 ? "99+" : n}
         </span>

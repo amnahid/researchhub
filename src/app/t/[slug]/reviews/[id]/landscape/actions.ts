@@ -460,6 +460,77 @@ export async function updateResearchGapStatus(formData: FormData): Promise<FormS
   return { success: "Gap status updated" };
 }
 
+const UpdateGapSchema = z.object({
+  title: z.string().trim().min(3, "Gap title must be at least 3 characters.").max(200),
+  cautiousFormulation: z.string().trim().max(1500),
+  debateSignal: z.string().trim().max(100),
+  previousReviewsChecked: z.string().trim().max(1000),
+  importanceNote: z.string().trim().max(1000),
+  scopeNote: z.string().trim().max(1000),
+  unresolvedQuestions: z.string().trim().max(1000),
+});
+
+export async function updateResearchGap(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const gapId = String(formData.get("gapId") ?? "");
+
+  const parsed = UpdateGapSchema.safeParse({
+    title: String(formData.get("title") ?? ""),
+    cautiousFormulation: String(formData.get("cautiousFormulation") ?? ""),
+    debateSignal: String(formData.get("debateSignal") ?? ""),
+    previousReviewsChecked: String(formData.get("previousReviewsChecked") ?? ""),
+    importanceNote: String(formData.get("importanceNote") ?? ""),
+    scopeNote: String(formData.get("scopeNote") ?? ""),
+    unresolvedQuestions: String(formData.get("unresolvedQuestions") ?? ""),
+  });
+  if (!parsed.success) {
+    return {
+      message: "Please fix the research gap details.",
+      errors: z.flattenError(parsed.error).fieldErrors,
+    };
+  }
+  const d = parsed.data;
+
+  const [updated] = await db.transaction(async (tx) => {
+    const rows = await tx
+      .update(reviewGaps)
+      .set({
+        title: d.title,
+        cautiousFormulation: d.cautiousFormulation || null,
+        debateSignal: d.debateSignal || null,
+        previousReviewsChecked: d.previousReviewsChecked || null,
+        importanceNote: d.importanceNote || null,
+        scopeNote: d.scopeNote || null,
+        unresolvedQuestions: d.unresolvedQuestions || null,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(reviewGaps.id, gapId), eq(reviewGaps.tenantId, ctx.tenant.id), eq(reviewGaps.reviewId, review.id)))
+      .returning({ id: reviewGaps.id });
+    if (rows.length === 0) return [];
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated research gap "${d.title.slice(0, 60)}"`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+    return rows;
+  });
+  if (!updated) return { message: "Research gap not found." };
+
+  refreshLandscape(ctx.basePath, review.id);
+  return { success: `Updated gap "${d.title}"` };
+}
+
 export async function deleteResearchGap(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;

@@ -397,7 +397,7 @@ export function SubmissionHandoffCard({
           </div>
           <Link
             href={`${basePath}/submissions/${linkedSubmission.id}`}
-            className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800"
+            className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 dark:bg-[#059669] dark:text-white dark:hover:bg-[#047857]"
           >
             Open in Submissions →
           </Link>

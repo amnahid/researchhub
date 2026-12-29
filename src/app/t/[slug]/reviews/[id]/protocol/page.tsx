@@ -32,7 +32,7 @@ import { ConfirmButton } from "@/components/confirm-button";
 import { PrintButton } from "@/components/print-button";
 import { SubmitButton } from "@/components/submit-button";
 import { Card, EmptyState, FilterLinks, cn, formatDate } from "@/components/ui";
-import { deleteCriterion, lockProtocol, updateResearchQuestionEvidencePlan } from "../actions";
+import { deleteCriterion, lockProtocol, updateCriterion, updateResearchQuestion, updateResearchQuestionEvidencePlan } from "../actions";
 import { ReviewHeader } from "../review-header";
 import { AddCriterionForm, ProtocolDetailsForm } from "./protocol-forms";
 
@@ -359,37 +359,68 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
                         )}
                       </div>
                       {activeView === "builder" && canEditProtocol && (
-                        <details className="text-xs print:hidden">
-                          <summary className="cursor-pointer font-medium text-indigo-700">
-                            {rq.evidencePlan ? "Edit evidence plan" : "Add evidence plan"}
-                          </summary>
-                          <ActionForm action={updateResearchQuestionEvidencePlan} className="mt-2 space-y-2">
-                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                            <input type="hidden" name="reviewId" value={review.id} />
-                            <input type="hidden" name="questionId" value={rq.id} />
-                            {(rq.gapIds ?? []).map((gid) => (
-                              <input key={gid} type="hidden" name="gapIds" value={gid} />
-                            ))}
-                            <input
-                              name="evidencePlan"
-                              aria-label={`Evidence plan for ${rq.code}`}
-                              defaultValue={rq.evidencePlan ?? ""}
-                              placeholder="What evidence and metrics will answer this RQ?"
-                              className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs"
-                            />
-                            {isLocked && (
+                        <div className="flex flex-wrap items-start gap-4 print:hidden">
+                          <details className="text-xs">
+                            <summary className="cursor-pointer font-medium text-indigo-700">
+                              Edit question
+                            </summary>
+                            <ActionForm action={updateResearchQuestion} className="mt-2 min-w-72 space-y-2">
+                              <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                              <input type="hidden" name="reviewId" value={review.id} />
+                              <input type="hidden" name="questionId" value={rq.id} />
                               <input
-                                name="changeRationale"
+                                name="question"
                                 required
-                                placeholder="Amendment rationale (protocol is locked)"
-                                className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs"
+                                aria-label={`Edit question text for ${rq.code}`}
+                                defaultValue={rq.question}
+                                className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
                               />
-                            )}
-                            <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
-                              Save evidence plan
-                            </SubmitButton>
-                          </ActionForm>
-                        </details>
+                              {isLocked && (
+                                <input
+                                  name="changeRationale"
+                                  required
+                                  placeholder="Amendment rationale (protocol is locked)"
+                                  aria-label={`Rationale to edit question ${rq.code}`}
+                                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                                />
+                              )}
+                              <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                                Save question
+                              </SubmitButton>
+                            </ActionForm>
+                          </details>
+                          <details className="text-xs">
+                            <summary className="cursor-pointer font-medium text-indigo-700">
+                              {rq.evidencePlan ? "Edit evidence plan" : "Add evidence plan"}
+                            </summary>
+                            <ActionForm action={updateResearchQuestionEvidencePlan} className="mt-2 space-y-2">
+                              <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                              <input type="hidden" name="reviewId" value={review.id} />
+                              <input type="hidden" name="questionId" value={rq.id} />
+                              {(rq.gapIds ?? []).map((gid) => (
+                                <input key={gid} type="hidden" name="gapIds" value={gid} />
+                              ))}
+                              <input
+                                name="evidencePlan"
+                                aria-label={`Evidence plan for ${rq.code}`}
+                                defaultValue={rq.evidencePlan ?? ""}
+                                placeholder="What evidence and metrics will answer this RQ?"
+                                className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs"
+                              />
+                              {isLocked && (
+                                <input
+                                  name="changeRationale"
+                                  required
+                                  placeholder="Amendment rationale (protocol is locked)"
+                                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs"
+                                />
+                              )}
+                              <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                                Save evidence plan
+                              </SubmitButton>
+                            </ActionForm>
+                          </details>
+                        </div>
                       )}
                     </li>
                   ))}
@@ -584,43 +615,93 @@ function CriteriaCard({
       ) : (
         <ul className="my-3 divide-y divide-slate-100" aria-label={title}>
           {items.map((c) => (
-            <li key={c.id} className="flex flex-wrap items-start justify-between gap-2 py-2.5 text-sm">
-              <div className="min-w-0 flex-1">
-                <span
-                  className={
-                    kind === "inclusion"
-                      ? "mr-2 inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-xs font-semibold text-emerald-800"
-                      : "mr-2 inline-flex rounded bg-rose-50 px-1.5 py-0.5 text-xs font-semibold text-rose-700"
-                  }
-                >
-                  {c.code}
-                </span>
-                <span className="text-slate-800">{c.description}</span>
-                <p className="mt-1 text-xs text-slate-500">{[c.domain, c.applicability].filter(Boolean).join(" · ")}</p>
+            <li key={c.id} className="space-y-2 py-2.5 text-sm">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <span
+                    className={
+                      kind === "inclusion"
+                        ? "mr-2 inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-xs font-semibold text-emerald-800"
+                        : "mr-2 inline-flex rounded bg-rose-50 px-1.5 py-0.5 text-xs font-semibold text-rose-700"
+                    }
+                  >
+                    {c.code}
+                  </span>
+                  <span className="text-slate-800">{c.description}</span>
+                  <p className="mt-1 text-xs text-slate-500">{[c.domain, c.applicability].filter(Boolean).join(" · ")}</p>
+                </div>
+                {canEdit && (
+                  <ActionForm action={deleteCriterion} className="flex flex-wrap items-center gap-2 print:hidden">
+                    <input type="hidden" name="tenantSlug" value={tenantSlug} />
+                    <input type="hidden" name="reviewId" value={reviewId} />
+                    <input type="hidden" name="criterionId" value={c.id} />
+                    {isLocked && (
+                      <input
+                        type="text"
+                        name="changeRationale"
+                        required
+                        placeholder="Rationale"
+                        aria-label={`Rationale to remove ${c.code}`}
+                        className="w-32 rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                      />
+                    )}
+                    <ConfirmButton
+                      variant="ghost"
+                      className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                      message={`Remove ${c.code}?`}
+                    >
+                      Remove
+                    </ConfirmButton>
+                  </ActionForm>
+                )}
               </div>
               {canEdit && (
-                <ActionForm action={deleteCriterion} className="flex flex-wrap items-center gap-2 print:hidden">
-                  <input type="hidden" name="tenantSlug" value={tenantSlug} />
-                  <input type="hidden" name="reviewId" value={reviewId} />
-                  <input type="hidden" name="criterionId" value={c.id} />
-                  {isLocked && (
+                <details className="text-xs print:hidden">
+                  <summary className="cursor-pointer font-medium text-indigo-700">Edit {c.code}</summary>
+                  <ActionForm action={updateCriterion} className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
+                    <input type="hidden" name="tenantSlug" value={tenantSlug} />
+                    <input type="hidden" name="reviewId" value={reviewId} />
+                    <input type="hidden" name="criterionId" value={c.id} />
                     <input
-                      type="text"
-                      name="changeRationale"
+                      name="description"
                       required
-                      placeholder="Rationale"
-                      aria-label={`Rationale to remove ${c.code}`}
-                      className="w-32 rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                      defaultValue={c.description}
+                      aria-label={`Description for ${c.code}`}
+                      className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
                     />
-                  )}
-                  <ConfirmButton
-                    variant="ghost"
-                    className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                    message={`Remove ${c.code}?`}
-                  >
-                    Remove
-                  </ConfirmButton>
-                </ActionForm>
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        name="domain"
+                        defaultValue={c.domain ?? ""}
+                        placeholder="Domain (optional)"
+                        aria-label={`Domain for ${c.code}`}
+                        className="min-w-36 flex-1 rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                      />
+                      <select
+                        name="applicability"
+                        defaultValue={c.applicability ?? "Both stages"}
+                        aria-label={`Stage for ${c.code}`}
+                        className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                      >
+                        <option value="Both stages">Both stages</option>
+                        <option value="Title and abstract">Title and abstract</option>
+                        <option value="Full text">Full text</option>
+                      </select>
+                    </div>
+                    {isLocked && (
+                      <input
+                        name="changeRationale"
+                        required
+                        placeholder="Amendment rationale (protocol is locked)"
+                        aria-label={`Rationale to edit ${c.code}`}
+                        className="block w-full rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                      />
+                    )}
+                    <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                      Save {c.code}
+                    </SubmitButton>
+                  </ActionForm>
+                </details>
               )}
             </li>
           ))}

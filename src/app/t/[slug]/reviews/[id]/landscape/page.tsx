@@ -36,7 +36,7 @@ import { ActionForm } from "@/components/action-form";
 import { Button, Card, EmptyState, cn } from "@/components/ui";
 import { DisabledModuleCard } from "../disabled-module-card";
 import { ReviewHeader } from "../review-header";
-import { deleteExistingReview, deleteResearchGap, proposeGapFromSharedEvidence, removeGapStudyLink, updateResearchGapStatus } from "./actions";
+import { deleteExistingReview, deleteResearchGap, proposeGapFromSharedEvidence, removeGapStudyLink, updateResearchGap, updateResearchGapStatus } from "./actions";
 import { AddExistingReviewForm, AddResearchGapForm, LinkStudyToGapForm, MatrixConfigForm } from "./landscape-workbench";
 
 export const metadata = { title: "Landscape & Gaps" };
@@ -526,6 +526,74 @@ export default async function ReviewLandscapePage(props: PageProps<"/t/[slug]/re
                         </span>
                       )}
                     </div>
+                    {canContribute && (
+                      <details className="mt-2 border-t border-slate-100 pt-2 text-xs">
+                        <summary className="cursor-pointer font-medium text-indigo-700">Edit gap</summary>
+                        <ActionForm action={updateResearchGap} className="mt-2 grid gap-2 sm:grid-cols-2">
+                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                          <input type="hidden" name="reviewId" value={review.id} />
+                          <input type="hidden" name="gapId" value={gap.id} />
+                          <label className="block font-medium text-slate-700 sm:col-span-2">
+                            Title
+                            <input
+                              name="title"
+                              required
+                              defaultValue={gap.title}
+                              aria-label={`Edit title for gap ${gap.title}`}
+                              className="mt-0.5 block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                            />
+                          </label>
+                          <label className="block font-medium text-slate-700 sm:col-span-2">
+                            Cautious formulation
+                            <textarea
+                              name="cautiousFormulation"
+                              rows={2}
+                              defaultValue={gap.cautiousFormulation ?? ""}
+                              aria-label={`Edit formulation for gap ${gap.title}`}
+                              className="mt-0.5 block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                            />
+                          </label>
+                          <label className="block font-medium text-slate-700">
+                            Debate signal
+                            <input
+                              name="debateSignal"
+                              defaultValue={gap.debateSignal ?? ""}
+                              className="mt-0.5 block w-full rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            />
+                          </label>
+                          <label className="block font-medium text-slate-700">
+                            Previous reviews checked
+                            <input
+                              name="previousReviewsChecked"
+                              defaultValue={gap.previousReviewsChecked ?? ""}
+                              className="mt-0.5 block w-full rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            />
+                          </label>
+                          <label className="block font-medium text-slate-700">
+                            Importance note
+                            <input
+                              name="importanceNote"
+                              defaultValue={gap.importanceNote ?? ""}
+                              className="mt-0.5 block w-full rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            />
+                          </label>
+                          <label className="block font-medium text-slate-700">
+                            Scope note
+                            <input
+                              name="scopeNote"
+                              defaultValue={gap.scopeNote ?? ""}
+                              className="mt-0.5 block w-full rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            />
+                          </label>
+                          <input type="hidden" name="unresolvedQuestions" value={gap.unresolvedQuestions ?? ""} />
+                          <div className="sm:col-span-2">
+                            <Button type="submit" variant="secondary" className="px-2.5 py-1 text-xs">
+                              Save gap details
+                            </Button>
+                          </div>
+                        </ActionForm>
+                      </details>
+                    )}
 
                     {links.length > 0 && (
                       <ul className="mt-3 divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50/50">

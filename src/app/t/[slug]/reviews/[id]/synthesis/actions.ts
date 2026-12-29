@@ -135,6 +135,66 @@ export async function addQualityCriterion(_prev: FormState, formData: FormData):
   return outcome;
 }
 
+export async function updateQualityCriterion(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const criterionId = String(formData.get("criterionId") ?? "");
+  const question = String(formData.get("question") ?? "").trim();
+  const guidance = String(formData.get("guidance") ?? "").trim().slice(0, 500);
+  const allowedDesigns = new Set<string>(STUDY_DESIGN_TYPES);
+  const applicableDesigns = [
+    ...new Set(
+      formData
+        .getAll("applicableDesigns")
+        .map((v) => String(v).trim())
+        .filter((v) => allowedDesigns.has(v)),
+    ),
+  ];
+
+  if (question.length < 5 || question.length > 500) {
+    return { message: "Enter a criterion question between 5 and 500 characters." };
+  }
+
+  const [updated] = await db.transaction(async (tx) => {
+    const rows = await tx
+      .update(reviewQualityCriteria)
+      .set({
+        question,
+        guidance: guidance || null,
+        applicableDesigns,
+      })
+      .where(
+        and(
+          eq(reviewQualityCriteria.id, criterionId),
+          eq(reviewQualityCriteria.tenantId, ctx.tenant.id),
+          eq(reviewQualityCriteria.reviewId, review.id),
+        ),
+      )
+      .returning({ code: reviewQualityCriteria.code });
+    if (rows.length === 0) return [];
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated quality criterion ${rows[0].code}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+    return rows;
+  });
+  if (!updated) return { message: "Criterion not found." };
+
+  refreshSynthesis(ctx.basePath, review.id);
+  return { success: `Updated ${updated.code}` };
+}
+
 export async function deleteQualityCriterion(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
@@ -435,6 +495,79 @@ export async function createTaxonomyNode(_prev: FormState, formData: FormData): 
 
   refreshSynthesis(ctx.basePath, review.id);
   return { success: `Added category "${d.name}"` };
+}
+
+export async function updateTaxonomyNode(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const nodeId = String(formData.get("nodeId") ?? "");
+
+  const parsed = TaxonomyNodeSchema.safeParse({
+    name: String(formData.get("name") ?? ""),
+    description: String(formData.get("description") ?? ""),
+    parentId: String(formData.get("parentId") ?? ""),
+  });
+  if (!parsed.success) {
+    return { message: "Please fix the category details.", errors: z.flattenError(parsed.error).fieldErrors };
+  }
+  const d = parsed.data;
+
+  const allNodes = await db
+    .select({ id: reviewTaxonomyNodes.id, parentId: reviewTaxonomyNodes.parentId })
+    .from(reviewTaxonomyNodes)
+    .where(and(eq(reviewTaxonomyNodes.tenantId, ctx.tenant.id), eq(reviewTaxonomyNodes.reviewId, review.id)));
+  const byId = new Map(allNodes.map((n) => [n.id, n]));
+  if (!byId.has(nodeId)) return { message: "Category not found." };
+
+  let parentId: string | null = null;
+  if (d.parentId) {
+    if (d.parentId === nodeId) return { message: "A category cannot be its own parent." };
+    if (!byId.has(d.parentId)) return { message: "Parent category does not belong to this review." };
+    // Reject cycles by walking ancestors of the proposed parent
+    let cursor: string | null = d.parentId;
+    const seen = new Set<string>();
+    while (cursor && !seen.has(cursor)) {
+      if (cursor === nodeId) return { message: "Moving a category under one of its descendants is not allowed." };
+      seen.add(cursor);
+      cursor = byId.get(cursor)?.parentId ?? null;
+    }
+    parentId = d.parentId;
+  }
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(reviewTaxonomyNodes)
+      .set({
+        name: d.name,
+        description: d.description || null,
+        parentId,
+      })
+      .where(
+        and(
+          eq(reviewTaxonomyNodes.id, nodeId),
+          eq(reviewTaxonomyNodes.tenantId, ctx.tenant.id),
+          eq(reviewTaxonomyNodes.reviewId, review.id),
+        ),
+      );
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated taxonomy category "${d.name}"`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshSynthesis(ctx.basePath, review.id);
+  return { success: `Updated category "${d.name}"` };
 }
 
 export async function deleteTaxonomyNode(formData: FormData): Promise<FormState> {

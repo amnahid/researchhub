@@ -373,6 +373,66 @@ export async function addResearchObjective(_prev: FormState, formData: FormData)
   return result;
 }
 
+export async function updateResearchObjective(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const objectiveId = String(formData.get("objectiveId") ?? "");
+  const objective = String(formData.get("objective") ?? "").trim();
+  const changeRationale = String(formData.get("changeRationale") ?? "").trim().slice(0, 500);
+
+  if (objective.length < 5 || objective.length > 500) {
+    return { message: "Enter a research objective between 5 and 500 characters." };
+  }
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!changeRationale) {
+      return { message: "The protocol is locked — provide an amendment rationale to edit a research objective." };
+    }
+  }
+
+  const [existing] = await db
+    .select()
+    .from(reviewObjectives)
+    .where(and(eq(reviewObjectives.id, objectiveId), eq(reviewObjectives.reviewId, review.id)));
+  if (!existing) return { message: "Research objective not found." };
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(reviewObjectives)
+      .set({ objective })
+      .where(and(eq(reviewObjectives.id, existing.id), eq(reviewObjectives.reviewId, review.id)));
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    if (review.protocolLockedAt) {
+      await tx.insert(reviewProtocolChanges).values({
+        reviewId: review.id,
+        section: "Research objectives",
+        whatChanged: `Updated ${existing.code}: ${objective}`,
+        rationale: changeRationale,
+        changedById: ctx.user.id,
+      });
+    }
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated research objective ${existing.code} in ${review.title}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshReview(ctx.basePath, review.id);
+  return { success: `Updated ${existing.code}` };
+}
+
 export async function deleteResearchObjective(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;
@@ -525,6 +585,71 @@ export async function addResearchQuestion(_prev: FormState, formData: FormData):
   });
   if (result.success) refreshReview(ctx.basePath, review.id);
   return result;
+}
+
+export async function updateResearchQuestion(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const questionId = String(formData.get("questionId") ?? "");
+  const question = String(formData.get("question") ?? "").trim();
+  const hasEvidencePlan = formData.has("evidencePlan");
+  const evidencePlan = String(formData.get("evidencePlan") ?? "").trim().slice(0, 1000);
+  const changeRationale = String(formData.get("changeRationale") ?? "").trim().slice(0, 500);
+
+  if (question.length < 5 || question.length > 500) {
+    return { message: "Enter a research question between 5 and 500 characters." };
+  }
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!changeRationale) {
+      return { message: "The protocol is locked — provide an amendment rationale to edit a research question." };
+    }
+  }
+
+  const [existing] = await db
+    .select()
+    .from(reviewQuestions)
+    .where(and(eq(reviewQuestions.id, questionId), eq(reviewQuestions.reviewId, review.id)));
+  if (!existing) return { message: "Research question not found." };
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(reviewQuestions)
+      .set({
+        question,
+        ...(hasEvidencePlan ? { evidencePlan: evidencePlan || null } : {}),
+      })
+      .where(and(eq(reviewQuestions.id, existing.id), eq(reviewQuestions.reviewId, review.id)));
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    if (review.protocolLockedAt) {
+      await tx.insert(reviewProtocolChanges).values({
+        reviewId: review.id,
+        section: "Research questions",
+        whatChanged: `Updated ${existing.code}: ${question}`,
+        rationale: changeRationale,
+        changedById: ctx.user.id,
+      });
+    }
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated research question ${existing.code} in ${review.title}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshReview(ctx.basePath, review.id);
+  return { success: `Updated ${existing.code}` };
 }
 
 export async function updateResearchQuestionEvidencePlan(formData: FormData): Promise<FormState> {
@@ -1121,6 +1246,76 @@ export async function addCriterion(_prev: FormState, formData: FormData): Promis
   });
   if (result.success) refreshReview(ctx.basePath, review.id);
   return result;
+}
+
+export async function updateCriterion(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const criterionId = String(formData.get("criterionId") ?? "");
+  const description = String(formData.get("description") ?? "").trim();
+  const domain = String(formData.get("domain") ?? "").trim().slice(0, 100);
+  const rawApp = String(formData.get("applicability") ?? "Both stages");
+  const appParsed = z.enum(["Both stages", "Title and abstract", "Full text"]).safeParse(rawApp);
+  const changeRationale = String(formData.get("changeRationale") ?? "").trim().slice(0, 500);
+
+  if (description.length < 3 || description.length > 500) {
+    return { message: "Describe the criterion (3 to 500 characters)." };
+  }
+  if (!appParsed.success) {
+    return { message: "Choose a valid screening stage applicability." };
+  }
+  if (review.protocolLockedAt) {
+    if (!access.canManage) {
+      return denyAccess(ctx.user, "amend locked review protocol", ctx.tenant.id);
+    }
+    if (!changeRationale) {
+      return { message: "The protocol is locked — provide an amendment rationale to edit a criterion." };
+    }
+  }
+
+  const [existing] = await db
+    .select()
+    .from(reviewCriteria)
+    .where(and(eq(reviewCriteria.id, criterionId), eq(reviewCriteria.reviewId, review.id)));
+  if (!existing) return { message: "Criterion not found." };
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(reviewCriteria)
+      .set({
+        description,
+        domain: domain || null,
+        applicability: appParsed.data,
+      })
+      .where(and(eq(reviewCriteria.id, existing.id), eq(reviewCriteria.reviewId, review.id)));
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    if (review.protocolLockedAt) {
+      await tx.insert(reviewProtocolChanges).values({
+        reviewId: review.id,
+        section: existing.kind === "inclusion" ? "Inclusion criteria" : "Exclusion criteria",
+        whatChanged: `Updated ${existing.code}: ${description}`,
+        rationale: changeRationale,
+        changedById: ctx.user.id,
+      });
+    }
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated ${existing.kind} criterion ${existing.code} in ${review.title}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshReview(ctx.basePath, review.id);
+  return { success: `Updated ${existing.code}` };
 }
 
 export async function deleteCriterion(formData: FormData): Promise<FormState> {

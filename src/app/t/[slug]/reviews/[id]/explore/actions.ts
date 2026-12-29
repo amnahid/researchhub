@@ -310,6 +310,53 @@ export async function setDirectionArchiveState(formData: FormData): Promise<Form
   return { success: next === "archived" ? "Direction archived" : "Direction reopened" };
 }
 
+export async function deleteDirection(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await requireReviewAccess(formData, { actionLabel: "delete candidate direction" });
+  const { review } = access;
+  const directionId = String(formData.get("directionId") ?? "");
+
+  const [deleted] = await db.transaction(async (tx) => {
+    const rows = await tx
+      .delete(reviewDirections)
+      .where(
+        and(
+          eq(reviewDirections.id, directionId),
+          eq(reviewDirections.tenantId, ctx.tenant.id),
+          eq(reviewDirections.reviewId, review.id),
+        ),
+      )
+      .returning({ id: reviewDirections.id, title: reviewDirections.title });
+    if (rows.length === 0) return [];
+    if (review.primaryDirectionId === rows[0].id) {
+      await tx
+        .update(literatureReviews)
+        .set({ primaryDirectionId: null, updatedAt: new Date() })
+        .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    } else {
+      await tx
+        .update(literatureReviews)
+        .set({ updatedAt: new Date() })
+        .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    }
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `deleted candidate direction "${rows[0].title.slice(0, 60)}"`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+    return rows;
+  });
+  if (!deleted) return { message: "Direction not found." };
+
+  refreshExplore(ctx.basePath, review.id);
+  return { success: `Deleted direction "${deleted.title}"` };
+}
+
 // Spawn a separate exploratory review from a direction — NEVER copies private readerNotes or drafts!
 export async function startReviewFromDirection(formData: FormData): Promise<FormState> {
   const { ctx, access } = await requireReviewAccess(formData, { actionLabel: "start review from direction" });

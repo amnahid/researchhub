@@ -203,7 +203,7 @@ function ConsensusPanel({
             <span className="font-semibold">{latestProposal.proposedResolution?.replace(/_/g, " ")}</span>
             {latestProposal.proposedCriterionCode && <> ({latestProposal.proposedCriterionCode})</>} — {latestProposal.body}
           </div>
-          <Button type="submit" disabled={confirmPending} className="bg-emerald-600 px-3 py-1.5 text-xs hover:bg-emerald-700">
+          <Button type="submit" disabled={confirmPending} className="bg-emerald-600 px-3 py-1.5 text-xs hover:bg-emerald-700 dark:bg-[#059669] dark:text-white dark:hover:bg-[#047857]">
             Confirm consensus
           </Button>
           {confirmState?.message && <FormMessage error={confirmState.message} />}

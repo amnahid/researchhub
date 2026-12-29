@@ -38,6 +38,8 @@ import {
   revokeTopicApproval,
   toggleChecklistItem,
   saveChecklistNote,
+  updateResearchObjective,
+  updateResearchQuestion,
   updateResearchQuestionEvidencePlan,
   updateReviewPhase,
 } from "./actions";
@@ -286,36 +288,72 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
           ) : (
             <ul className="my-3 divide-y divide-slate-100" aria-label="Research objectives">
               {ros.map((ro) => (
-                <li key={ro.id} className="flex flex-wrap items-start justify-between gap-3 py-3">
-                  <div className="min-w-0 flex-1 text-sm">
-                    <span className="mr-2 inline-flex rounded bg-indigo-50 px-1.5 py-0.5 text-xs font-semibold text-indigo-700">
-                      {ro.code}
-                    </span>
-                    <span className="text-slate-900">{ro.objective}</span>
+                <li key={ro.id} className="space-y-2 py-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1 text-sm">
+                      <span className="mr-2 inline-flex rounded bg-indigo-50 px-1.5 py-0.5 text-xs font-semibold text-indigo-700">
+                        {ro.code}
+                      </span>
+                      <span className="text-slate-900">{ro.objective}</span>
+                    </div>
+                    {canEditProtocol && (
+                      <ActionForm action={deleteResearchObjective} className="flex flex-wrap items-center gap-2">
+                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                        <input type="hidden" name="reviewId" value={review.id} />
+                        <input type="hidden" name="objectiveId" value={ro.id} />
+                        {isLocked && (
+                          <input
+                            type="text"
+                            name="changeRationale"
+                            required
+                            placeholder="Rationale to remove"
+                            aria-label={`Rationale to remove ${ro.code}`}
+                            className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                          />
+                        )}
+                        <ConfirmButton
+                          variant="ghost"
+                          className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                          message={`Remove ${ro.code}?`}
+                        >
+                          Remove
+                        </ConfirmButton>
+                      </ActionForm>
+                    )}
                   </div>
                   {canEditProtocol && (
-                    <ActionForm action={deleteResearchObjective} className="flex flex-wrap items-center gap-2">
-                      <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                      <input type="hidden" name="reviewId" value={review.id} />
-                      <input type="hidden" name="objectiveId" value={ro.id} />
-                      {isLocked && (
+                    <details className="text-xs">
+                      <summary className="cursor-pointer font-medium text-indigo-700">Edit {ro.code}</summary>
+                      <ActionForm
+                        action={updateResearchObjective}
+                        className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5"
+                      >
+                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                        <input type="hidden" name="reviewId" value={review.id} />
+                        <input type="hidden" name="objectiveId" value={ro.id} />
                         <input
                           type="text"
-                          name="changeRationale"
+                          name="objective"
                           required
-                          placeholder="Rationale to remove"
-                          aria-label={`Rationale to remove ${ro.code}`}
-                          className="rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                          defaultValue={ro.objective}
+                          aria-label={`Edit ${ro.code} objective`}
+                          className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
                         />
-                      )}
-                      <ConfirmButton
-                        variant="ghost"
-                        className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                        message={`Remove ${ro.code}?`}
-                      >
-                        Remove
-                      </ConfirmButton>
-                    </ActionForm>
+                        {isLocked && (
+                          <input
+                            type="text"
+                            name="changeRationale"
+                            required
+                            placeholder="Amendment rationale (protocol is locked)"
+                            aria-label={`Rationale to edit ${ro.code}`}
+                            className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                          />
+                        )}
+                        <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                          Save {ro.code}
+                        </SubmitButton>
+                      </ActionForm>
+                    </details>
                   )}
                 </li>
               ))}
@@ -405,21 +443,55 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
                       )}
                     </div>
                     {canEditProtocol && (
-                      <details className="text-xs">
-                        <summary className="cursor-pointer font-medium text-indigo-700">Define evidence</summary>
-                        <ActionForm action={updateResearchQuestionEvidencePlan} className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
-                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                          <input type="hidden" name="reviewId" value={review.id} />
-                          <input type="hidden" name="questionId" value={rq.id} />
-                          <label className="block font-medium text-slate-700">
-                            Evidence plan for {rq.code}
-                            <input
-                              name="evidencePlan"
-                              defaultValue={rq.evidencePlan ?? ""}
-                              placeholder="Metrics, study attributes, or comparisons needed to answer this question"
-                              className="mt-1 block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs"
-                            />
-                          </label>
+                      <div className="flex flex-wrap items-start gap-4">
+                        <details className="text-xs">
+                          <summary className="cursor-pointer font-medium text-indigo-700">Edit {rq.code}</summary>
+                          <ActionForm
+                            action={updateResearchQuestion}
+                            className="mt-2 min-w-72 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5"
+                          >
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="questionId" value={rq.id} />
+                            <label className="block font-medium text-slate-700">
+                              Question text for {rq.code}
+                              <input
+                                name="question"
+                                required
+                                defaultValue={rq.question}
+                                aria-label={`Edit ${rq.code} question`}
+                                className="mt-1 block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                              />
+                            </label>
+                            {isLocked && (
+                              <input
+                                name="changeRationale"
+                                required
+                                placeholder="Amendment rationale (protocol is locked)"
+                                aria-label={`Rationale to edit ${rq.code}`}
+                                className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                              />
+                            )}
+                            <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                              Save {rq.code}
+                            </SubmitButton>
+                          </ActionForm>
+                        </details>
+                        <details className="text-xs">
+                          <summary className="cursor-pointer font-medium text-indigo-700">Define evidence</summary>
+                          <ActionForm action={updateResearchQuestionEvidencePlan} className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="questionId" value={rq.id} />
+                            <label className="block font-medium text-slate-700">
+                              Evidence plan for {rq.code}
+                              <input
+                                name="evidencePlan"
+                                defaultValue={rq.evidencePlan ?? ""}
+                                placeholder="Metrics, study attributes, or comparisons needed to answer this question"
+                                className="mt-1 block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs"
+                              />
+                            </label>
                           {gaps.length > 0 && (
                             <fieldset className="space-y-1">
                               <legend className="font-medium text-slate-700">Linked gaps</legend>
@@ -452,6 +524,7 @@ export default async function ReviewPage(props: PageProps<"/t/[slug]/reviews/[id
                           </SubmitButton>
                         </ActionForm>
                       </details>
+                      </div>
                     )}
                   </li>
                 );

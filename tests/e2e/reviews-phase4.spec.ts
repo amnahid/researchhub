@@ -36,7 +36,9 @@ test.describe("Systematic literature reviews (Phase 4)", () => {
 
     // Taxonomy builder: add child category and assign P001
     await page.goto(tPath("/reviews/review-uav-vio/synthesis?view=taxonomy"));
-    await expect(page.getByLabel("Taxonomy tree").getByText("Feature-based VIO")).toBeVisible();
+    await expect(
+      page.getByLabel("Taxonomy tree").locator("span").filter({ hasText: /^Feature-based VIO$/ }),
+    ).toBeVisible();
     await page.locator("#tax-name").fill("Sliding-window Optimization");
     await page.locator("#tax-parent").selectOption({ label: "Feature-based VIO" });
     await page.getByRole("button", { name: "Add category" }).click();
@@ -48,7 +50,9 @@ test.describe("Systematic literature reviews (Phase 4)", () => {
     await expect(page.getByText("P001 taxonomy saved")).toBeVisible();
 
     await page.reload();
-    await expect(page.getByLabel("Taxonomy tree").getByText("Sliding-window Optimization")).toBeVisible();
+    await expect(
+      page.getByLabel("Taxonomy tree").locator("span").filter({ hasText: /^Sliding-window Optimization$/ }),
+    ).toBeVisible();
 
     // Comparison matrix & synthesis approach
     await page.goto(tPath("/reviews/review-uav-vio/synthesis?view=compare&scope=all"));

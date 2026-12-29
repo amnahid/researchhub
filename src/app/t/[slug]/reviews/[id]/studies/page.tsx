@@ -40,7 +40,7 @@ import { Measurements } from "../synthesis/evidence";
 import { ConfirmButton } from "@/components/confirm-button";
 import { Button, Card, EmptyState, FilterLinks, ProgressBar, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
-import { deleteExtractionField } from "./actions";
+import { deleteExtractionField, updateExtractionField } from "./actions";
 import { DualIndependentPanel, PilotCalibrationBar, SecondReviewerPanel } from "./extraction-verification";
 import { InlineExtractionCell, InlineGapNoteCell, InlineStudySelect } from "./inline-sheet-editors";
 import {
@@ -676,29 +676,119 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
             {fields.length > 0 && (
               <div className="border-t border-slate-200 pt-3">
                 <h3 className="mb-2 text-xs font-semibold tracking-wide text-slate-500 uppercase">Active columns</h3>
-                <ul className="flex flex-wrap gap-2">
+                <ul className="space-y-1.5">
                   {fields.map((f) => (
                     <li
                       key={f.id}
-                      className="flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 py-1 pr-1.5 pl-2.5 text-xs text-slate-700"
+                      className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700"
                     >
-                      <span className="font-medium">{f.label}</span>
-                      <span className="text-[10px] text-slate-500">P{f.readingPass}</span>
-                      {f.isStarter && <span className="rounded bg-emerald-100 px-1 text-[10px] text-emerald-800">S</span>}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-slate-900">{f.label}</span>
+                          <span className="text-[10px] text-slate-500">P{f.readingPass} · {f.fieldType}</span>
+                          {f.isStarter && <span className="rounded bg-emerald-100 px-1 text-[10px] text-emerald-800">S</span>}
+                          {f.isComparisonContext && (
+                            <span className="rounded bg-sky-100 px-1 text-[10px] text-sky-800">Context</span>
+                          )}
+                        </div>
+                        {(!review.protocolLockedAt || canManage) && (
+                          <ActionForm action={deleteExtractionField} success="Field removed">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="fieldId" value={f.id} />
+                            <ConfirmButton
+                              variant="ghost"
+                              aria-label={`Remove field ${f.label}`}
+                              message={`Remove column "${f.label}"? All extracted values in this column across every study will be permanently deleted.`}
+                              className="size-5 rounded-full p-0 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            >
+                              ×
+                            </ConfirmButton>
+                          </ActionForm>
+                        )}
+                      </div>
                       {(!review.protocolLockedAt || canManage) && (
-                        <ActionForm action={deleteExtractionField} success="Field removed">
-                          <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                          <input type="hidden" name="reviewId" value={review.id} />
-                          <input type="hidden" name="fieldId" value={f.id} />
-                          <ConfirmButton
-                            variant="ghost"
-                            aria-label={`Remove field ${f.label}`}
-                            message={`Remove column "${f.label}"? All extracted values in this column across every study will be permanently deleted.`}
-                            className="size-5 rounded-full p-0 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                          >
-                            ×
-                          </ConfirmButton>
-                        </ActionForm>
+                        <details className="mt-1">
+                          <summary className="cursor-pointer text-[11px] font-medium text-indigo-700">
+                            Edit field
+                          </summary>
+                          <ActionForm action={updateExtractionField} className="mt-2 grid gap-2 sm:grid-cols-3">
+                            <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                            <input type="hidden" name="reviewId" value={review.id} />
+                            <input type="hidden" name="fieldId" value={f.id} />
+                            <input
+                              name="label"
+                              required
+                              defaultValue={f.label}
+                              aria-label={`Edit label for field ${f.label}`}
+                              className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            />
+                            <select
+                              name="readingPass"
+                              defaultValue={String(f.readingPass)}
+                              aria-label={`Edit pass for field ${f.label}`}
+                              className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            >
+                              <option value="1">Pass 1</option>
+                              <option value="2">Pass 2</option>
+                              <option value="3">Pass 3</option>
+                              <option value="4">Pass 4</option>
+                            </select>
+                            <select
+                              name="fieldType"
+                              defaultValue={f.fieldType}
+                              aria-label={`Edit type for field ${f.label}`}
+                              className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            >
+                              <option value="text">Text</option>
+                              <option value="number">Number</option>
+                              <option value="select">Select</option>
+                              <option value="multi_select">Multi-select</option>
+                              <option value="boolean">Boolean</option>
+                              <option value="url">URL</option>
+                            </select>
+                            <input
+                              name="optionsRaw"
+                              defaultValue={(f.options ?? []).join(", ")}
+                              placeholder="Options (comma-separated for select)"
+                              className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900 sm:col-span-2"
+                            />
+                            <select
+                              name="rqId"
+                              defaultValue={f.rqId ?? ""}
+                              aria-label={`Edit RQ for field ${f.label}`}
+                              className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                            >
+                              <option value="">No RQ linked</option>
+                              {rqs.map((q) => (
+                                <option key={q.id} value={q.id}>
+                                  {q.code}
+                                </option>
+                              ))}
+                            </select>
+                            <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
+                              <label className="flex items-center gap-1 text-[11px]">
+                                <input type="checkbox" name="isStarter" value="1" defaultChecked={f.isStarter} className="accent-indigo-600" />
+                                Starter
+                              </label>
+                              <label className="flex items-center gap-1 text-[11px]">
+                                <input
+                                  type="checkbox"
+                                  name="isComparisonContext"
+                                  value="1"
+                                  defaultChecked={f.isComparisonContext}
+                                  className="accent-indigo-600"
+                                />
+                                Comparison context
+                              </label>
+                            </div>
+                            <div className="flex justify-end">
+                              <Button type="submit" variant="secondary" className="px-2.5 py-1 text-xs">
+                                Save field
+                              </Button>
+                            </div>
+                          </ActionForm>
+                        </details>
                       )}
                     </li>
                   ))}

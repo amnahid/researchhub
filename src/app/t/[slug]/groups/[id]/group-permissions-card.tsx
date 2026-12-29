@@ -195,7 +195,7 @@ function OverrideEditorForm({
                   onClick={() => setTriStates((prev) => ({ ...prev, [key]: "deny" }))}
                   className={`px-2.5 py-1 transition-colors ${
                     val === "deny"
-                      ? "bg-rose-600 text-white"
+                      ? "bg-rose-600 text-white dark:bg-[#e11d48] dark:text-white"
                       : "bg-surface text-slate-600 hover:bg-rose-50 hover:text-rose-700"
                   }`}
                 >
@@ -221,7 +221,7 @@ function OverrideEditorForm({
                   onClick={() => setTriStates((prev) => ({ ...prev, [key]: "allow" }))}
                   className={`px-2.5 py-1 transition-colors ${
                     val === "allow"
-                      ? "bg-emerald-600 text-white"
+                      ? "bg-emerald-600 text-white dark:bg-[#059669] dark:text-white"
                       : "bg-surface text-slate-600 hover:bg-emerald-50 hover:text-emerald-700"
                   }`}
                 >

@@ -50,7 +50,7 @@ import { ActionForm } from "@/components/action-form";
 import { Button, Card, EmptyState, FilterLinks, cn } from "@/components/ui";
 import { PromoteReviewForm } from "../manuscript/manuscript-workbench";
 import { ReviewHeader } from "../review-header";
-import { deleteQualityCriterion, deleteTaxonomyNode, loadDefaultQualityCriteria } from "./actions";
+import { deleteQualityCriterion, deleteTaxonomyNode, loadDefaultQualityCriteria, updateQualityCriterion, updateTaxonomyNode } from "./actions";
 import {
   AddQualityCriterionForm,
   AddTaxonomyNodeForm,
@@ -401,6 +401,47 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                           )}
                         </div>
                         {c.guidance && <div className="mt-0.5 text-[11px] text-slate-500">{c.guidance}</div>}
+                        {canContribute && (
+                          <details className="mt-1.5 text-[11px]">
+                            <summary className="cursor-pointer font-medium text-indigo-700">Edit {c.code}</summary>
+                            <ActionForm action={updateQualityCriterion} className="mt-2 space-y-2 rounded border border-slate-200 bg-surface p-2">
+                              <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                              <input type="hidden" name="reviewId" value={review.id} />
+                              <input type="hidden" name="criterionId" value={c.id} />
+                              <input
+                                name="question"
+                                required
+                                defaultValue={c.question}
+                                aria-label={`Edit question for ${c.code}`}
+                                className="block w-full rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                              />
+                              <input
+                                name="guidance"
+                                defaultValue={c.guidance ?? ""}
+                                placeholder="Scoring guidance (optional)"
+                                aria-label={`Edit guidance for ${c.code}`}
+                                className="block w-full rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                              />
+                              <div className="flex flex-wrap gap-3">
+                                {Object.entries(STUDY_DESIGN_LABELS).map(([dk, dl]) => (
+                                  <label key={dk} className="flex items-center gap-1 text-[11px] text-slate-700">
+                                    <input
+                                      type="checkbox"
+                                      name="applicableDesigns"
+                                      value={dk}
+                                      defaultChecked={(c.applicableDesigns ?? []).includes(dk)}
+                                      className="accent-indigo-600"
+                                    />
+                                    {dl}
+                                  </label>
+                                ))}
+                              </div>
+                              <Button type="submit" variant="secondary" className="px-2.5 py-1 text-xs">
+                                Save {c.code}
+                              </Button>
+                            </ActionForm>
+                          </details>
+                        )}
                       </div>
                       {canContribute && (
                         <ActionForm action={deleteQualityCriterion} success="Criterion removed">
@@ -780,6 +821,49 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                             ))}
                           </div>
                           {node.description && <p className="mt-0.5 text-[11px] text-slate-500">{node.description}</p>}
+                          {canContribute && (
+                            <details className="mt-1.5 text-[11px]">
+                              <summary className="cursor-pointer font-medium text-indigo-700">Edit category</summary>
+                              <ActionForm action={updateTaxonomyNode} className="mt-2 grid gap-2 rounded border border-slate-200 bg-surface p-2 sm:grid-cols-3">
+                                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                                <input type="hidden" name="reviewId" value={review.id} />
+                                <input type="hidden" name="nodeId" value={node.id} />
+                                <input
+                                  name="name"
+                                  required
+                                  defaultValue={node.name}
+                                  aria-label={`Edit name for category ${node.name}`}
+                                  className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                                />
+                                <input
+                                  name="description"
+                                  defaultValue={node.description ?? ""}
+                                  placeholder="Description (optional)"
+                                  className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                                />
+                                <select
+                                  name="parentId"
+                                  defaultValue={node.parentId ?? ""}
+                                  aria-label={`Edit parent for category ${node.name}`}
+                                  className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                                >
+                                  <option value="">Top level (no parent)</option>
+                                  {taxNodes
+                                    .filter((other) => other.id !== node.id)
+                                    .map((other) => (
+                                      <option key={other.id} value={other.id}>
+                                        {other.name}
+                                      </option>
+                                    ))}
+                                </select>
+                                <div className="sm:col-span-3">
+                                  <Button type="submit" variant="secondary" className="px-2.5 py-1 text-xs">
+                                    Save category
+                                  </Button>
+                                </div>
+                              </ActionForm>
+                            </details>
+                          )}
                         </div>
                         {canContribute && (
                           <ActionForm action={deleteTaxonomyNode} success="Category removed">
@@ -1157,7 +1241,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                     </span>
                     <Link
                       href={`${ctx.basePath}/submissions/${linkedSubmission.id}`}
-                      className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800"
+                      className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 dark:bg-[#059669] dark:text-white dark:hover:bg-[#047857]"
                     >
                       Open paper submission →
                     </Link>

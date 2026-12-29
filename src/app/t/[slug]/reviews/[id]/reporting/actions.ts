@@ -115,6 +115,135 @@ export async function registerExternalManuscript(_prev: FormState, formData: For
   return { success: `Registered manuscript v${created.versionNumber} — ${created.label}` };
 }
 
+export async function updateExternalManuscript(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const externalManuscriptId = String(formData.get("externalManuscriptId") ?? "").trim();
+
+  const parsed = RegisterManuscriptSchema.safeParse({
+    label: String(formData.get("label") ?? ""),
+    externalUrl: String(formData.get("externalUrl") ?? "").trim(),
+    fileName: String(formData.get("fileName") ?? ""),
+    notes: String(formData.get("notes") ?? ""),
+  });
+  if (!parsed.success) {
+    return { message: "Please check the manuscript version details.", errors: z.flattenError(parsed.error).fieldErrors };
+  }
+  const d = parsed.data;
+
+  const [updated] = await db.transaction(async (tx) => {
+    const rows = await tx
+      .update(reviewExternalManuscripts)
+      .set({
+        label: d.label,
+        externalUrl: d.externalUrl || null,
+        fileName: d.fileName || null,
+        notes: d.notes || null,
+      })
+      .where(
+        and(
+          eq(reviewExternalManuscripts.id, externalManuscriptId),
+          eq(reviewExternalManuscripts.tenantId, ctx.tenant.id),
+          eq(reviewExternalManuscripts.reviewId, review.id),
+        ),
+      )
+      .returning({ versionNumber: reviewExternalManuscripts.versionNumber });
+    if (rows.length === 0) return [];
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated external manuscript v${rows[0].versionNumber} (${d.label})`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+    return rows;
+  });
+  if (!updated) return { message: "External manuscript version not found." };
+
+  refreshReporting(ctx.basePath, review.id);
+  return { success: `Updated manuscript v${updated.versionNumber} — ${d.label}` };
+}
+
+export async function deleteExternalManuscript(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const externalManuscriptId = String(formData.get("externalManuscriptId") ?? "").trim();
+
+  const [ms] = await db
+    .select({ id: reviewExternalManuscripts.id, versionNumber: reviewExternalManuscripts.versionNumber, label: reviewExternalManuscripts.label })
+    .from(reviewExternalManuscripts)
+    .where(
+      and(
+        eq(reviewExternalManuscripts.id, externalManuscriptId),
+        eq(reviewExternalManuscripts.tenantId, ctx.tenant.id),
+        eq(reviewExternalManuscripts.reviewId, review.id),
+      ),
+    );
+  if (!ms) return { message: "External manuscript version not found." };
+
+  const linkedPackages = await db
+    .select({ id: reviewEvidencePackages.id })
+    .from(reviewEvidencePackages)
+    .where(
+      and(
+        eq(reviewEvidencePackages.tenantId, ctx.tenant.id),
+        eq(reviewEvidencePackages.reviewId, review.id),
+        eq(reviewEvidencePackages.externalManuscriptId, ms.id),
+      ),
+    )
+    .limit(1);
+  if (linkedPackages.length > 0) {
+    return {
+      message: `Cannot delete manuscript v${ms.versionNumber} because an immutable evidence package references it.`,
+    };
+  }
+
+  await db.transaction(async (tx) => {
+    if (review.handoffManuscriptId === ms.id) {
+      await tx
+        .update(literatureReviews)
+        .set({ handoffManuscriptId: null, updatedAt: new Date() })
+        .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    } else {
+      await tx
+        .update(literatureReviews)
+        .set({ updatedAt: new Date() })
+        .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    }
+    await tx
+      .delete(reviewExternalManuscripts)
+      .where(
+        and(
+          eq(reviewExternalManuscripts.id, ms.id),
+          eq(reviewExternalManuscripts.tenantId, ctx.tenant.id),
+          eq(reviewExternalManuscripts.reviewId, review.id),
+        ),
+      );
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `deleted external manuscript v${ms.versionNumber} (${ms.label})`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+
+  refreshReporting(ctx.basePath, review.id);
+  return { success: `Deleted manuscript v${ms.versionNumber}` };
+}
+
 // ---------------- VERSION-SCOPED PRISMA REPORTING LOCATIONS ----------------
 
 const PRISMA_KEYS = new Set(PRISMA_2020_ITEMS.map((i) => i.key));

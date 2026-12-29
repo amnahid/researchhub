@@ -27,7 +27,10 @@ import { computePrismaEvidenceAvailability } from "@/lib/reporting";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
+import { ActionForm } from "@/components/action-form";
+import { ConfirmButton } from "@/components/confirm-button";
 import { Button, Card, EmptyState, ProgressBar, cn } from "@/components/ui";
+import { deleteExternalManuscript, updateExternalManuscript } from "./actions";
 import { ReviewHeader } from "../review-header";
 import {
   CreateEvidencePackageForm,
@@ -234,7 +237,7 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
                       key={item.format}
                       href={`${exportBase}?format=${item.format}&purpose=final`}
                       download
-                      className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800"
+                      className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 dark:bg-[#059669] dark:text-white dark:hover:bg-[#047857]"
                     >
                       {item.label}
                     </a>
@@ -378,7 +381,68 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
                         Comparing locations against v{previousMs.versionNumber} ({previousMs.label})
                       </span>
                     )}
+                    {canContribute && (
+                      <ActionForm action={deleteExternalManuscript} success="Manuscript version deleted">
+                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                        <input type="hidden" name="reviewId" value={review.id} />
+                        <input type="hidden" name="externalManuscriptId" value={selectedMs.id} />
+                        <ConfirmButton
+                          variant="ghost"
+                          className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                          aria-label={`Delete manuscript v${selectedMs.versionNumber}`}
+                          message={`Delete manuscript v${selectedMs.versionNumber} (${selectedMs.label})? Versions linked to immutable evidence packages cannot be deleted.`}
+                        >
+                          Delete version
+                        </ConfirmButton>
+                      </ActionForm>
+                    )}
                   </div>
+                  {canContribute && (
+                    <details className="rounded-md border border-slate-200 bg-slate-50/50 p-2.5 text-xs">
+                      <summary className="cursor-pointer font-medium text-indigo-700">
+                        Edit manuscript v{selectedMs.versionNumber} details
+                      </summary>
+                      <ActionForm action={updateExternalManuscript} className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                        <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                        <input type="hidden" name="reviewId" value={review.id} />
+                        <input type="hidden" name="externalManuscriptId" value={selectedMs.id} />
+                        <input
+                          name="label"
+                          required
+                          defaultValue={selectedMs.label}
+                          aria-label={`Edit label for v${selectedMs.versionNumber}`}
+                          className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                        />
+                        <input
+                          type="url"
+                          name="externalUrl"
+                          defaultValue={selectedMs.externalUrl ?? ""}
+                          placeholder="https:// (optional)"
+                          aria-label={`Edit URL for v${selectedMs.versionNumber}`}
+                          className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                        />
+                        <input
+                          name="fileName"
+                          defaultValue={selectedMs.fileName ?? ""}
+                          placeholder="File name (optional)"
+                          aria-label={`Edit file name for v${selectedMs.versionNumber}`}
+                          className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                        />
+                        <input
+                          name="notes"
+                          defaultValue={selectedMs.notes ?? ""}
+                          placeholder="Notes (optional)"
+                          aria-label={`Edit notes for v${selectedMs.versionNumber}`}
+                          className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                        />
+                        <div className="sm:col-span-2 lg:col-span-4 flex justify-end">
+                          <Button type="submit" variant="secondary" className="px-2.5 py-1 text-xs">
+                            Save v{selectedMs.versionNumber} details
+                          </Button>
+                        </div>
+                      </ActionForm>
+                    </details>
+                  )}
                   <ProgressBar
                     done={confirmedCount}
                     total={PRISMA_2020_ITEMS.length}

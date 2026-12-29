@@ -218,6 +218,98 @@ export async function addExtractionField(_prev: FormState, formData: FormData): 
   return { success: `Added field "${d.label}"` };
 }
 
+export async function updateExtractionField(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  if (review.protocolLockedAt && !access.canManage) {
+    return denyAccess(ctx.user, "edit extraction field on locked protocol", ctx.tenant.id);
+  }
+  const fieldId = String(formData.get("fieldId") ?? "");
+  const parsed = AddFieldSchema.safeParse({
+    label: String(formData.get("label") ?? ""),
+    readingPass: formData.get("readingPass") ?? 2,
+    fieldType: String(formData.get("fieldType") ?? "text"),
+    optionsRaw: String(formData.get("optionsRaw") ?? ""),
+    rqId: String(formData.get("rqId") ?? ""),
+    isStarter: formData.get("isStarter") === "1",
+    isComparisonContext: formData.get("isComparisonContext") === "1",
+  });
+  if (!parsed.success) {
+    return {
+      message: "Please fix the field details.",
+      errors: z.flattenError(parsed.error).fieldErrors,
+    };
+  }
+  const d = parsed.data;
+  const options =
+    d.fieldType === "select" || d.fieldType === "multi_select"
+      ? [
+          ...new Set(
+            d.optionsRaw
+              .split(",")
+              .map((s) => s.replace(/;/g, "/").trim())
+              .filter(Boolean),
+          ),
+        ].slice(0, 30)
+      : [];
+  if ((d.fieldType === "select" || d.fieldType === "multi_select") && options.length === 0) {
+    return { message: "Add at least one comma-separated option for select / multi-select fields." };
+  }
+
+  let rqId: string | null = null;
+  if (d.rqId) {
+    const [rq] = await db
+      .select({ id: reviewQuestions.id })
+      .from(reviewQuestions)
+      .where(and(eq(reviewQuestions.id, d.rqId), eq(reviewQuestions.reviewId, review.id)));
+    if (!rq) return { message: "Selected research question does not belong to this review." };
+    rqId = rq.id;
+  }
+
+  const [updated] = await db.transaction(async (tx) => {
+    const rows = await tx
+      .update(reviewExtractionFields)
+      .set({
+        label: d.label,
+        readingPass: d.readingPass,
+        fieldType: d.fieldType,
+        options,
+        isStarter: d.isStarter,
+        isComparisonContext: d.isComparisonContext,
+        rqId,
+      })
+      .where(
+        and(
+          eq(reviewExtractionFields.id, fieldId),
+          eq(reviewExtractionFields.tenantId, ctx.tenant.id),
+          eq(reviewExtractionFields.reviewId, review.id),
+        ),
+      )
+      .returning({ id: reviewExtractionFields.id });
+    if (rows.length === 0) return [];
+    await tx
+      .update(literatureReviews)
+      .set({ updatedAt: new Date() })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `updated extraction field "${d.label}"`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+    return rows;
+  });
+  if (!updated) return { message: "Extraction field not found." };
+
+  refreshTracker(ctx.basePath, review.id);
+  return { success: `Updated field "${d.label}"` };
+}
+
 export async function deleteExtractionField(formData: FormData): Promise<FormState> {
   const { ctx, access } = await loadReview(formData);
   const { review } = access;

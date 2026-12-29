@@ -529,7 +529,7 @@ export function ScreeningVoteForm({
           value="include"
           data-vote-btn="include"
           disabled={pending}
-          className="bg-emerald-600 px-3 py-1.5 text-xs hover:bg-emerald-700"
+          className="bg-emerald-600 px-3 py-1.5 text-xs hover:bg-emerald-700 dark:bg-[#059669] dark:text-white dark:hover:bg-[#047857]"
         >
           {stage === "full_text" ? "Include" : "Send to full text"}
           {showShortcuts && <kbd className="ml-1.5 rounded bg-emerald-800/40 px-1 text-[10px]">I</kbd>}
@@ -1504,13 +1504,13 @@ export function ScreeningQueueWorkbench({
                 Study {safeFocusIndex + 1} of {filtered.length}
               </span>
               <span className="hidden text-indigo-700 xl:inline">
-                · Shortcuts: <kbd className="rounded bg-white px-1">I</kbd> Include,{" "}
-                <kbd className="rounded bg-white px-1">M</kbd> Maybe, <kbd className="rounded bg-white px-1">E</kbd>{" "}
-                Exclude, <kbd className="rounded bg-white px-1">J</kbd>/<kbd className="rounded bg-white px-1">K</kbd>{" "}
+                · Shortcuts: <kbd className="rounded border border-slate-200 bg-surface px-1 text-slate-800">I</kbd> Include,{" "}
+                <kbd className="rounded border border-slate-200 bg-surface px-1 text-slate-800">M</kbd> Maybe, <kbd className="rounded border border-slate-200 bg-surface px-1 text-slate-800">E</kbd>{" "}
+                Exclude, <kbd className="rounded border border-slate-200 bg-surface px-1 text-slate-800">J</kbd>/<kbd className="rounded border border-slate-200 bg-surface px-1 text-slate-800">K</kbd>{" "}
                 Next/Prev
                 {stage === "full_text" && (
                   <>
-                    , <kbd className="rounded bg-white px-1">P</kbd> PDF
+                    , <kbd className="rounded border border-slate-200 bg-surface px-1 text-slate-800">P</kbd> PDF
                   </>
                 )}
               </span>

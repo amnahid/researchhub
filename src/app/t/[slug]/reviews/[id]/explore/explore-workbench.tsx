@@ -15,6 +15,7 @@ import { DIRECTION_DIMENSION_META } from "@/lib/review-templates";
 import { useWorkspace } from "../workspace";
 import {
   createDirection,
+  deleteDirection,
   linkStudyToDirection,
   saveDirectionExistingReviewAssessment,
   selectPrimaryDirection,
@@ -263,6 +264,21 @@ export function DirectionsBoard({
                           <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
                             {dir.status === "archived" ? "Reopen" : "Archive"}
                           </SubmitButton>
+                        </ActionForm>
+                      )}
+                      {dir.status !== "primary" && (
+                        <ActionForm action={deleteDirection}>
+                          <input type="hidden" name="tenantSlug" value={tenantSlug} />
+                          <input type="hidden" name="reviewId" value={reviewId} />
+                          <input type="hidden" name="directionId" value={dir.id} />
+                          <ConfirmButton
+                            variant="ghost"
+                            className="px-2.5 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                            aria-label={`Delete direction ${dir.title}`}
+                            message={`Delete candidate direction "${dir.title}"? Linked studies remain in your inventory.`}
+                          >
+                            Delete
+                          </ConfirmButton>
                         </ActionForm>
                       )}
                       {dir.status !== "primary" && (
