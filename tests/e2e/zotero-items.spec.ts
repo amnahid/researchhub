@@ -3,7 +3,7 @@ test("Zotero imports once, asks about competing changes, and updates only select
   await resetDb();
   await login(page, "arif@lab.test");
   await page.goto(tPath("/library"));
-  await page.getByText("Import from Zotero", { exact: true }).click();
+  await page.getByText("Advanced import", { exact: true }).click();
   await page.getByLabel("Zotero library", { exact: true }).selectOption("groups");
   await page.getByLabel("Numeric user or group ID").fill("321");
   await page.getByLabel("Item key", { exact: true }).fill("ABCD2345");

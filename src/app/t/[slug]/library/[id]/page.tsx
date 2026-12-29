@@ -21,6 +21,7 @@ import { listViewableTenantReviews } from "@/lib/reviews";
 import { textParam } from "@/lib/url";
 import { saveReader } from "../actions";
 import { WorkspaceReader } from "./reader";
+import { connection } from "@/lib/zotero-connection";
 import { ZoteroSync } from "../zotero-controls";
 
 const control = "min-w-0 max-w-full rounded-md border border-slate-300 bg-surface p-2 text-sm";
@@ -110,6 +111,7 @@ export default async function ReaderPage(props: PageProps<"/t/[slug]/library/[id
   ]);
   const active = versions.find((v) => v.id === (textParam(params.version) || state?.version)) ?? versions[0];
   const version = active?.id ?? "";
+  const zotero = personal?.remote ? await connection(ctx) : undefined;
   const [draft] = await db
     .select({
       body: readerDrafts.body,
@@ -227,6 +229,8 @@ export default async function ReaderPage(props: PageProps<"/t/[slug]/library/[id
             )}
             {personal?.remote && (
               <ZoteroSync
+                account={zotero?.account}
+                issue={personal.syncIssue}
                 actor={owner}
                 notes={notes.filter((n) => n.remote).map((n) => ({ id: n.id, body: n.body, revision: n.revision }))}
                 slug={slug}

@@ -253,6 +253,13 @@
       "when": 1798488774813,
       "tag": "0035_private_reader_drafts",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1798517619991,
+      "tag": "0036_zotero_connections",
+      "breakpoints": true
     }
   ]
 }

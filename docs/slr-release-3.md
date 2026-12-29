@@ -26,3 +26,21 @@ Use a disposable test library for the first live check. Enter the library type, 
 ## Reproducible checks
 
 Run `node --import tsx tests/unit/zotero-item.test.ts` and `TEST_RCLONE=1 npm run test:e2e -- tests/e2e/reader tests/e2e/library tests/e2e/reviews tests/e2e/zotero --workers=2 --timeout=60000`. The latter uses isolated SQLite databases, browser sessions and a test-only Zotero API fixture. The optional connector round trip requires rclone.
+
+## Connected library update · migration 0036
+
+Apply [0036](../drizzle/0036_zotero_connections.sql) before serving this update. It adds a connection per workspace member and three nullable fields on personal references. No prior references are automatically enrolled. Keep the new columns when rolling back the application.
+
+Set `ZOTERO_TOKEN_KEY` to an independent random 32-byte base64 secret. Keep it stable and private. Losing it requires disconnecting and reconnecting. Current credentials are encrypted in the database, including the owner, tenant and Zotero account in the encrypted payload. The WebDAV connector and Google Drive use separate credentials.
+
+To enable sign-in, [register the application](https://www.zotero.org/oauth/apps) with callback `https://researchhub-two-chi.vercel.app/api/zotero/callback` for this production deployment. Configure `ZOTERO_CLIENT_KEY` and `ZOTERO_CLIENT_SECRET` on the server, verify APP_URL and redeploy. The [Zotero authorization flow](https://www.zotero.org/support/dev/web_api/v3/oauth) starts with personal library and note access. Users can opt into writes and groups on Zotero. Without client registration, users can connect with a single private key from [Zotero settings](https://www.zotero.org/settings/keys). Never paste a secret into support chat.
+
+### Using the connection
+
+1. Choose **Library → Connect Zotero**. After authorization, choose a personal or group library. Select a collection, enter an optional search, then press **Search**. Discovery shows up to 500 groups and 500 collections per library. Results are paginated.
+2. **Import** copies a citation and accessible child notes into Only me. **Open reader** reopens an existing copy. The original single-item form remains under **Advanced import** when disconnected. Sync an older copy manually from the reader to associate it with your connection.
+3. **Sync status** lists linked references. While the Library or Zotero page is visible, automatic refresh checks one due reference on entry and once per minute, waiting at least five minutes between checks of the same reference. It does not run with the browser closed. Changes flow into ResearchHub. No automatic action writes to Zotero. Pause and resume from the connected account panel.
+4. For a conflict open the paper, select **Sync with Zotero**, select the affected linked note and compare versions. Select the desired version. Confirm outgoing edits explicitly. Note writes replace formatting with plain text. Deleted remote items are never silently removed from ResearchHub.
+5. **Disconnect** deletes the saved credential and stops automatic refresh. Private copies remain. Revoke the key in Zotero settings separately to invalidate it at the provider.
+
+Test authorization using a disposable library before enabling real group writes. The browser suite simulates the authorization redirect, library permissions, API responses, and interruption scenarios. Never send test credentials to the live provider.

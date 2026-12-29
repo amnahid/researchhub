@@ -2343,6 +2343,9 @@ const readerOwner = () => ({
 export const personalPapers = sqliteTable("personal_papers", {
   id:id(), ...readerOwner(), title:text("title").notNull(), authors:text("authors"), year:integer("year"),
   doi:text("doi"), venue:text("venue"), createdAt:createdAt(),
+  zoteroAccount: text("zotero_account"),
+  checkedAt: integer("checked_at", {mode:"timestamp"}),
+  syncIssue: text("sync_issue"),
   remote:text("remote"), baseline:text("baseline",{mode:"json"}).$type<Record<string,string>>(),
   revision:integer("revision").notNull().default(1),
 },t=>[uniqueIndex("personal_remote_key").on(t.tenantId,t.owner,t.remote)]);
@@ -2397,3 +2400,12 @@ export const readerDrafts = sqliteTable("reader_drafts", {
   quote: text("quote").notNull(),
   revision: text("revision").notNull(),
 }, t => [primaryKey({ columns: [t.tenantId, t.owner, t.paper, t.version] })]);
+
+export const zoteroConnections = sqliteTable("zotero_connections", {
+  ...readerOwner(),
+  account: text("account").notNull(),
+  username: text("username").notNull(),
+  sealed: text("sealed").notNull(),
+  automatic: integer("automatic", {mode:"boolean"}).notNull().default(true),
+  createdAt: createdAt(),
+}, t=>[primaryKey({columns:[t.tenantId,t.owner]})]);

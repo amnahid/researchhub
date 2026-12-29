@@ -13,9 +13,57 @@ const note = {
 const base = "/groups/321/items/";
 globalThis.fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : input);
+  if (url.hostname === "www.zotero.org" && url.pathname.startsWith("/oauth/")) {
+    const auth = new Headers(init?.headers).get("Authorization") ?? "";
+    if (!auth.includes('oauth_consumer_key="fixture-consumer"') || !auth.includes("oauth_signature="))
+      return new Response(null, { status: 401 });
+    if (url.pathname === "/oauth/request" && auth.includes("oauth_callback="))
+      return new Response("oauth_token=test-request&oauth_token_secret=temporary&oauth_callback_confirmed=true");
+    if (
+      url.pathname === "/oauth/access" &&
+      auth.includes('oauth_verifier="approved"') &&
+      auth.includes('oauth_token="test-request"')
+    )
+      return new Response("oauth_token=returned&oauth_token_secret=fixture-connected&userID=4321");
+    return new Response(null, { status: 403 });
+  }
   if (url.hostname !== "api.zotero.org") return original(input, init);
   const request = new Request(input, init);
   const key = request.headers.get("Zotero-API-Key");
+  if (key === "fixture-connected" || key === "fixtureReadOnlyKey123") {
+    if (url.pathname === "/keys/current")
+      return Response.json({
+        userID: 4321,
+        username: "Library tester",
+        access: {
+          user: { library: true, notes: true, write: key === "fixture-connected" },
+          groups: { 321: { library: true } },
+        },
+      });
+    if (url.pathname === "/users/4321/groups")
+      return Response.json([
+        { id: 321, data: { name: "Test lab" } },
+        { id: 444, data: { name: "Hidden group" } },
+      ]);
+    if (url.pathname.endsWith("/collections")) return Response.json([{ key: "COLL1234", data: { name: "Fieldwork" } }]);
+    const paper = {
+      key: "PAPR2345",
+      version: 10,
+      data: { itemType: "book", title: "Field observations", creators: [{ lastName: "Palmer" }] },
+    };
+    if (url.pathname.endsWith("/items/top"))
+      return Response.json(url.pathname.startsWith("/users/4321/") ? [paper] : []);
+    if (url.pathname === "/users/4321/items/PAPR2345/children")
+      return Response.json([
+        {
+          key: "NOTE2346",
+          version: 11,
+          data: { itemType: "note", parentItem: paper.key, note: "<p>A private annotation</p>" },
+        },
+      ]);
+    if (url.pathname === "/users/4321/items/PAPR2345" && request.method === "GET") return Response.json(paper);
+    return new Response(null, { status: 403 });
+  }
   if (key !== "fixture" && key !== "fixture-conflict") return new Response(null, { status: 403 });
   if (key === "fixture-conflict" && citation.version === 1) {
     citation.version = 3;

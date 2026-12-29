@@ -22,6 +22,8 @@ import { Card, FilterLinks, PageHeader } from "@/components/ui";
 import { ActionForm } from "@/components/action-form";
 import { SubmitButton } from "@/components/submit-button";
 import { addPersonal } from "./actions";
+import { connection } from "@/lib/zotero-connection";
+import { Refresh } from "./zotero/picker";
 import { ZoteroImport } from "./zotero-controls";
 
 export const metadata = { title: "Library" };
@@ -30,6 +32,7 @@ export default async function LibraryPage(props: PageProps<"/t/[slug]/library">)
   const { slug } = await props.params;
   const ctx = await requireTenantAccess(slug);
   const tenantId = ctx.tenant.id;
+  const zotero = await connection(ctx);
   const params = await props.searchParams;
   const q = textParam(params.q),
     scope = textParam(params.group),
@@ -207,7 +210,11 @@ export default async function LibraryPage(props: PageProps<"/t/[slug]/library">)
               <SubmitButton>Save to personal library</SubmitButton>
             </ActionForm>
           </details>
-          <ZoteroImport actor={ctx.user.id} slug={slug} />
+          <Link className="rounded-lg bg-indigo-600 px-4 py-3 font-semibold text-white" href={url + "/zotero"}>
+            {zotero ? "Browse Zotero" : "Connect Zotero"}
+          </Link>
+          {zotero?.automatic && <Refresh slug={slug} actor={ctx.user.id} />}
+          {!zotero && <ZoteroImport actor={ctx.user.id} slug={slug} />}
           <Link href="/account/zotero" className="py-3 text-indigo-700">
             Manage personal PDFs ↗
           </Link>

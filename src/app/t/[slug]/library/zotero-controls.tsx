@@ -4,6 +4,8 @@ import { useToast } from "@/components/toast";
 import { syncItem, type SyncResult } from "./zotero-actions";
 type Base = { slug: string; actor: string };
 type Linked = {
+  account?: string;
+  issue?: string | null;
   id: string;
   remote: string;
   revision: number;
@@ -25,7 +27,7 @@ function Controls({ slug, actor, item }: Base & { item?: Linked }) {
   return (
     <details className="open:w-full">
       <summary className={"cursor-pointer font-medium text-indigo-700 " + (item ? "" : "p-3")}>
-        {item ? "Sync with Zotero" : "Import from Zotero"}
+        {item ? "Sync with Zotero" : "Advanced import"}
       </summary>
       <form
         method="post"
@@ -33,7 +35,10 @@ function Controls({ slug, actor, item }: Base & { item?: Linked }) {
         onSubmit={(event) => {
           event.preventDefault();
           const fd = new FormData(event.currentTarget);
-          (event.currentTarget.elements.namedItem("token") as HTMLInputElement).value = "";
+          if (item?.account) {
+            fd.set("connected", "yes");
+            fd.set("account", item.account);
+          } else (event.currentTarget.elements.namedItem("token") as HTMLInputElement).value = "";
           start(async () => {
             try {
               const result = await syncItem(slug, actor, item?.id ?? "", item?.revision ?? 0, fd);
@@ -46,12 +51,13 @@ function Controls({ slug, actor, item }: Base & { item?: Linked }) {
         }}
       >
         <p>
-          Single-item pilot · Imports citation details and up to 25 child notes as plain text into your private library.
-          Your API key is used for this request only.
+          {item?.account
+            ? "Pull the latest citation and plain-text notes. Only confirmed changes are sent back."
+            : "One-time import or sync · Up to 25 plain-text notes. Your key is used once."}
         </p>
         {item ? (
           <>
-            <p>{item.remote}</p>
+            {item.issue && <p role="alert">{item.issue}</p>}
             <label>
               Title
               <input className={input} name="title" defaultValue={item.title} required />
@@ -71,8 +77,9 @@ function Controls({ slug, actor, item }: Base & { item?: Linked }) {
               </fieldset>
             )}
             <label className="block">
-              <input name="confirm" type="checkbox" /> Send title, DOI and selected note edits to {item.remote}. Other
-              library members may see them.
+              <input name="confirm" type="checkbox" /> Send title, DOI and selected note edits to{" "}
+              {item.remote.startsWith("groups/") ? "the linked Zotero group" : "my Zotero library"}. Other library
+              members may see them.
             </label>
           </>
         ) : (
@@ -93,7 +100,10 @@ function Controls({ slug, actor, item }: Base & { item?: Linked }) {
         )}
         {state.conflicts?.map((c) => (
           <fieldset key={c.name} className="break-words rounded bg-amber-50 p-2">
-            <legend>{c.name}</legend>
+            <legend className="font-semibold">
+              {c.name.startsWith("title-") ? "Title" : c.name.startsWith("doi-") ? "DOI" : "Linked note"} changed in
+              both places
+            </legend>
             <label className="block">
               <input required type="radio" name={c.name} value="local" /> Keep mine · {c.local}
             </label>
@@ -102,10 +112,20 @@ function Controls({ slug, actor, item }: Base & { item?: Linked }) {
             </label>
           </fieldset>
         ))}
-        <label>
-          Zotero API key
-          <input className={input} type="password" autoComplete="off" name="token" required />
-        </label>
+        {!item?.account && (
+          <label>
+            Zotero API key
+            <input
+              className={input}
+              type="password"
+              autoComplete="new-password"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              name="token"
+              required
+            />
+          </label>
+        )}
         <button className="rounded bg-indigo-600 px-3 py-2 text-white" disabled={busy}>
           {busy ? "Connecting…" : item ? "Sync item" : "Import item"}
         </button>
