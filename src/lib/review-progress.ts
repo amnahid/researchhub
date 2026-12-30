@@ -550,7 +550,8 @@ export function evaluateReviewPipelineProgress(input: ReviewPipelineInput): Revi
       screeningActionLabel = "Import search results";
       screeningActionHref = "/searches?section=imports";
     } else {
-      const denom = Math.max(input.formalStudiesCount, input.expectedDbScreened);
+      // The formal pool includes records found manually and through citations.
+      const denom = input.formalStudiesCount + missingDbRecords;
       const issueCount = input.screeningConflictCount + input.openEscalationsCount;
       screeningStatus = issueCount > 0 ? "needs_review" : "in_progress";
       screeningBadge = `${input.decidedScreeningCount}/${denom}`;

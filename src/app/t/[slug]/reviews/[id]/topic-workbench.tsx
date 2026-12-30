@@ -474,7 +474,7 @@ export function AddResearchQuestionForm({
 
   return (
     <form action={formAction} key={state?.success} className="space-y-3 border-t border-slate-100 pt-4">
-      <DraftStatus name={`question`} />
+      <DraftStatus name="question" reserveSpace />
       <input type="hidden" name="tenantSlug" value={tenantSlug} />
       <input type="hidden" name="reviewId" value={reviewId} />
       <FormMessage error={state?.message} />

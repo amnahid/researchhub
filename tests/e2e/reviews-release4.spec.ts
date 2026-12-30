@@ -53,7 +53,7 @@ test.describe("SLR Release 4 — Exploration, Gaps & Protocol Redesign", () => {
 
     await expect(applyBtn).toBeEnabled();
     await applyBtn.click();
-    await expect(page.getByText(/without locking/i).or(page.getByText(/Review the Protocol Readiness checklist/i))).toBeVisible();
+    await expect(page.getByText(/Verified protocol fields applied\./i)).toBeVisible();
 
     // Protocol remains unlocked after applying import
     const [row] = await dbQuery("SELECT protocol_locked_at, objective FROM literature_reviews WHERE id = ?", [reviewId]);
@@ -222,6 +222,18 @@ test.describe("SLR Release 4 — Exploration, Gaps & Protocol Redesign", () => {
     await page.goto(tPath(`/reviews/${reviewId}/protocol`));
     await expect(page.getByText("Formal protocol is locked")).toBeVisible();
     await expect(page.getByText(/Guided upgrade checklist \(non-blocking\)/)).toBeVisible();
+  });
+
+  test("saving a question draft leaves the submit button in place", async ({ page }) => {
+    await login(page, "kamal@lab.test");
+    await page.goto(tPath("/reviews/review-uav-vio/protocol"), { waitUntil: "networkidle" });
+    const button = page.getByRole("button", { name: "Add research question" });
+    const offset = () =>
+      button.evaluate((el) => el.getBoundingClientRect().top - el.closest("form")!.getBoundingClientRect().top);
+    const before = await offset();
+    await page.getByRole("textbox", { name: "Research question", exact: true }).fill("Which models handle vibration?");
+    await expect(page.locator("#draft-question")).toContainText("Saved privately");
+    expect(await offset()).toBeCloseTo(before, 0);
   });
 
   test("mobile layout has no overflow and tenant isolation blocks cross-tenant access", async ({ page }) => {

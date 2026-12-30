@@ -667,3 +667,24 @@ test("excess imported database record with zero reported hits explains excess in
   assert.doesNotMatch(res.stepMap.searches.detail, /0 database records unaccounted/);
   assert.match(res.stepMap.screening.detail, /1 more database record imported than logged/);
 });
+
+test("screening counts non-database studies alongside database records still to import", () => {
+  const res = evaluateReviewPipelineProgress(
+    makeBaseInput({
+      totalRetrievedFormal: 1,
+      dbIdentificationBalanced: false,
+      expectedDbScreened: 1,
+      dbRecordsScreened: 0,
+      dbRemovedPreScreening: 0,
+      formalStudiesCount: 1,
+      decidedScreeningCount: 1,
+      pendingScreeningCount: 0,
+      includedStudiesCount: 1,
+      searchesConfirmedAt: null,
+      searchesConfirmedSignature: null,
+    }),
+  );
+  assert.equal(res.stepMap.screening.status, "in_progress");
+  assert.equal(res.stepMap.screening.badge, "1/2");
+  assert.match(res.stepMap.screening.detail, /1 database record unaccounted for/);
+});

@@ -71,7 +71,7 @@ function restore(form: HTMLFormElement, edits: Draft["edits"]) {
   }
 }
 
-export function DraftStatus({ name }: { name: string }) {
+export function DraftStatus({ name, reserveSpace = false }: { name: string; reserveSpace?: boolean }) {
   const { store, root } = useWorkspace();
   const version = () => store.keyVersion(name);
   useSyncExternalStore(store.subscribe, version, version);
@@ -141,7 +141,7 @@ export function DraftStatus({ name }: { name: string }) {
       id={"draft-" + name}
       ref={marker}
       tabIndex={-1}
-      className="col-span-full text-xs text-slate-600 empty:hidden"
+      className={`col-span-full text-xs text-slate-600 ${reserveSpace ? "min-h-4" : "empty:hidden"}`}
       role="status"
     >
       {recover && draft ? (
