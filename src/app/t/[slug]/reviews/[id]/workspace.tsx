@@ -4,6 +4,11 @@ import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { Draft, Preferences, SavedDraft } from "@/lib/review-workspace";
+import {
+  PIPELINE_STATUS_META,
+  type PipelineStatus,
+  type ReviewPipelineSummary,
+} from "@/lib/review-progress";
 
 async function write(root: string, owner: string, body: object) {
   const response = await fetch("/api" + root + "/workspace", {
@@ -105,6 +110,7 @@ const Context = createContext<{
   root: string;
   resume: string;
   store: ReturnType<typeof draftStore>;
+  progress: ReviewPipelineSummary | null;
 } | null>(null);
 export function useWorkspace() {
   const context = useContext(Context);
@@ -118,6 +124,7 @@ export function Workspace({
   initial,
   initialResume,
   initialDrafts,
+  progress = null,
   children,
 }: {
   root: string;
@@ -125,6 +132,7 @@ export function Workspace({
   initial: Preferences;
   initialResume: string;
   initialDrafts: Record<string, SavedDraft>;
+  progress?: ReviewPipelineSummary | null;
   children: React.ReactNode;
 }) {
   const [prefs, setPrefs] = useState(initial);
@@ -172,9 +180,9 @@ export function Workspace({
   }, [store]);
   const compact = prefs.density === "Compact";
   return (
-    <Context.Provider value={{ prefs, change, root, resume, store }}>
+    <Context.Provider value={{ prefs, change, root, resume, store, progress }}>
       <div
-        className={`min-h-screen bg-slate-50 text-slate-900 [overflow-wrap:anywhere] focus-visible:**:outline-indigo-600 ${prefs.collapsed ? "" : "lg:pl-60"} print:pl-0`}
+        className={`min-h-screen bg-slate-50 text-slate-900 [overflow-wrap:anywhere] focus-visible:**:outline-indigo-600 ${prefs.collapsed ? "" : "lg:pl-64"} print:pl-0`}
       >
         <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-surface px-4 py-2 text-sm print:hidden">
           <button
@@ -231,16 +239,23 @@ export function Workspace({
   );
 }
 
+export type NavLinkItem = {
+  path: string;
+  name: string;
+  status?: PipelineStatus;
+  badge?: string;
+};
+
 export function ReviewNavigation({
   groups,
   active,
   note,
 }: {
-  groups: [string, [string, string][]][];
+  groups: [string, NavLinkItem[]][];
   active: string;
   note: string;
 }) {
-  const { prefs, root } = useWorkspace();
+  const { prefs, root, progress } = useWorkspace();
   const [open, setOpen] = useState(false);
   return (
     <>
@@ -253,25 +268,73 @@ export function ReviewNavigation({
       </button>
       <nav
         aria-label="Review sections"
-        className={`mb-4 border-slate-200 bg-surface p-4 text-sm lg:fixed lg:inset-y-0 lg:left-0 lg:mb-0 lg:w-60 lg:overflow-y-auto lg:border-r print:hidden ${open ? "block" : "hidden"} ${prefs.collapsed ? "lg:hidden" : "lg:block"}`}
+        className={`mb-4 border-slate-200 bg-surface p-4 text-sm lg:fixed lg:inset-y-0 lg:left-0 lg:mb-0 lg:w-64 lg:overflow-y-auto lg:border-r print:hidden ${open ? "block" : "hidden"} ${prefs.collapsed ? "lg:hidden" : "lg:block"}`}
       >
-        <div className="mb-6 flex items-center gap-2 font-semibold">
+        <div className="mb-4 flex items-center gap-2 font-semibold">
           <span className="grid size-8 place-items-center rounded-lg bg-indigo-600 text-white">R</span> ResearchHub
         </div>
+
+        <Link
+          href={root}
+          aria-current={active === "" ? "page" : undefined}
+          onClick={() => setOpen(false)}
+          className="mb-4 block rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5 text-slate-800 hover:bg-slate-100 aria-[current]:border-indigo-200 aria-[current]:bg-indigo-50 aria-[current]:text-indigo-700"
+        >
+          <span className="flex items-center justify-between font-semibold">
+            <span>Overview</span>
+            {progress && (
+              <span aria-hidden="true" className="text-[11px] font-medium text-slate-600">
+                {progress.completedSteps}/{progress.totalSteps}
+              </span>
+            )}
+          </span>
+          {progress && (
+            <span aria-hidden="true" className="mt-1.5 block">
+              <span className="block h-1.5 overflow-hidden rounded-full bg-slate-200">
+                <span
+                  className="block h-full rounded-full bg-indigo-600 transition-all"
+                  style={{ width: `${progress.percent}%` }}
+                />
+              </span>
+              <span className="mt-1 block text-[11px] text-slate-500">
+                {progress.completedSteps}/{progress.totalSteps} steps complete
+              </span>
+            </span>
+          )}
+        </Link>
+
         {groups.map(([phase, links]) => (
-          <div key={phase} className="mb-5">
-            <p className="mb-1 px-3 text-xs font-semibold tracking-wider text-slate-500 uppercase">{phase}</p>
-            {links.map(([path, name]) => (
-              <Link
-                key={path}
-                href={root + path}
-                aria-current={active === path ? "page" : undefined}
-                onClick={() => setOpen(false)}
-                className="block rounded-lg px-3 py-2.5 font-medium text-slate-700 hover:bg-slate-100 aria-[current]:bg-indigo-50 aria-[current]:text-indigo-700"
-              >
-                {name}
-              </Link>
-            ))}
+          <div key={phase} className="mb-4">
+            <p className="mb-1 px-3 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">{phase}</p>
+            {links.map((item) => {
+              const meta = item.status ? PIPELINE_STATUS_META[item.status] : null;
+              return (
+                <Link
+                  key={item.path}
+                  href={root + item.path}
+                  aria-current={active === item.path ? "page" : undefined}
+                  onClick={() => setOpen(false)}
+                  className="flex items-center justify-between gap-2 rounded-lg px-3 py-2 font-medium text-slate-700 hover:bg-slate-100 aria-[current]:bg-indigo-50 aria-[current]:text-indigo-700"
+                >
+                  <span className="min-w-0 truncate">
+                    {meta && item.status !== "optional" && (
+                      <span aria-hidden="true" className={`mr-1.5 text-xs ${meta.textClass}`}>
+                        {meta.symbol}
+                      </span>
+                    )}
+                    {item.name}
+                  </span>
+                  {item.badge && (
+                    <span
+                      aria-hidden="true"
+                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${meta?.pillClass ?? "bg-slate-100 text-slate-600"}`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </Link>
+              );
+            })}
           </div>
         ))}
         <Link

@@ -44,11 +44,13 @@ import {
   type ReviewFeatureKey,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
+import { refreshReviewLayout } from "@/lib/review-revalidate";
 import { isDualObservationPairReconciled } from "@/lib/extraction-verification";
 import type { FormState } from "@/lib/form-state";
 import { notify } from "@/lib/notify";
 import { summarizeProtocolImport } from "@/lib/protocol-import";
 import { evaluateProtocolReadiness, formatProtocolLockError } from "@/lib/protocol-readiness";
+import { isInitialProtocolLockChange } from "@/lib/review-progress";
 import { requireReviewAccess } from "@/lib/review-access";
 import { flagImpactedFindingsForExtractionValue } from "@/lib/review-impact";
 import {
@@ -67,19 +69,7 @@ async function loadReview(formData: FormData, opts?: { requireManager?: boolean 
 }
 
 function refreshReview(basePath: string, reviewId: string, groupId?: string) {
-  revalidatePath(`${basePath}/reviews`);
-  revalidatePath(`${basePath}/reviews/${reviewId}`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/explore`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/protocol`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/protocol/import`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/synthesis`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/manuscript`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/manage`);
-  if (groupId) revalidatePath(`${basePath}/groups/${groupId}`);
+  refreshReviewLayout(basePath, reviewId, groupId);
 }
 
 function amendmentDiff(before: Record<string, unknown>, after: Record<string, unknown>, prefix = ""): string {
@@ -1737,4 +1727,50 @@ export async function enableReviewFeature(formData: FormData): Promise<FormState
 
   refreshReview(ctx.basePath, review.id, review.groupId);
   return { success: "Workflow module enabled" };
+}
+
+export async function acknowledgeProtocolAmendments(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  if (!review.protocolLockedAt) {
+    return { message: "Protocol is not locked yet." };
+  }
+  const ordered = await db
+    .select({
+      id: reviewProtocolChanges.id,
+      section: reviewProtocolChanges.section,
+      whatChanged: reviewProtocolChanges.whatChanged,
+      createdAt: reviewProtocolChanges.createdAt,
+    })
+    .from(reviewProtocolChanges)
+    .where(eq(reviewProtocolChanges.reviewId, review.id));
+  ordered.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+  const latestAmendment = ordered.find((c) => !isInitialProtocolLockChange(c)) ?? null;
+  if (!latestAmendment) {
+    return { success: "No post-lock amendments to acknowledge" };
+  }
+  await db.transaction(async (tx) => {
+    await tx
+      .update(literatureReviews)
+      .set({
+        amendmentReviewedAt: new Date(),
+        amendmentReviewedById: ctx.user.id,
+        amendmentReviewedChangeId: latestAmendment.id,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `acknowledged protocol amendment review (${latestAmendment.section}) for review ${review.title}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+  refreshReview(ctx.basePath, review.id, review.groupId);
+  return { success: "Amendment impact review acknowledged" };
 }

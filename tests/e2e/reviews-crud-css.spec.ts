@@ -25,8 +25,8 @@ test.describe("SLR CRUD completeness & Dark-Mode CSS", () => {
     await login(page, "kamal@lab.test");
     page.on("dialog", (d) => d.accept());
 
-    // 1. Overview: Create & Edit RO1, and Edit RQ1 (draft protocol)
-    await page.goto(tPath("/reviews/review-uav-vio"), { waitUntil: "networkidle" });
+    // 1. Protocol (self-contained): Create & Edit RO1, Edit RQ1 question & IC1 criterion
+    await page.goto(tPath("/reviews/review-uav-vio/protocol"), { waitUntil: "networkidle" });
     await page.locator("#ro-objective").fill("Classify embedded VIO approaches and benchmark metrics.");
     await page.getByRole("button", { name: "Add research objective" }).click();
     await expect(page.getByText("Added RO1")).toBeVisible();
@@ -36,14 +36,6 @@ test.describe("SLR CRUD completeness & Dark-Mode CSS", () => {
     await expect(page.getByText("Updated RO1")).toBeVisible();
     await expect(page.getByText("Characterize embedded VIO accuracy, latency, and power trade-offs.")).toBeVisible();
 
-    await page.locator("summary", { hasText: "Edit RQ1" }).click();
-    await page.getByLabel("Edit RQ1 question").fill("Which VIO estimator families target resource-constrained UAVs?");
-    await page.getByRole("button", { name: "Save RQ1" }).click();
-    await expect(page.getByText("Updated RQ1")).toBeVisible();
-    await expect(page.getByText("Which VIO estimator families target resource-constrained UAVs?")).toBeVisible();
-
-    // 2. Protocol: Edit RQ1 question & IC1 criterion
-    await page.goto(tPath("/reviews/review-uav-vio/protocol"), { waitUntil: "networkidle" });
     await page.locator("summary", { hasText: "Edit question" }).first().click();
     await page.getByLabel("Edit question text for RQ1").fill("What VIO approaches are used on resource-constrained UAVs?");
     await page.getByRole("button", { name: "Save question" }).first().click();

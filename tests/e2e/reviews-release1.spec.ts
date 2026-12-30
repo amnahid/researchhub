@@ -49,7 +49,7 @@ test("later phases do not claim completion and preview files identify all record
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(tPath(base + "/synthesis?view=charts&scope=all"));
   await expect(page.getByText(/Preview all \(/)).toBeVisible();
-  await expect(page.locator('[aria-current="step"]')).toHaveText("Current · Synthesis");
+  await expect(page.getByText("Phase · Synthesis")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   expect(await page.getByText(/✓ Screening/).count()).toBe(0);
   expect(await page.locator('a[href*="format=synthesis-svg"]').first().innerText()).toMatch(/draft/i);
@@ -72,6 +72,7 @@ test("draft labels follow outstanding screening, not a missing full text", async
   await dbQuery(`UPDATE review_studies SET screening_stage='full_text', full_text_status='not_retrieved'
     WHERE review_id=? AND pool='formal' AND final_decision='pending'`, [id]);
   const included = await download("synthesis-svg");
-  expect(included.headers()["content-disposition"]).not.toContain("draft");
-  expect(await included.text()).toContain("Included studies");
+  expect(included.headers()["x-export-purpose"]).toBe("draft");
+  expect(included.headers()["content-disposition"]).not.toContain("included-so-far");
+  expect(await included.text()).not.toContain("Included so far");
 });

@@ -867,11 +867,12 @@ export async function GET(req: Request, routeCtx: RouteContext<"/api/t/[slug]/re
           .map((g) => [g.title, g.cautiousFormulation, g.supportsCount, g.challengesCount]),
       ],
       Answers: [
-        ["RQ", "Synthesis", "Certainty", "Rationale", "Studies", "Impact Status"],
+        ["RQ", "Conclusion Status", "Synthesis", "Certainty", "Rationale", "Studies", "Impact Status"],
         ...answers.map((r) => [
           questions.get(r.questionId),
+          r.conclusionStatus,
           r.answer,
-          r.certainty,
+          r.certainty || "—",
           r.rationale,
           r.studyIds.map((id) => code.get(id)).join(", "),
           r.impactStatus,

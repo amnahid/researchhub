@@ -44,6 +44,7 @@ import { Measurements } from "../synthesis/evidence";
 import { ConfirmButton } from "@/components/confirm-button";
 import { Button, Card, EmptyState, FilterLinks, ProgressBar, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
+import { StageFooter } from "../stage-footer";
 import { deleteExtractionField, updateExtractionField } from "./actions";
 import { DualIndependentPanel, PilotCalibrationBar, SecondReviewerPanel } from "./extraction-verification";
 import { InlineExtractionCell, InlineGapNoteCell, InlineStudySelect } from "./inline-sheet-editors";
@@ -1324,6 +1325,7 @@ export default async function ReviewStudiesPage(props: PageProps<"/t/[slug]/revi
             )}
           </Card>
         )}
+        <StageFooter step="extraction" />
       </div>
     </>
   );

@@ -11,11 +11,18 @@ import {
   comments,
   manuscriptVersions,
   notifications,
+  reviewAnswers,
+  reviewEvidencePackages,
   reviewExistingReviews,
   reviewExtractionValues,
+  reviewFindings,
   reviewGaps,
+  reviewImportBatches,
+  reviewOutcomes,
+  reviewProtocolChanges,
   reviewQualityAssessments,
   reviewScreeningVotes,
+  reviewSearches,
   reviewStudies,
   reviewTargetVenues,
   reviewTaxonomyNodes,
@@ -95,7 +102,7 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
   if (kind === "review") {
     const access = await getTenantReviewAccess(scope, id);
     if (!access?.canView) return null;
-    const [[row], [st], [vt], [ext], [gp], [er], [qa], [tx], [tv], [cm]] = await Promise.all([
+    const [[row], [st], [vt], [ext], [out], [gp], [er], [qa], [tx], [tv], [cm], [sr], [ib], [fd], [an], [ep], [pc]] = await Promise.all([
       db
         .select({ n: count(), at: max(activityLogs.createdAt) })
         .from(activityLogs)
@@ -118,6 +125,10 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
         .select({ n: count(), at: max(reviewExtractionValues.updatedAt) })
         .from(reviewExtractionValues)
         .where(and(eq(reviewExtractionValues.tenantId, scope.tenantId), eq(reviewExtractionValues.reviewId, id))),
+      db
+        .select({ n: count(), rev: max(reviewOutcomes.revision) })
+        .from(reviewOutcomes)
+        .where(eq(reviewOutcomes.reviewId, id)),
       db
         .select({ n: count(), at: max(reviewGaps.updatedAt) })
         .from(reviewGaps)
@@ -142,6 +153,30 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
         .select({ n: count(), at: max(comments.createdAt) })
         .from(comments)
         .where(eq(comments.reviewId, id)),
+      db
+        .select({ n: count(), at: max(reviewSearches.searchedAt) })
+        .from(reviewSearches)
+        .where(and(eq(reviewSearches.tenantId, scope.tenantId), eq(reviewSearches.reviewId, id))),
+      db
+        .select({ n: count(), at: max(reviewImportBatches.updatedAt) })
+        .from(reviewImportBatches)
+        .where(and(eq(reviewImportBatches.tenantId, scope.tenantId), eq(reviewImportBatches.reviewId, id))),
+      db
+        .select({ n: count(), at: max(reviewFindings.updatedAt), rev: max(reviewFindings.revision) })
+        .from(reviewFindings)
+        .where(and(eq(reviewFindings.tenantId, scope.tenantId), eq(reviewFindings.reviewId, id))),
+      db
+        .select({ n: count(), rev: max(reviewAnswers.revision), flagged: max(reviewAnswers.impactFlaggedAt) })
+        .from(reviewAnswers)
+        .where(eq(reviewAnswers.reviewId, id)),
+      db
+        .select({ n: count(), at: max(reviewEvidencePackages.createdAt) })
+        .from(reviewEvidencePackages)
+        .where(and(eq(reviewEvidencePackages.tenantId, scope.tenantId), eq(reviewEvidencePackages.reviewId, id))),
+      db
+        .select({ n: count(), at: max(reviewProtocolChanges.createdAt) })
+        .from(reviewProtocolChanges)
+        .where(eq(reviewProtocolChanges.reviewId, id)),
     ]);
     const { review } = access;
     return hash([
@@ -149,6 +184,12 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
       review.phase,
       review.protocolLockedAt,
       review.topicApprovedAt,
+      review.searchesConfirmedAt,
+      review.searchesConfirmedSignature,
+      review.amendmentReviewedAt,
+      review.amendmentReviewedChangeId,
+      review.reportingConfirmedAt,
+      review.reportingConfirmedSignature,
       row.n,
       row.at,
       st.n,
@@ -157,6 +198,8 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
       vt.at,
       ext.n,
       ext.at,
+      out.n,
+      out.rev,
       gp.n,
       gp.at,
       er.n,
@@ -169,6 +212,20 @@ async function tenantFingerprint(scope: TenantScope, rawScope: string): Promise<
       tv.at,
       cm.n,
       cm.at,
+      sr.n,
+      sr.at,
+      ib.n,
+      ib.at,
+      fd.n,
+      fd.at,
+      fd.rev,
+      an.n,
+      an.rev,
+      an.flagged,
+      ep.n,
+      ep.at,
+      pc.n,
+      pc.at,
     ]);
   }
 

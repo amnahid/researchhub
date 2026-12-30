@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { refreshReviewLayout } from "@/lib/review-revalidate";
 import { redirect } from "next/navigation";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -25,11 +26,7 @@ import { initialChecklistRows } from "@/lib/review-templates";
 import { validateReviewStudyLink } from "@/lib/reviews";
 
 function refreshExplore(basePath: string, reviewId: string) {
-  revalidatePath(`${basePath}/reviews/${reviewId}`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/explore`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/protocol`);
+  refreshReviewLayout(basePath, reviewId);
 }
 
 const opt = (max: number) => z.string().trim().max(max);

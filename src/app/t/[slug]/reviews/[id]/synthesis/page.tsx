@@ -24,7 +24,6 @@ import {
   reviewTaxonomyNodes,
   submissions,
   users,
-  venues,
 } from "@/db/schema";
 import { formatExtractionCell } from "@/lib/extraction-templates";
 import {
@@ -51,8 +50,8 @@ import { Answers, Statistics, RubricPicker } from "./evidence";
 import { ConfirmButton } from "@/components/confirm-button";
 import { ActionForm } from "@/components/action-form";
 import { Button, Card, EmptyState, FilterLinks, cn } from "@/components/ui";
-import { PromoteReviewForm } from "../manuscript/manuscript-workbench";
 import { ReviewHeader } from "../review-header";
+import { StageFooter } from "../stage-footer";
 import { deleteQualityCriterion, deleteTaxonomyNode, loadDefaultQualityCriteria, updateQualityCriterion, updateTaxonomyNode } from "./actions";
 import {
   AddQualityCriterionForm,
@@ -72,7 +71,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
   if (!access) notFound();
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
-  const { review, group, canContribute, canManage, canCreateSubmissions } = access;
+  const { review, group, canContribute } = access;
   const features = resolveReviewFeatures(review.enabledFeatures);
   const sp = await props.searchParams;
   const viewParam = textParam(sp.view);
@@ -163,20 +162,13 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
 
   const scope = synthesisScope(scopeParam === "all", allStudies);
   const includedStudies = allStudies.filter((s) => s.pool === "formal" && s.finalDecision === "included");
-  const [questions, outcomes, ratings, findingsAll, findingSourcesAll, answersAll, tenantVenues] = await Promise.all([
+  const [questions, outcomes, ratings, findingsAll, findingSourcesAll, answersAll] = await Promise.all([
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)),
     db.select().from(reviewOutcomes).where(eq(reviewOutcomes.reviewId, review.id)),
     db.select().from(reviewObservations).where(eq(reviewObservations.reviewId, review.id)),
     db.select().from(reviewFindings).where(eq(reviewFindings.reviewId, review.id)),
     db.select().from(reviewFindingSources).where(eq(reviewFindingSources.reviewId, review.id)),
     db.select({ questionId: reviewAnswers.questionId, impactStatus: reviewAnswers.impactStatus }).from(reviewAnswers).where(eq(reviewAnswers.reviewId, review.id)),
-    !features.manuscriptWorkspace && !linkedSubmission
-      ? db
-          .select({ id: venues.id, name: venues.name })
-          .from(venues)
-          .where(eq(venues.tenantId, ctx.tenant.id))
-          .orderBy(asc(venues.name))
-      : Promise.resolve([]),
   ]);
   const unresolvedImpactFindingsCount = findingsAll.filter((f) => f.impactStatus === "needs_review").length;
   const unresolvedImpactAnswersCount = answersAll.filter((a) => a.impactStatus === "needs_review").length;
@@ -315,7 +307,7 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
               { href: viewHref("compare"), label: "Comparison Matrix", active: activeView === "compare" },
               {
                 href: viewHref("charts"),
-                label: features.manuscriptWorkspace ? "Charts & VOSviewer" : "Charts & Export",
+                label: "Charts & VOSviewer",
                 active: activeView === "charts",
               },
             ]}
@@ -1241,75 +1233,24 @@ export default async function ReviewSynthesisPage(props: PageProps<"/t/[slug]/re
                 </div>
               </Card>
             )}
-            {!features.manuscriptWorkspace && (
-              <Card className="space-y-4">
-                <div>
-                  <h2 className="font-semibold text-slate-900">Export &amp; publication handoff</h2>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    Export your structured evidence and bibliography for Overleaf/Word, or promote this review directly to the
-                    group&apos;s Submissions pipeline.
-                  </p>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {[
-                    {
-                      label: "Evidence workbook (.xlsx)",
-                      href: `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=xlsx`,
-                    },
-                    {
-                      label: "Included (.bib)",
-                      href: `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=bib&pool=included`,
-                    },
-                    {
-                      label: "Included (.ris)",
-                      href: `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=ris&pool=included`,
-                    },
-                    {
-                      label: "PRISMA SVG",
-                      href: `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=prisma-svg`,
-                    },
-                    {
-                      label: "Submission bundle (.zip)",
-                      href: `/api/t/${ctx.tenant.slug}/reviews/${review.id}/export?format=bundle`,
-                    },
-                  ].map((item) => (
-                    <a
-                      key={item.label}
-                      href={item.href}
-                      download
-                      className="rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                    >
-                      {item.label}
-                    </a>
-                  ))}
-                </div>
-                {linkedSubmission ? (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
-                    <span>
-                      ✓ Promoted to paper submission: <strong>{linkedSubmission.title}</strong>
-                    </span>
-                    <Link
-                      href={`${ctx.basePath}/submissions/${linkedSubmission.id}`}
-                      className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 dark:bg-[#059669] dark:text-white dark:hover:bg-[#047857]"
-                    >
-                      Open paper submission →
-                    </Link>
-                  </div>
-                ) : (
-                  (canCreateSubmissions || canManage) && (
-                    <PromoteReviewForm
-                      tenantSlug={ctx.tenant.slug}
-                      reviewId={review.id}
-                      tenantVenues={tenantVenues}
-                      defaultVenueId=""
-                      includedCount={includedStudies.length}
-                    />
-                  )
-                )}
-              </Card>
-            )}
+            <Card className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-semibold text-slate-900">Final publication exports &amp; submission handoff</h2>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Final gated exports, PRISMA reconciliation, immutable evidence packages, and Submissions handoff live in
+                  Reporting &amp; PRISMA. Working SVG and VOSviewer exports remain available above.
+                </p>
+              </div>
+              <Link
+                href={`${ctx.basePath}/reviews/${review.id}/reporting`}
+                className="rounded-md bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+              >
+                Open Reporting &amp; PRISMA →
+              </Link>
+            </Card>
           </div>
         )}
+        <StageFooter step="synthesis" />
       </div>
     </>
   );

@@ -47,6 +47,7 @@ import { PrintButton } from "@/components/print-button";
 import { SubmitButton } from "@/components/submit-button";
 import { Button, Card, EmptyState, FilterLinks, ProgressBar, cn } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
+import { StageFooter } from "../stage-footer";
 import { assignScreening, updatePrismaChecklistItem } from "./actions";
 import { PrismaDiagram } from "./prisma-diagram";
 import {
@@ -910,6 +911,7 @@ export default async function ReviewScreeningPage(props: PageProps<"/t/[slug]/re
             )}
           </div>
         )}
+        <StageFooter step="screening" />
       </div>
     </>
   );

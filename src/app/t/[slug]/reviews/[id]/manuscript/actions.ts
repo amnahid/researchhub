@@ -7,6 +7,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { refreshReviewLayout } from "@/lib/review-revalidate";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
@@ -40,10 +41,7 @@ async function loadReview(formData: FormData) {
 }
 
 function refreshManuscript(basePath: string, reviewId: string, groupId?: string) {
-  revalidatePath(`${basePath}/reviews/${reviewId}`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/synthesis`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/manuscript`);
-  if (groupId) revalidatePath(`${basePath}/groups/${groupId}`);
+  refreshReviewLayout(basePath, reviewId, groupId);
   revalidatePath(`${basePath}/submissions`);
 }
 

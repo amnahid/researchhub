@@ -77,12 +77,12 @@ test.describe("Systematic literature reviews (Phase 2)", () => {
     await expect(page).toHaveURL(/\/t\/default\/reviews\/[a-f0-9-]+$/);
     const reviewId = page.url().split("/").pop()!;
 
-    // Add 1 RQ + 1 EC
+    // Add 1 RQ + 1 EC in self-contained Protocol
+    await page.goto(tPath(`/reviews/${reviewId}/protocol`));
     await page.getByRole("textbox", { name: "Research question" }).fill("What methods are evaluated?");
     await page.getByRole("button", { name: "Add research question" }).click();
     await expect(page.getByText("What methods are evaluated?")).toBeVisible();
 
-    await page.goto(tPath(`/reviews/${reviewId}/protocol`));
     await page.locator("#exclusion-description").fill("No quantitative metrics reported.");
     await page.getByRole("button", { name: "Add EC" }).click();
     await expect(page.getByText("No quantitative metrics reported.")).toBeVisible();

@@ -334,3 +334,41 @@ export async function flagFindingNeedsReview(
       .where(and(eq(reviewAnswers.reviewId, reviewId), eq(reviewAnswers.questionId, updated.questionId)));
   }
 }
+
+/**
+ * Automatically reopens RQ answers previously concluded as "no_eligible_studies"
+ * or "insufficient_evidence" when formally included studies are newly mapped to
+ * those research questions.
+ */
+export async function reopenInsufficientAnswersForQuestions(
+  tx: DbTx,
+  {
+    reviewId,
+    questionIds,
+    reason,
+  }: {
+    reviewId: string;
+    questionIds: readonly string[];
+    reason: string;
+  },
+): Promise<string[]> {
+  const uniqueIds = [...new Set(questionIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return [];
+  const now = new Date();
+  const updated = await tx
+    .update(reviewAnswers)
+    .set({
+      impactStatus: "needs_review",
+      impactReason: reason.slice(0, 500),
+      impactFlaggedAt: now,
+    })
+    .where(
+      and(
+        eq(reviewAnswers.reviewId, reviewId),
+        inArray(reviewAnswers.questionId, uniqueIds),
+        inArray(reviewAnswers.conclusionStatus, ["no_eligible_studies", "insufficient_evidence"]),
+      ),
+    )
+    .returning({ questionId: reviewAnswers.questionId });
+  return updated.map((r) => r.questionId);
+}

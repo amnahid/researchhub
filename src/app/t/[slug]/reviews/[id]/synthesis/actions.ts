@@ -6,7 +6,7 @@
 
 "use server";
 
-import { revalidatePath } from "next/cache";
+import { refreshReviewLayout } from "@/lib/review-revalidate";
 import { and, eq, inArray, max } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
@@ -35,10 +35,7 @@ async function loadReview(formData: FormData) {
 }
 
 function refreshSynthesis(basePath: string, reviewId: string) {
-  revalidatePath(`${basePath}/reviews/${reviewId}`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/synthesis`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/manuscript`);
+  refreshReviewLayout(basePath, reviewId);
 }
 
 // ---------------- QUALITY APPRAISAL CRITERIA (§25) ----------------

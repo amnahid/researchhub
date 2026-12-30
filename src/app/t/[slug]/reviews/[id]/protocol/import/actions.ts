@@ -1,6 +1,6 @@
 "use server";
 
-import { revalidatePath } from "next/cache";
+import { refreshReviewLayout } from "@/lib/review-revalidate";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import {
@@ -28,9 +28,7 @@ import { deleteFile, saveFile } from "@/lib/storage";
 const MAX_PROTOCOL_UPLOAD = 10 * 1024 * 1024;
 
 function refreshProtocolPaths(basePath: string, reviewId: string) {
-  revalidatePath(`${basePath}/reviews/${reviewId}`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/protocol`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/protocol/import`);
+  refreshReviewLayout(basePath, reviewId);
 }
 
 function getEditableGuard(locked: boolean, canManage: boolean, user: Parameters<typeof denyAccess>[0], tenantId: string) {

@@ -3,7 +3,9 @@ import { and, eq, inArray, max } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db } from "@/db";
 import {
+  ANSWER_CONCLUSION_STATUSES,
   QUALITY_JUDGMENTS,
+  type AnswerConclusionStatus,
   reviewObservations,
   reviewQualityCriteria,
   reviewExtractionFields,
@@ -55,41 +57,81 @@ export async function saveEvidence(fd: FormData) {
         .select()
         .from(reviewQuestions)
         .where(and(eq(reviewQuestions.reviewId, reviewId), eq(reviewQuestions.id, questionId)));
-      const studyIds = [...new Set(fd.getAll("studyIds").map(String))];
-      if (!rq || !studyIds.length) return "Choose a question and supporting studies.";
-      const sources = await tx
-        .select()
-        .from(reviewStudies)
-        .where(
-          and(
-            eq(reviewStudies.reviewId, reviewId),
-            eq(reviewStudies.tenantId, ctx.tenant.id),
-            eq(reviewStudies.pool, "formal"),
-            eq(reviewStudies.finalDecision, "included"),
-            inArray(reviewStudies.id, studyIds),
-          ),
-        );
-      if (sources.length !== studyIds.length || sources.some((s) => !s.rqIds.includes(questionId)))
-        return "Select included studies mapped to this question.";
-      const answer = get("answer"),
-        certainty = get("certainty"),
-        rationale = get("rationale");
-      if (
-        !answer ||
-        answer.length > 5000 ||
-        !rationale ||
-        rationale.length > 2000 ||
-        !/^(GRADE|CERQual) · (High|Moderate|Low|Very low)$/.test(certainty)
-      )
-        return "Enter an answer, certainty and rationale.";
+      if (!rq) return "Choose a valid research question.";
+      const rawConclusion = get("conclusionStatus") || "answered_with_evidence";
+      if (!(ANSWER_CONCLUSION_STATUSES as readonly string[]).includes(rawConclusion)) {
+        return "Choose a valid conclusion status.";
+      }
+      const conclusionStatus = rawConclusion as AnswerConclusionStatus;
+      const submittedStudyIds = [...new Set(fd.getAll("studyIds").map(String).filter(Boolean))];
+      let finalStudyIds: string[] = [];
+      let finalCertainty = "";
+      const answer = get("answer");
+      const rationale = get("rationale");
+
+      if (!answer || answer.length > 5000 || !rationale || rationale.length > 2000) {
+        return "Enter an answer summary and rationale.";
+      }
+
+      if (conclusionStatus === "answered_with_evidence") {
+        if (!submittedStudyIds.length) return "Choose at least one supporting included study.";
+        const sources = await tx
+          .select({ id: reviewStudies.id, rqIds: reviewStudies.rqIds })
+          .from(reviewStudies)
+          .where(
+            and(
+              eq(reviewStudies.reviewId, reviewId),
+              eq(reviewStudies.tenantId, ctx.tenant.id),
+              eq(reviewStudies.pool, "formal"),
+              eq(reviewStudies.finalDecision, "included"),
+              inArray(reviewStudies.id, submittedStudyIds),
+            ),
+          );
+        if (sources.length !== submittedStudyIds.length || sources.some((s) => !s.rqIds.includes(questionId))) {
+          return "Select included studies mapped to this question.";
+        }
+        const certainty = get("certainty");
+        if (!/^(GRADE|CERQual) · (High|Moderate|Low|Very low)$/.test(certainty)) {
+          return "Select a GRADE or CERQual certainty rating.";
+        }
+        finalStudyIds = submittedStudyIds;
+        finalCertainty = certainty;
+      } else if (conclusionStatus === "insufficient_evidence") {
+        if (submittedStudyIds.length > 0) {
+          const sources = await tx
+            .select({ id: reviewStudies.id, rqIds: reviewStudies.rqIds })
+            .from(reviewStudies)
+            .where(
+              and(
+                eq(reviewStudies.reviewId, reviewId),
+                eq(reviewStudies.tenantId, ctx.tenant.id),
+                eq(reviewStudies.pool, "formal"),
+                eq(reviewStudies.finalDecision, "included"),
+                inArray(reviewStudies.id, submittedStudyIds),
+              ),
+            );
+          if (sources.length !== submittedStudyIds.length || sources.some((s) => !s.rqIds.includes(questionId))) {
+            return "Select included studies mapped to this question (or leave unchecked for insufficient evidence).";
+          }
+          finalStudyIds = submittedStudyIds;
+        }
+        finalCertainty = "";
+      } else {
+        // no_eligible_studies — explicitly zero supporting studies and no GRADE/CERQual rating
+        finalStudyIds = [];
+        finalCertainty = "";
+      }
+
       const row = {
         reviewId,
         questionId,
         answer,
-        certainty,
+        conclusionStatus,
+        certainty: finalCertainty,
         rationale,
-        studyIds,
+        studyIds: finalStudyIds,
         impactStatus: "current" as const,
+        impactReason: null,
         impactReviewedById: ctx.user.id,
         impactReviewedAt: new Date(),
       };

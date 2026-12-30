@@ -201,10 +201,11 @@ test.describe("SLR Release 4 — Exploration, Gaps & Protocol Redesign", () => {
     await expect(page).toHaveURL(/\/t\/default\/reviews\/[a-f0-9-]+$/);
     const reviewId = page.url().split("/").pop()!;
 
-    // Add RQ without evidence plan + IC only -> lock must be blocked
+    // Add RQ without evidence plan + IC only inside self-contained Protocol -> lock must be blocked
+    await page.goto(tPath(`/reviews/${reviewId}/protocol`));
     await page.getByRole("textbox", { name: "Research question" }).fill("Which models handle noisy telemetry?");
     await page.getByRole("button", { name: "Add research question" }).click();
-    await expect(page.getByText("⚠ No evidence plan")).toBeVisible();
+    await expect(page.getByText(/No evidence plan/)).toBeVisible();
 
     await page.goto(tPath(`/reviews/${reviewId}/protocol?view=readiness`));
     await expect(page.getByText("Protocol readiness checklist")).toBeVisible();

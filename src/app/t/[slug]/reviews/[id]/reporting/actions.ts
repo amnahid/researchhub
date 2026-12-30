@@ -6,6 +6,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { refreshReviewLayout } from "@/lib/review-revalidate";
 import { and, asc, eq, isNull, max } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
@@ -30,6 +31,7 @@ import {
 import { logActivity } from "@/lib/activity";
 import { sha256 } from "@/lib/crypto";
 import { loadReviewFinalExportReadiness } from "@/lib/export-readiness";
+import { loadReviewPipelineProgress } from "@/lib/review-progress-server";
 import type { FormState } from "@/lib/form-state";
 import { PRISMA_2020_ITEMS } from "@/lib/prisma";
 import { requireReviewAccess } from "@/lib/review-access";
@@ -41,11 +43,7 @@ async function loadReview(formData: FormData) {
 }
 
 function refreshReporting(basePath: string, reviewId: string, groupId?: string) {
-  revalidatePath(`${basePath}/reviews/${reviewId}`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/reporting`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/manuscript`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
-  if (groupId) revalidatePath(`${basePath}/groups/${groupId}`);
+  refreshReviewLayout(basePath, reviewId, groupId);
   revalidatePath(`${basePath}/submissions`);
 }
 
@@ -467,6 +465,7 @@ export async function createEvidencePackage(_prev: FormState, formData: FormData
 
   const digest = sha256(JSON.stringify(manifest));
 
+  const progressData = await loadReviewPipelineProgress(ctx.tenant.id, review.id, ctx.user.id);
   const created = await db.transaction(async (tx) => {
     const [last] = await tx
       .select({ maxNum: max(reviewEvidencePackages.packageNumber) })
@@ -491,6 +490,17 @@ export async function createEvidencePackage(_prev: FormState, formData: FormData
         createdById: ctx.user.id,
       })
       .returning();
+    if (kind === "final" && progressData) {
+      await tx
+        .update(literatureReviews)
+        .set({
+          reportingConfirmedAt: new Date(),
+          reportingConfirmedById: ctx.user.id,
+          reportingConfirmedSignature: progressData.liveReportingSignature,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    }
     await logActivity(
       {
         tenantId: ctx.tenant.id,
@@ -507,6 +517,43 @@ export async function createEvidencePackage(_prev: FormState, formData: FormData
 
   refreshReporting(ctx.basePath, review.id);
   return { success: `Archived ${kind} evidence package #${created.packageNumber} (sha256:${created.digest.slice(0, 10)})` };
+}
+
+export async function confirmReportingReady(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  const evalRes = await loadReviewFinalExportReadiness(ctx.tenant.id, review);
+  if (!evalRes.readiness.canExportFinal) {
+    return {
+      message: `Resolve ${evalRes.readiness.blockers.length} final-export blocker${evalRes.readiness.blockers.length === 1 ? "" : "s"} before confirming reporting complete.`,
+    };
+  }
+  const progressData = await loadReviewPipelineProgress(ctx.tenant.id, review.id, ctx.user.id);
+  if (!progressData) return { message: "Review not found." };
+  await db.transaction(async (tx) => {
+    await tx
+      .update(literatureReviews)
+      .set({
+        reportingConfirmedAt: new Date(),
+        reportingConfirmedById: ctx.user.id,
+        reportingConfirmedSignature: progressData.liveReportingSignature,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action: `confirmed reporting & PRISMA complete for review ${review.title}`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+  refreshReporting(ctx.basePath, review.id);
+  return { success: "Reporting & PRISMA confirmed complete" };
 }
 
 // ---------------- SCREEN 20: EXTERNAL MANUSCRIPT HANDOFF TO SUBMISSIONS ----------------

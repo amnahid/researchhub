@@ -74,7 +74,7 @@ export function evaluateProtocolReadiness(input: ProtocolReadinessInput): Protoc
         input.topic.trim().length >= 5
           ? "Core research problem / topic is defined."
           : "Describe the primary research topic (at least 5 characters).",
-      href: "/#scope",
+      href: "/protocol#section-01",
     },
     {
       key: "review_objective",
@@ -85,7 +85,7 @@ export function evaluateProtocolReadiness(input: ProtocolReadinessInput): Protoc
       detail: hasObjective
         ? "Overall objective or specific ROs recorded."
         : "Add a review objective or at least one research objective (RO).",
-      href: "/#objectives",
+      href: "/protocol#section-01",
     },
     {
       key: "research_questions",

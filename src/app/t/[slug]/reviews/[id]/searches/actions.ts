@@ -8,6 +8,7 @@
 
 import { lookupDoi } from "@/lib/crossref";
 import { revalidatePath } from "next/cache";
+import { refreshReviewLayout } from "@/lib/review-revalidate";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
@@ -30,6 +31,10 @@ import {
   type ReviewSearchConcept,
 } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
+import { sha256 } from "@/lib/crypto";
+import { buildSearchesConfirmationPayload } from "@/lib/review-progress";
+import { computePrismaCounts } from "@/lib/prisma";
+import { reconcilePrismaCounts } from "@/lib/reporting";
 import { cleanCitationKey, makeCitationKey, normalizeDoi, toBibtexFile, type ReferenceType } from "@/lib/bibtex";
 import { parseDateInput } from "@/lib/dates";
 import {
@@ -65,12 +70,7 @@ async function loadReview(formDataOrSlug: FormData | string, reviewIdOpt?: strin
 }
 
 function refreshAll(basePath: string, reviewId: string, groupId: string) {
-  revalidatePath(`${basePath}/reviews`);
-  revalidatePath(`${basePath}/reviews/${reviewId}`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
+  refreshReviewLayout(basePath, reviewId);
   revalidatePath(`${basePath}/groups/${groupId}/library`);
   revalidatePath(`${basePath}/library`);
 }
@@ -1597,6 +1597,123 @@ export async function removeStudy(formData: FormData): Promise<FormState> {
 
   refreshAll(ctx.basePath, review.id, review.groupId);
   return { success: `Removed ${study.paperCode}` };
+}
+
+export async function confirmSearchesComplete(formData: FormData): Promise<FormState> {
+  const { ctx, access } = await loadReview(formData);
+  const { review } = access;
+  if (!review.protocolLockedAt) {
+    return { message: "Lock the formal protocol before confirming formal searches complete." };
+  }
+  const [searches, draftBatches, studiesRows] = await Promise.all([
+    db
+      .select({
+        id: reviewSearches.id,
+        phase: reviewSearches.phase,
+        databaseName: reviewSearches.databaseName,
+        queryString: reviewSearches.queryString,
+        filtersNote: reviewSearches.filtersNote,
+        platform: reviewSearches.platform,
+        coverageFrom: reviewSearches.coverageFrom,
+        coverageTo: reviewSearches.coverageTo,
+        sourceType: reviewSearches.sourceType,
+        searchedAt: reviewSearches.searchedAt,
+        recordsRetrieved: reviewSearches.recordsRetrieved,
+        duplicatesRemoved: reviewSearches.duplicatesRemoved,
+        automationRemoved: reviewSearches.automationRemoved,
+        otherRemoved: reviewSearches.otherRemoved,
+      })
+      .from(reviewSearches)
+      .where(and(eq(reviewSearches.tenantId, ctx.tenant.id), eq(reviewSearches.reviewId, review.id))),
+    db
+      .select({ id: reviewImportBatches.id })
+      .from(reviewImportBatches)
+      .where(
+        and(
+          eq(reviewImportBatches.tenantId, ctx.tenant.id),
+          eq(reviewImportBatches.reviewId, review.id),
+          eq(reviewImportBatches.status, "draft"),
+        ),
+      ),
+    db
+      .select({
+        id: reviewStudies.id,
+        reportGroup: reviewStudies.reportGroup,
+        pool: reviewStudies.pool,
+        discoveryMethod: reviewStudies.discoveryMethod,
+        screeningStage: reviewStudies.screeningStage,
+        finalDecision: reviewStudies.finalDecision,
+        fullTextStatus: reviewStudies.fullTextStatus,
+        exclusionCriterionId: reviewStudies.exclusionCriterionId,
+        exclusionReason: reviewStudies.exclusionReason,
+      })
+      .from(reviewStudies)
+      .where(and(eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id))),
+  ]);
+  const formalSearches = searches.filter((s) => s.phase === "formal");
+  if (formalSearches.length === 0) {
+    return { message: "Log at least one formal search run (including 0-hit searches if applicable) before confirming." };
+  }
+  if (draftBatches.length > 0) {
+    return {
+      message: `Release or discard ${draftBatches.length} draft import batch${draftBatches.length === 1 ? "" : "es"} before confirming searches complete.`,
+    };
+  }
+  const totalRetrieved = formalSearches.reduce((sum, s) => sum + Math.max(0, s.recordsRetrieved), 0);
+  const prismaCounts = computePrismaCounts(searches, studiesRows, new Map());
+  const prismaReconciliation = reconcilePrismaCounts(prismaCounts, formalSearches);
+  const dbBalance = prismaReconciliation.checks.find((c) => c.key === "db_identification_balance");
+  const dbRemovedPreScreening =
+    prismaCounts.dbDuplicatesRemoved + prismaCounts.automationRemoved + prismaCounts.otherRemoved;
+  const expectedDbScreened = Math.max(0, prismaCounts.dbRecordsIdentified - dbRemovedPreScreening);
+  if (dbBalance && !dbBalance.passed) {
+    return {
+      message: `Cannot confirm searches complete: ${dbBalance.detail}. Import missing records or reconcile pre-screening removal counts.`,
+    };
+  }
+  const signature = sha256(
+    buildSearchesConfirmationPayload({
+      plannedDatabases: review.plannedDatabases,
+      formalSearches,
+      draftImportBatchesCount: 0,
+    }),
+  );
+  await db.transaction(async (tx) => {
+    await tx
+      .update(literatureReviews)
+      .set({
+        searchesConfirmedAt: new Date(),
+        searchesConfirmedById: ctx.user.id,
+        searchesConfirmedSignature: signature,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
+    await logActivity(
+      {
+        tenantId: ctx.tenant.id,
+        actorId: ctx.user.id,
+        action:
+          totalRetrieved === 0
+            ? `confirmed formal searches complete (0 hits across ${formalSearches.length} run${formalSearches.length === 1 ? "" : "s"})`
+            : expectedDbScreened === 0
+              ? `confirmed formal searches complete (${formalSearches.length} run${formalSearches.length === 1 ? "" : "s"}, ${totalRetrieved} retrieved, ${dbRemovedPreScreening} removed pre-screening, 0 to screen)`
+              : `confirmed formal searches complete (${formalSearches.length} run${formalSearches.length === 1 ? "" : "s"}, ${totalRetrieved} retrieved)`,
+        entityType: "review",
+        entityId: review.id,
+        groupId: review.groupId,
+      },
+      tx,
+    );
+  });
+  refreshAll(ctx.basePath, review.id, review.groupId);
+  return {
+    success:
+      totalRetrieved === 0
+        ? "Searches confirmed complete (0 retrieved records documented)"
+        : expectedDbScreened === 0
+          ? "Searches confirmed complete (all retrieved records removed pre-screening)"
+          : "Planned searches confirmed complete",
+  };
 }
 
 // ---------------- OPENALEX CITATION DISCOVERY (Phase 5) ----------------

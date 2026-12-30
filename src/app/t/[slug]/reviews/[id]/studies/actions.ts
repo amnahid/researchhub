@@ -7,7 +7,7 @@
 "use server";
 import { sha256 } from "@/lib/crypto";
 
-import { revalidatePath } from "next/cache";
+import { refreshReviewLayout } from "@/lib/review-revalidate";
 import { and, eq, inArray, isNull, max, ne, or } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
@@ -37,6 +37,7 @@ import {
   flagImpactedFindingsForExtractionField,
   flagImpactedFindingsForExtractionValue,
   flagImpactedFindingsForOutcome,
+  reopenInsufficientAnswersForQuestions,
 } from "@/lib/review-impact";
 import { validateReviewStudyLink } from "@/lib/reviews";
 import { denyAccess } from "@/lib/security-log";
@@ -54,13 +55,7 @@ async function loadReview(formData: FormData, opts?: { requireManager?: boolean 
 }
 
 function refreshTracker(basePath: string, reviewId: string) {
-  revalidatePath(`${basePath}/reviews/${reviewId}`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/synthesis`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/manuscript`);
+  refreshReviewLayout(basePath, reviewId);
 }
 
 // ---------------- APPLY EXTRACTION TEMPLATE ----------------
@@ -488,7 +483,13 @@ export async function updateStudyReadingAndGaps(_prev: FormState, formData: Form
   const d = parsed.data;
 
   const [study] = await db
-    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+    .select({
+      id: reviewStudies.id,
+      paperCode: reviewStudies.paperCode,
+      pool: reviewStudies.pool,
+      finalDecision: reviewStudies.finalDecision,
+      rqIds: reviewStudies.rqIds,
+    })
     .from(reviewStudies)
     .where(
       and(eq(reviewStudies.id, d.studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)),
@@ -555,6 +556,17 @@ export async function updateStudyReadingAndGaps(_prev: FormState, formData: Form
           eq(reviewStudies.reviewId, review.id),
         ),
       );
+    const newlyMappedRqIds =
+      study.pool === "formal" && study.finalDecision === "included"
+        ? validRqIds.filter((qid) => !(study.rqIds ?? []).includes(qid))
+        : [];
+    if (newlyMappedRqIds.length > 0) {
+      await reopenInsufficientAnswersForQuestions(tx, {
+        reviewId: review.id,
+        questionIds: newlyMappedRqIds,
+        reason: `Included study ${study.paperCode} was newly mapped to this research question`,
+      });
+    }
     await tx
       .update(literatureReviews)
       .set({ updatedAt: new Date() })
@@ -1047,7 +1059,13 @@ export async function quickUpdateStudyInline(_prev: FormState, formData: FormDat
   const value = String(formData.get("value") ?? "").trim();
 
   const [study] = await db
-    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+    .select({
+      id: reviewStudies.id,
+      paperCode: reviewStudies.paperCode,
+      pool: reviewStudies.pool,
+      finalDecision: reviewStudies.finalDecision,
+      rqIds: reviewStudies.rqIds,
+    })
     .from(reviewStudies)
     .where(
       and(eq(reviewStudies.id, studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)),
@@ -1483,7 +1501,13 @@ export async function verifyStudyExtractions(_prev: FormState, formData: FormDat
   }
 
   const [study] = await db
-    .select({ id: reviewStudies.id, paperCode: reviewStudies.paperCode })
+    .select({
+      id: reviewStudies.id,
+      paperCode: reviewStudies.paperCode,
+      pool: reviewStudies.pool,
+      finalDecision: reviewStudies.finalDecision,
+      rqIds: reviewStudies.rqIds,
+    })
     .from(reviewStudies)
     .where(
       and(eq(reviewStudies.id, studyId), eq(reviewStudies.tenantId, ctx.tenant.id), eq(reviewStudies.reviewId, review.id)),

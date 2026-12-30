@@ -25,15 +25,28 @@ import { getTenantReviewAccess } from "@/lib/reviews";
 import { fullDateTime } from "@/lib/dates";
 import { summarizeProtocolImport } from "@/lib/protocol-import";
 import { evaluateLegacyProtocolUpgrade, evaluateProtocolReadiness } from "@/lib/protocol-readiness";
-import { EXTRACTION_VERIFICATION_LABELS, SCREENING_MODE_LABELS, nextSequenceCode } from "@/lib/review-templates";
+import { loadReviewPipelineProgress } from "@/lib/review-progress-server";
+import { EXTRACTION_VERIFICATION_LABELS, SCREENING_MODE_LABELS, nextSequenceCode, resolveReviewFeatures } from "@/lib/review-templates";
 import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
 import { PrintButton } from "@/components/print-button";
 import { SubmitButton } from "@/components/submit-button";
 import { Card, EmptyState, FilterLinks, cn, formatDate } from "@/components/ui";
-import { deleteCriterion, lockProtocol, updateCriterion, updateResearchQuestion, updateResearchQuestionEvidencePlan } from "../actions";
+import {
+  acknowledgeProtocolAmendments,
+  deleteCriterion,
+  deleteResearchObjective,
+  deleteResearchQuestion,
+  lockProtocol,
+  updateCriterion,
+  updateResearchObjective,
+  updateResearchQuestion,
+  updateResearchQuestionEvidencePlan,
+} from "../actions";
 import { ReviewHeader } from "../review-header";
+import { StageFooter } from "../stage-footer";
+import { AddResearchObjectiveForm, AddResearchQuestionForm, ScopeFrameworkForm } from "../topic-workbench";
 import { AddCriterionForm, ProtocolDetailsForm } from "./protocol-forms";
 
 export const metadata = { title: "Review protocol" };
@@ -46,6 +59,7 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
   if (!access.canView) redirect(`${ctx.basePath}/forbidden`);
 
   const { review, group, canManage, canContribute } = access;
+  const features = resolveReviewFeatures(review.enabledFeatures);
   const isLocked = !!review.protocolLockedAt;
   const canEditProtocol = isLocked ? canManage : canContribute;
   const sp = await props.searchParams;
@@ -64,6 +78,7 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
     [linkedProject],
     [approver],
     [locker],
+    pipeline,
   ] = await Promise.all([
     db.select().from(reviewObjectives).where(eq(reviewObjectives.reviewId, review.id)).orderBy(asc(reviewObjectives.position)),
     db.select().from(reviewQuestions).where(eq(reviewQuestions.reviewId, review.id)).orderBy(asc(reviewQuestions.position)),
@@ -111,6 +126,7 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
     review.protocolLockedById
       ? db.select({ name: users.name }).from(users).where(eq(users.id, review.protocolLockedById))
       : Promise.resolve([]),
+    loadReviewPipelineProgress(ctx.tenant.id, review.id, ctx.user.id),
   ]);
 
   const inclusion = criteria.filter((c) => c.kind === "inclusion");
@@ -145,6 +161,10 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
   const legacyUpgrade = isLocked ? evaluateLegacyProtocolUpgrade(readinessInput) : null;
   const baseProtocolUrl = `${ctx.basePath}/reviews/${review.id}/protocol`;
   const reviewRootUrl = `${ctx.basePath}/reviews/${review.id}`;
+  const nextRoCode = nextSequenceCode("RO", ros);
+  const nextRqCode = nextSequenceCode("RQ", rqs);
+  const hasUnreviewedAmendment = Boolean(pipeline?.summary.hasUnreviewedAmendment);
+  const latestAmendment = pipeline?.summary.latestAmendment ?? null;
 
   return (
     <>
@@ -227,6 +247,43 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
             </div>
           )}
 
+          {isLocked && latestAmendment && (
+            <div
+              id="amendment-review"
+              className={cn(
+                "mt-3 flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5 text-xs",
+                hasUnreviewedAmendment
+                  ? "border-amber-300 bg-amber-50 text-amber-950"
+                  : "border-emerald-200 bg-emerald-50/70 text-emerald-900",
+              )}
+            >
+              <div>
+                {hasUnreviewedAmendment ? (
+                  <>
+                    <strong>Amendment impact review required:</strong> Post-lock change in{" "}
+                    <strong>{latestAmendment.section}</strong> ({formatDate(new Date(latestAmendment.createdAtIso))}).
+                    Check downstream searches, screening, extraction, and synthesis before acknowledging.
+                  </>
+                ) : (
+                  <>
+                    <strong>Amendment impact acknowledged:</strong> Latest change ({latestAmendment.section}) reviewed
+                    {pipeline?.amendmentReviewedByName ? ` by ${pipeline.amendmentReviewedByName}` : ""}
+                    {review.amendmentReviewedAt ? ` on ${formatDate(review.amendmentReviewedAt)}` : ""}.
+                  </>
+                )}
+              </div>
+              {hasUnreviewedAmendment && canContribute && (
+                <ActionForm action={acknowledgeProtocolAmendments} success="Amendment impact review acknowledged">
+                  <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                  <input type="hidden" name="reviewId" value={review.id} />
+                  <SubmitButton variant="secondary" className="px-3 py-1 text-xs">
+                    Acknowledge amendment impact
+                  </SubmitButton>
+                </ActionForm>
+              )}
+            </div>
+          )}
+
           {review.screeningMode === "single" && (
             <p className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
               Single-reviewer screening selected: remember to acknowledge this limitation transparently in your
@@ -284,153 +341,287 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
 
         {(activeView === "builder" || activeView === "preview") && (
           <>
-            {/* ---------- 01 & 02 Protocol Summary ---------- */}
+            {/* ---------- 01 Scope, Framework & Research Objectives ---------- */}
             <div id="section-01" className="scroll-mt-4">
-              <Card>
-                <h2 className="font-semibold text-slate-900">01 · Review objectives &amp; scope summary</h2>
-              <dl className="mt-3 grid gap-4 text-sm md:grid-cols-2">
+              <Card className="space-y-5">
                 <div>
-                  <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Primary topic</dt>
-                  <dd className="mt-0.5 text-slate-800">{review.topic}</dd>
+                  <h2 className="font-semibold text-slate-900">01 · Review objectives &amp; scope</h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Define your core topic, framework (PICOC/PCC/PICO/PECO/SPIDER), overall objective, and specific ROs directly in the protocol.
+                  </p>
                 </div>
-                <div>
-                  <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Objective</dt>
-                  <dd className="mt-0.5 text-slate-800">{review.objective || "Not specified yet."}</dd>
-                </div>
-                <div>
-                  <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Framework &amp; Screening</dt>
-                  <dd className="mt-0.5 text-slate-800">
-                    {review.frameworkType.toUpperCase()} · {SCREENING_MODE_LABELS[review.screeningMode].label}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Extraction verification</dt>
-                  <dd className="mt-0.5 text-slate-800">
-                    {EXTRACTION_VERIFICATION_LABELS[review.extractionVerificationMode].label}
-                  </dd>
-                </div>
-                {ros.length > 0 && (
-                  <div className="md:col-span-2">
-                    <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">
-                      Research objectives ({ros.length})
-                    </dt>
-                    <dd className="mt-1">
-                      <ul className="space-y-1">
-                        {ros.map((ro) => (
-                          <li key={ro.id}>
-                            <span className="mr-2 font-semibold text-indigo-700">{ro.code}:</span>
-                            {ro.objective}
-                          </li>
-                        ))}
-                      </ul>
-                    </dd>
-                  </div>
+
+                {activeView === "builder" && canEditProtocol ? (
+                  <ScopeFrameworkForm
+                    tenantSlug={ctx.tenant.slug}
+                    review={review}
+                    areas={ctx.tenant.researchAreas}
+                    showTopicCoaching={features.topicCoaching}
+                  />
+                ) : (
+                  <dl className="grid gap-4 text-sm md:grid-cols-2">
+                    <div>
+                      <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Primary topic</dt>
+                      <dd className="mt-0.5 text-slate-800">{review.topic}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Objective</dt>
+                      <dd className="mt-0.5 text-slate-800">{review.objective || "Not specified yet."}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Framework &amp; Screening</dt>
+                      <dd className="mt-0.5 text-slate-800">
+                        {review.frameworkType.toUpperCase()} · {SCREENING_MODE_LABELS[review.screeningMode].label}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">Extraction verification</dt>
+                      <dd className="mt-0.5 text-slate-800">
+                        {EXTRACTION_VERIFICATION_LABELS[review.extractionVerificationMode].label}
+                      </dd>
+                    </div>
+                  </dl>
                 )}
-              </dl>
+
+                <div className="border-t border-slate-100 pt-4">
+                  <h3 className="text-sm font-semibold text-slate-900">Research objectives ({ros.length})</h3>
+                  {ros.length === 0 ? (
+                    <div className="my-3">
+                      <EmptyState>No specific research objectives yet. Add ROs to pair with your research questions.</EmptyState>
+                    </div>
+                  ) : (
+                    <ul className="my-3 divide-y divide-slate-100 text-sm" aria-label="Research objectives">
+                      {ros.map((ro) => (
+                        <li key={ro.id} className="space-y-2 py-2.5">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <span className="mr-2 font-semibold text-indigo-700">{ro.code}:</span>
+                              <span className="text-slate-800">{ro.objective}</span>
+                            </div>
+                            {activeView === "builder" && canEditProtocol && (
+                              <ActionForm action={deleteResearchObjective} className="flex flex-wrap items-center gap-2 print:hidden">
+                                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                                <input type="hidden" name="reviewId" value={review.id} />
+                                <input type="hidden" name="objectiveId" value={ro.id} />
+                                {isLocked && (
+                                  <input
+                                    type="text"
+                                    name="changeRationale"
+                                    required
+                                    placeholder="Rationale"
+                                    aria-label={`Rationale to remove ${ro.code}`}
+                                    className="w-32 rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                                  />
+                                )}
+                                <ConfirmButton
+                                  variant="ghost"
+                                  className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                                  message={`Remove ${ro.code}?`}
+                                >
+                                  Remove
+                                </ConfirmButton>
+                              </ActionForm>
+                            )}
+                          </div>
+                          {activeView === "builder" && canEditProtocol && (
+                            <details className="text-xs print:hidden">
+                              <summary className="cursor-pointer font-medium text-indigo-700">Edit {ro.code}</summary>
+                              <ActionForm action={updateResearchObjective} className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
+                                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                                <input type="hidden" name="reviewId" value={review.id} />
+                                <input type="hidden" name="objectiveId" value={ro.id} />
+                                <input
+                                  name="objective"
+                                  required
+                                  defaultValue={ro.objective}
+                                  aria-label={`Edit ${ro.code} objective`}
+                                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                                />
+                                {isLocked && (
+                                  <input
+                                    name="changeRationale"
+                                    required
+                                    placeholder="Amendment rationale (protocol is locked)"
+                                    aria-label={`Rationale to edit ${ro.code}`}
+                                    className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                                  />
+                                )}
+                                <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                                  Save {ro.code}
+                                </SubmitButton>
+                              </ActionForm>
+                            </details>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {activeView === "builder" && canEditProtocol && (
+                    <div className="print:hidden">
+                      <AddResearchObjectiveForm
+                        tenantSlug={ctx.tenant.slug}
+                        reviewId={review.id}
+                        nextCode={nextRoCode}
+                        isLocked={isLocked}
+                      />
+                    </div>
+                  )}
+                </div>
               </Card>
             </div>
 
             {/* ---------- 02 Research questions & evidence plans ---------- */}
             <div id="section-02" className="scroll-mt-4">
-              <Card>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-semibold text-slate-900">02 · Research questions &amp; evidence plans ({rqs.length})</h2>
-                <Link href={`${reviewRootUrl}#questions`} className="text-xs font-medium text-indigo-700 hover:underline print:hidden">
-                  Manage RQs on Overview →
-                </Link>
-              </div>
-              {rqs.length === 0 ? (
-                <div className="mt-3">
-                  <EmptyState>No research questions yet. Add at least 1 RQ on the Overview page.</EmptyState>
+              <Card className="space-y-4">
+                <div>
+                  <h2 className="font-semibold text-slate-900">02 · Research questions &amp; evidence plans ({rqs.length})</h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Every research question requires an evidence plan before locking the formal protocol.
+                  </p>
                 </div>
-              ) : (
-                <ul className="mt-3 divide-y divide-slate-100 text-sm">
-                  {rqs.map((rq) => (
-                    <li key={rq.id} className="space-y-2 py-3">
-                      <div>
-                        <span className="mr-2 font-semibold text-indigo-700">{rq.code}:</span>
-                        <span className="text-slate-900">{rq.question}</span>
-                        {rq.evidencePlan ? (
-                          <p className="mt-1 text-xs text-emerald-800">
-                            <strong>Evidence plan:</strong> {rq.evidencePlan}
-                          </p>
-                        ) : (
-                          <p className="mt-1 text-xs text-amber-700">⚠ Evidence plan required before locking.</p>
-                        )}
-                      </div>
-                      {activeView === "builder" && canEditProtocol && (
-                        <div className="flex flex-wrap items-start gap-4 print:hidden">
-                          <details className="text-xs">
-                            <summary className="cursor-pointer font-medium text-indigo-700">
-                              Edit question
-                            </summary>
-                            <ActionForm action={updateResearchQuestion} className="mt-2 min-w-72 space-y-2">
+                {rqs.length === 0 ? (
+                  <EmptyState>No research questions yet. Add at least 1 RQ below.</EmptyState>
+                ) : (
+                  <ul className="divide-y divide-slate-100 text-sm" aria-label="Research questions">
+                    {rqs.map((rq) => (
+                      <li key={rq.id} className="space-y-2 py-3">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <span className="mr-2 font-semibold text-indigo-700">{rq.code}:</span>
+                            <span className="text-slate-900">{rq.question}</span>
+                            {rq.evidencePlan ? (
+                              <p className="mt-1 text-xs text-emerald-800">
+                                <strong>Evidence plan:</strong> {rq.evidencePlan}
+                              </p>
+                            ) : (
+                              <p className="mt-1 text-xs text-amber-700">⚠ No evidence plan — required before locking.</p>
+                            )}
+                          </div>
+                          {activeView === "builder" && canEditProtocol && (
+                            <ActionForm action={deleteResearchQuestion} className="flex flex-wrap items-center gap-2 print:hidden">
                               <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                               <input type="hidden" name="reviewId" value={review.id} />
                               <input type="hidden" name="questionId" value={rq.id} />
-                              <input
-                                name="question"
-                                required
-                                aria-label={`Edit question text for ${rq.code}`}
-                                defaultValue={rq.question}
-                                className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                              />
                               {isLocked && (
                                 <input
+                                  type="text"
                                   name="changeRationale"
                                   required
-                                  placeholder="Amendment rationale (protocol is locked)"
-                                  aria-label={`Rationale to edit question ${rq.code}`}
-                                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                                  placeholder="Rationale"
+                                  aria-label={`Rationale to remove ${rq.code}`}
+                                  className="w-32 rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
                                 />
                               )}
-                              <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
-                                Save question
-                              </SubmitButton>
+                              <ConfirmButton
+                                variant="ghost"
+                                className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                                message={`Remove ${rq.code}?`}
+                              >
+                                Remove
+                              </ConfirmButton>
                             </ActionForm>
-                          </details>
-                          <details className="text-xs">
-                            <summary className="cursor-pointer font-medium text-indigo-700">
-                              {rq.evidencePlan ? "Edit evidence plan" : "Add evidence plan"}
-                            </summary>
-                            <ActionForm action={updateResearchQuestionEvidencePlan} className="mt-2 space-y-2">
-                              <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                              <input type="hidden" name="reviewId" value={review.id} />
-                              <input type="hidden" name="questionId" value={rq.id} />
-                              {(rq.gapIds ?? []).map((gid) => (
-                                <input key={gid} type="hidden" name="gapIds" value={gid} />
-                              ))}
-                              <input
-                                name="evidencePlan"
-                                aria-label={`Evidence plan for ${rq.code}`}
-                                defaultValue={rq.evidencePlan ?? ""}
-                                placeholder="What evidence and metrics will answer this RQ?"
-                                className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs"
-                              />
-                              {isLocked && (
-                                <input
-                                  name="changeRationale"
-                                  required
-                                  placeholder="Amendment rationale (protocol is locked)"
-                                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs"
-                                />
-                              )}
-                              <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
-                                Save evidence plan
-                              </SubmitButton>
-                            </ActionForm>
-                          </details>
+                          )}
                         </div>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {gaps.length > 0 && (
-                <p className="mt-2 text-xs text-slate-500">
-                  {gaps.length} candidate/assessed gap{gaps.length === 1 ? "" : "s"} recorded in Exploration.
-                </p>
-              )}
+                        {activeView === "builder" && canEditProtocol && (
+                          <div className="flex flex-wrap items-start gap-4 print:hidden">
+                            <details className="text-xs">
+                              <summary className="cursor-pointer font-medium text-indigo-700">
+                                Edit question
+                              </summary>
+                              <ActionForm action={updateResearchQuestion} className="mt-2 min-w-72 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
+                                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                                <input type="hidden" name="reviewId" value={review.id} />
+                                <input type="hidden" name="questionId" value={rq.id} />
+                                <input
+                                  name="question"
+                                  required
+                                  aria-label={`Edit question text for ${rq.code}`}
+                                  defaultValue={rq.question}
+                                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
+                                />
+                                {isLocked && (
+                                  <input
+                                    name="changeRationale"
+                                    required
+                                    placeholder="Amendment rationale (protocol is locked)"
+                                    aria-label={`Rationale to edit question ${rq.code}`}
+                                    className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                                  />
+                                )}
+                                <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                                  Save question
+                                </SubmitButton>
+                              </ActionForm>
+                            </details>
+                            <details className="text-xs">
+                              <summary className="cursor-pointer font-medium text-indigo-700">
+                                {rq.evidencePlan ? "Edit evidence plan" : "Add evidence plan"}
+                              </summary>
+                              <ActionForm action={updateResearchQuestionEvidencePlan} className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
+                                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                                <input type="hidden" name="reviewId" value={review.id} />
+                                <input type="hidden" name="questionId" value={rq.id} />
+                                <input
+                                  name="evidencePlan"
+                                  aria-label={`Evidence plan for ${rq.code}`}
+                                  defaultValue={rq.evidencePlan ?? ""}
+                                  placeholder="What evidence and metrics will answer this RQ?"
+                                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs"
+                                />
+                                {gaps.length > 0 && (
+                                  <fieldset className="space-y-1">
+                                    <legend className="font-medium text-slate-700">Linked gaps</legend>
+                                    <div className="flex flex-wrap gap-2">
+                                      {gaps.map((g) => (
+                                        <label key={g.id} className="inline-flex items-center gap-1 rounded border border-slate-200 bg-surface px-2 py-0.5 text-[11px]">
+                                          <input
+                                            type="checkbox"
+                                            name="gapIds"
+                                            value={g.id}
+                                            defaultChecked={(rq.gapIds ?? []).includes(g.id)}
+                                            className="size-3.5 accent-indigo-600"
+                                          />
+                                          <span className="max-w-52 truncate">{g.title}</span>
+                                        </label>
+                                      ))}
+                                    </div>
+                                  </fieldset>
+                                )}
+                                {isLocked && (
+                                  <input
+                                    name="changeRationale"
+                                    required
+                                    placeholder="Amendment rationale (protocol is locked)"
+                                    className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs"
+                                  />
+                                )}
+                                <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                                  Save evidence plan
+                                </SubmitButton>
+                              </ActionForm>
+                            </details>
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {gaps.length > 0 && (
+                  <p className="text-xs text-slate-500">
+                    {gaps.length} candidate/assessed gap{gaps.length === 1 ? "" : "s"} recorded in Exploration.
+                  </p>
+                )}
+                {activeView === "builder" && canEditProtocol && (
+                  <div className="print:hidden">
+                    <AddResearchQuestionForm
+                      tenantSlug={ctx.tenant.slug}
+                      reviewId={review.id}
+                      nextCode={nextRqCode}
+                      isLocked={isLocked}
+                      gaps={gaps}
+                    />
+                  </div>
+                )}
               </Card>
             </div>
 
@@ -581,6 +772,7 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
             )}
           </Card>
         )}
+        <StageFooter step="protocol" />
       </div>
     </>
   );

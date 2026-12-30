@@ -56,26 +56,40 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
     await page.getByRole("button", { name: "Save topic assessment" }).click();
     await expect(page.getByText("Topic assessment saved")).toBeVisible();
 
-    // Add auto-coded research objectives (RO1, RO2)
+    // Navigate to Protocol & Criteria, add RO1/RO2, RQ1, IC1 & EC1 directly inside Protocol
+    await page.goto(`${reviewUrl}/protocol`);
     await page
       .getByRole("textbox", { name: "Research objective" })
       .fill("Catalog lightweight anomaly detection architectures for edge sensors.");
     await page.getByRole("button", { name: "Add research objective" }).click();
     await expect(page.getByText("Catalog lightweight anomaly detection architectures for edge sensors.")).toBeVisible();
-    await expect(page.getByLabel("Research objectives").getByText("RO1")).toBeVisible();
+    await expect(page.getByLabel("Research objectives").getByText("RO1:")).toBeVisible();
 
     await page
       .getByRole("textbox", { name: "Research objective" })
       .fill("Synthesize accuracy versus power trade-offs on real deployments.");
     await page.getByRole("button", { name: "Add research objective" }).click();
-    await expect(page.getByLabel("Research objectives").getByText("RO2")).toBeVisible();
+    await expect(page.getByLabel("Research objectives").getByText("RO2:")).toBeVisible();
 
-    // Add a research question (auto-coded as RQ1)
     await page
       .getByRole("textbox", { name: "Research question" })
       .fill("Which lightweight anomaly detectors run on microcontrollers?");
     await page.getByRole("button", { name: "Add research question" }).click();
     await expect(page.getByText("Which lightweight anomaly detectors run on microcontrollers?")).toBeVisible();
+    await expect(page.getByLabel("Research questions").getByText("RQ1:")).toBeVisible();
+
+    await page.getByLabel("Inclusion criterion").fill("Evaluates anomaly detection on IoT or edge devices.");
+    await page.getByRole("button", { name: "Add IC" }).click();
+    await expect(page.getByText("Evaluates anomaly detection on IoT or edge devices.")).toBeVisible();
+
+    await page.getByLabel("Exclusion criterion").fill("Cloud-only approaches with no edge evaluation.");
+    await page.getByRole("button", { name: "Add EC" }).click();
+    await expect(page.getByText("Cloud-only approaches with no edge evaluation.")).toBeVisible();
+
+    // Overview shows compact read-only summary linking to Protocol
+    await page.goto(reviewUrl);
+    await expect(page.getByRole("link", { name: "Edit in Protocol →" })).toBeVisible();
+    await expect(page.getByLabel("Research objectives").getByText("RO1")).toBeVisible();
     await expect(page.getByLabel("Research questions").getByText("RQ1", { exact: true })).toBeVisible();
 
     // Toggle a preliminary checklist item
@@ -88,18 +102,6 @@ test.describe("Systematic literature reviews (Phase 1)", () => {
       "How can tiny sensors spot hacks without draining their battery?",
     );
     await expect(page.getByRole("button", { name: /Uncheck: Find 5 foundational or influential papers/ })).toBeVisible();
-
-    // Navigate to Protocol & Criteria and verify RO1/RO2 + add IC1 & EC1
-    await page.goto(`${reviewUrl}/protocol`);
-    await expect(page.getByText("RO1:")).toBeVisible();
-    await expect(page.getByText("RO2:")).toBeVisible();
-    await page.getByLabel("Inclusion criterion").fill("Evaluates anomaly detection on IoT or edge devices.");
-    await page.getByRole("button", { name: "Add IC" }).click();
-    await expect(page.getByText("Evaluates anomaly detection on IoT or edge devices.")).toBeVisible();
-
-    await page.getByLabel("Exclusion criterion").fill("Cloud-only approaches with no edge evaluation.");
-    await page.getByRole("button", { name: "Add EC" }).click();
-    await expect(page.getByText("Cloud-only approaches with no edge evaluation.")).toBeVisible();
   });
 
   test("enforces tenant and group isolation, server-side checks, and scoped search", async ({ page }) => {
@@ -281,17 +283,18 @@ test("new reviews default to lean SLR and only supervisors can configure optiona
   const reviewUrl = page.url();
   const reviewId = reviewUrl.split("/").pop()!;
 
-  // Core 6 tabs visible; optional tabs and coaching forms hidden
+  // Core 6 steps + Overview visible; optional tabs and coaching forms hidden
   const nav = page.getByRole("navigation", { name: "Review sections" });
-  await expect(nav.getByRole("link", { name: "Overview" })).toBeVisible();
-  await expect(nav.getByRole("link", { name: "Protocol" })).toBeVisible();
-  await expect(nav.getByRole("link", { name: "Searches" })).toBeVisible();
-  await expect(nav.getByRole("link", { name: "Screening" })).toBeVisible();
-  await expect(nav.getByRole("link", { name: "Extraction" })).toBeVisible();
-  await expect(nav.getByRole("link", { name: "Synthesis & Export" })).toBeVisible();
-  await expect(nav.getByRole("link", { name: "Landscape & Gaps" })).toHaveCount(0);
-  await expect(nav.getByRole("link", { name: "Manuscript & Venues" })).toHaveCount(0);
-  await expect(nav.getByRole("link", { name: "Manage records" })).toHaveCount(0);
+  await expect(nav.getByRole("link", { name: /Overview/ })).toBeVisible();
+  await expect(nav.getByRole("link", { name: /Protocol/ })).toBeVisible();
+  await expect(nav.getByRole("link", { name: /Searches/ })).toBeVisible();
+  await expect(nav.getByRole("link", { name: /Screening/ })).toBeVisible();
+  await expect(nav.getByRole("link", { name: /Extraction/ })).toBeVisible();
+  await expect(nav.getByRole("link", { name: /Synthesis/ })).toBeVisible();
+  await expect(nav.getByRole("link", { name: /Reporting & PRISMA/ })).toBeVisible();
+  await expect(nav.getByRole("link", { name: /Landscape & Gaps/ })).toHaveCount(0);
+  await expect(nav.getByRole("link", { name: /Manuscript & Venues/ })).toHaveCount(0);
+  await expect(nav.getByRole("link", { name: /Manage records/ })).toHaveCount(0);
   await expect(page.getByLabel("Plain-language version")).toHaveCount(0);
   await expect(page.getByText("Configure optional SLR modules for researchers")).toHaveCount(0);
 
@@ -305,12 +308,13 @@ test("new reviews default to lean SLR and only supervisors can configure optiona
   await expect(page.getByRole("img", { name: /PRISMA 2020 flow diagram/i })).toBeVisible();
   await expect(page.getByRole("button", { name: /Check PRISMA:/i })).toHaveCount(0);
 
-  // Synthesis defaults to Taxonomy / Charts & Export with direct export handoff
+  // Synthesis defaults to Taxonomy / Charts & VOSviewer and links final handoff to Reporting
   await page.goto(`${reviewUrl}/synthesis`);
   await expect(page.getByRole("link", { name: /Quality Appraisal/ })).toHaveCount(0);
   await expect(page.getByRole("link", { name: /Statistics/ })).toHaveCount(0);
-  await page.getByRole("link", { name: /Charts & Export/ }).click();
-  await expect(page.getByRole("heading", { name: "Export & publication handoff" })).toBeVisible();
+  await page.getByRole("link", { name: /Charts & VOSviewer/ }).click();
+  await expect(page.getByRole("heading", { name: "Final publication exports & submission handoff" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open Reporting & PRISMA →" })).toBeVisible();
 
   // 2. Supervisor enables selected optional modules and verifies 1-click enable on disabled route
   await page.context().clearCookies();

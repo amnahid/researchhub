@@ -31,17 +31,32 @@ export function reconcilePrismaCounts(
   const retrievedSum = formalSearches.reduce((sum, s) => sum + Math.max(0, s.recordsRetrieved), 0);
   const removedSum =
     counts.dbDuplicatesRemoved + counts.automationRemoved + counts.otherRemoved;
-  const expectedScreened = Math.max(0, counts.dbRecordsIdentified - removedSum);
+  const expectedScreened = Math.max(0, retrievedSum - removedSum);
+  const dbBalancePassed =
+    retrievedSum >= counts.dbRecordsScreened + removedSum
+      ? expectedScreened === counts.dbRecordsScreened
+      : formalSearches.length === 0 && counts.dbRecordsScreened === 0;
+  let dbBalanceDetail: string;
+  if (
+    retrievedSum < counts.dbRecordsScreened + removedSum &&
+    !(formalSearches.length === 0 && counts.dbRecordsScreened === 0)
+  ) {
+    if (removedSum > retrievedSum) {
+      dbBalanceDetail = `${retrievedSum} retrieved in formal searches is fewer than ${removedSum} pre-screening removals (${counts.dbDuplicatesRemoved} dup, ${counts.automationRemoved} auto, ${counts.otherRemoved} other) plus ${counts.dbRecordsScreened} imported database record${counts.dbRecordsScreened === 1 ? "" : "s"}`;
+    } else {
+      const excess = counts.dbRecordsScreened - expectedScreened;
+      dbBalanceDetail = `${retrievedSum} retrieved in formal searches − ${removedSum} removed pre-screening (${counts.dbDuplicatesRemoved} dup, ${counts.automationRemoved} auto, ${counts.otherRemoved} other) = ${expectedScreened} expected, but ${counts.dbRecordsScreened} database record${counts.dbRecordsScreened === 1 ? "" : "s"} imported (${excess} more than logged)`;
+    }
+  } else {
+    dbBalanceDetail = `${retrievedSum} identified − ${removedSum} removed pre-screening (${counts.dbDuplicatesRemoved} dup, ${counts.automationRemoved} auto, ${counts.otherRemoved} other) = ${expectedScreened} expected vs. ${counts.dbRecordsScreened} screened`;
+  }
 
   const checks: PrismaReconciliationCheck[] = [
     {
       key: "db_identification_balance",
       label: "Database identification vs. screened",
-      passed:
-        retrievedSum >= counts.dbRecordsScreened + removedSum
-          ? expectedScreened === counts.dbRecordsScreened
-          : formalSearches.length === 0 && counts.dbRecordsScreened === 0,
-      detail: `${counts.dbRecordsIdentified} identified − ${removedSum} removed pre-screening (${counts.dbDuplicatesRemoved} dup, ${counts.automationRemoved} auto, ${counts.otherRemoved} other) = ${expectedScreened} expected vs. ${counts.dbRecordsScreened} screened`,
+      passed: dbBalancePassed,
+      detail: dbBalanceDetail,
     },
     {
       key: "screening_completion",

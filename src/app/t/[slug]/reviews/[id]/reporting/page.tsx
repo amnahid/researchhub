@@ -24,14 +24,22 @@ import {
 import { loadReviewFinalExportReadiness } from "@/lib/export-readiness";
 import { PRISMA_2020_ITEMS } from "@/lib/prisma";
 import { computePrismaEvidenceAvailability } from "@/lib/reporting";
+import { loadReviewPipelineProgress } from "@/lib/review-progress-server";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
 import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
-import { Button, Card, EmptyState, ProgressBar, cn } from "@/components/ui";
-import { deleteExternalManuscript, savePrismaExceptionNote, updateExternalManuscript } from "./actions";
+import { Button, Card, EmptyState, ProgressBar, cn, formatDate } from "@/components/ui";
+import { SubmitButton } from "@/components/submit-button";
+import {
+  confirmReportingReady,
+  deleteExternalManuscript,
+  savePrismaExceptionNote,
+  updateExternalManuscript,
+} from "./actions";
 import { ReviewHeader } from "../review-header";
+import { StageFooter } from "../stage-footer";
 import {
   CreateEvidencePackageForm,
   RegisterExternalManuscriptForm,
@@ -64,6 +72,7 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
     latestDecisionRows,
     [approver],
     [locker],
+    pipeline,
   ] = await Promise.all([
     loadReviewFinalExportReadiness(ctx.tenant.id, review),
     db
@@ -118,6 +127,7 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
     review.protocolLockedById
       ? db.select({ name: users.name }).from(users).where(eq(users.id, review.protocolLockedById))
       : Promise.resolve([]),
+    loadReviewPipelineProgress(ctx.tenant.id, review.id, ctx.user.id),
   ]);
 
   const selectedMs =
@@ -186,6 +196,81 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
       />
 
       <div className="space-y-6">
+        {/* ---------- 0. Review completion vs Export readiness vs Publication status ---------- */}
+        {pipeline && (
+          <div id="reporting-confirmation" className="scroll-mt-4">
+          <Card
+            className={cn(
+              "space-y-3",
+              pipeline.summary.stepMap.reporting.status === "complete"
+                ? "border-emerald-200 bg-emerald-50/40"
+                : pipeline.summary.reportingOutdated
+                  ? "border-amber-300 bg-amber-50/60"
+                  : "border-slate-200",
+            )}
+          >
+            <div className="grid gap-3 text-xs sm:grid-cols-3">
+              <div className="rounded-md border border-slate-200 bg-surface p-3">
+                <div className="font-semibold text-slate-500 uppercase">Review completion</div>
+                <div className="mt-1 text-base font-semibold text-slate-900">
+                  {pipeline.summary.completedSteps}/{pipeline.summary.totalSteps} steps ({pipeline.summary.percent}%)
+                </div>
+              </div>
+              <div className="rounded-md border border-slate-200 bg-surface p-3">
+                <div className="font-semibold text-slate-500 uppercase">Export readiness</div>
+                <div className="mt-1 text-base font-semibold text-slate-900">
+                  {readiness.canExportFinal ? "Ready for final" : `Blocked (${readiness.blockers.length})`}
+                </div>
+              </div>
+              <div className="rounded-md border border-slate-200 bg-surface p-3">
+                <div className="font-semibold text-slate-500 uppercase">Publication status (optional)</div>
+                <div className="mt-1 text-base font-semibold text-slate-900">
+                  {linkedSubmission ? `Linked · ${linkedSubmission.status}` : "Not submitted"}
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+              <p className="min-w-0 flex-1 text-slate-700">
+                {pipeline.summary.stepMap.reporting.status === "complete" ? (
+                  <>
+                    <strong>✓ Reporting confirmed complete</strong>
+                    {pipeline.reportingConfirmedByName ? ` by ${pipeline.reportingConfirmedByName}` : ""}
+                    {review.reportingConfirmedAt ? ` on ${formatDate(review.reportingConfirmedAt)}` : ""}. Current
+                    evidence fingerprint matches your confirmation.
+                  </>
+                ) : pipeline.summary.reportingOutdated ? (
+                  <>
+                    <strong>⚠ Reporting confirmation is outdated:</strong> Screening decisions, included studies,
+                    extraction, synthesis, or protocol changed since last confirmation (even if PRISMA arithmetic still
+                    reconciles). Review and re-confirm below.
+                  </>
+                ) : (
+                  <>
+                    PRISMA counts are collected continuously. Confirm reporting once final-export checks pass and your
+                    evidence base is ready for archiving or submission.
+                  </>
+                )}
+              </p>
+              {canContribute && pipeline.summary.stepMap.reporting.status !== "complete" && (
+                <ActionForm action={confirmReportingReady} success="Reporting & PRISMA confirmed complete">
+                  <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                  <input type="hidden" name="reviewId" value={review.id} />
+                  <SubmitButton
+                    disabled={!readiness.canExportFinal}
+                    variant={readiness.canExportFinal ? "primary" : "secondary"}
+                    className="px-3.5 py-2 text-xs"
+                  >
+                    {pipeline.summary.reportingOutdated
+                      ? "Re-confirm reporting complete"
+                      : "Confirm reporting complete"}
+                  </SubmitButton>
+                </ActionForm>
+              )}
+            </div>
+          </Card>
+          </div>
+        )}
+
         {/* ---------- 1. Final Export Readiness & Downloads ---------- */}
         <Card className={cn("space-y-4", readiness.canExportFinal ? "border-emerald-200" : "border-amber-300")}>
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -522,6 +607,7 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
         </Card>
 
         {/* ---------- 4. Immutable Evidence Packages ---------- */}
+        <div id="evidence-packages" className="scroll-mt-4">
         <Card className="space-y-4">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">Immutable evidence packages ({packages.length})</h2>
@@ -591,6 +677,7 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
             </ul>
           )}
         </Card>
+        </div>
 
         {/* ---------- 5. Publication Handoff to Submissions (Screen 20) ---------- */}
         <Card className="space-y-3">
@@ -630,6 +717,7 @@ export default async function ReviewReportingPage(props: PageProps<"/t/[slug]/re
             }
           />
         </Card>
+        <StageFooter step="reporting" />
       </div>
     </>
   );

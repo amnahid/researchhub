@@ -7,7 +7,7 @@
 
 "use server";
 
-import { revalidatePath } from "next/cache";
+import { refreshReviewLayout } from "@/lib/review-revalidate";
 import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
@@ -35,7 +35,7 @@ import { logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/form-state";
 import { prismaChecklistRows, evaluateDualBlindStage } from "@/lib/prisma";
 import { requireReviewAccess } from "@/lib/review-access";
-import { flagImpactedFindingsForStudy } from "@/lib/review-impact";
+import { flagImpactedFindingsForStudy, reopenInsufficientAnswersForQuestions } from "@/lib/review-impact";
 import { denyAccess } from "@/lib/security-log";
 
 async function loadReview(formData: FormData, opts?: { requireManager?: boolean }) {
@@ -46,11 +46,7 @@ async function loadReview(formData: FormData, opts?: { requireManager?: boolean 
 }
 
 function refreshScreening(basePath: string, reviewId: string) {
-  revalidatePath(`${basePath}/reviews/${reviewId}`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/searches`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/screening`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/studies`);
-  revalidatePath(`${basePath}/reviews/${reviewId}/landscape`);
+  refreshReviewLayout(basePath, reviewId);
 }
 
 // Validate exclusion criterion belongs to this review with kind="exclusion"
@@ -283,6 +279,13 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
               updatedAt: new Date(),
             })
             .where(pendingGuard);
+          if (validRqIds.length > 0) {
+            await reopenInsufficientAnswersForQuestions(tx, {
+              reviewId: review.id,
+              questionIds: validRqIds,
+              reason: `Study ${study.paperCode} was formally included and mapped to this research question`,
+            });
+          }
           msg = `${study.paperCode} included in review`;
         } else {
           await tx
@@ -349,6 +352,13 @@ export async function castScreeningVote(_prev: FormState, formData: FormData): P
               updatedAt: new Date(),
             })
             .where(pendingGuard);
+          if (validRqIds.length > 0) {
+            await reopenInsufficientAnswersForQuestions(tx, {
+              reviewId: review.id,
+              questionIds: validRqIds,
+              reason: `Study ${study.paperCode} was formally included and mapped to this research question`,
+            });
+          }
           msg = `Consensus reached: ${study.paperCode} included`;
         }
       } else if (evalResult.status === "agreed_exclude") {
@@ -568,6 +578,13 @@ export async function resolveScreeningConflict(_prev: FormState, formData: FormD
           updatedAt: new Date(),
         })
         .where(pendingGuard);
+      if (validRqIds.length > 0) {
+        await reopenInsufficientAnswersForQuestions(tx, {
+          reviewId: review.id,
+          questionIds: validRqIds,
+          reason: `Study ${study.paperCode} was resolved as included and mapped to this research question`,
+        });
+      }
     } else if (d.resolution === "excluded_ft") {
       await tx
         .update(reviewStudies)
@@ -1679,13 +1696,14 @@ export async function confirmConflictConsensus(_prev: FormState, formData: FormD
         })
         .where(pendingGuard);
     } else if (resolution === "included") {
+      const resolvedRqIds = proposal.proposedRqIds.length ? proposal.proposedRqIds : study.rqIds;
       await tx
         .update(reviewStudies)
         .set({
           finalDecision: "included",
           fullTextStatus: "retrieved",
           readingStatus: "included",
-          rqIds: proposal.proposedRqIds.length ? proposal.proposedRqIds : study.rqIds,
+          rqIds: resolvedRqIds,
           exclusionCriterionId: null,
           exclusionReason: null,
           resolvedById: ctx.user.id,
@@ -1695,6 +1713,13 @@ export async function confirmConflictConsensus(_prev: FormState, formData: FormD
           updatedAt: new Date(),
         })
         .where(pendingGuard);
+      if (resolvedRqIds.length > 0) {
+        await reopenInsufficientAnswersForQuestions(tx, {
+          reviewId: review.id,
+          questionIds: resolvedRqIds,
+          reason: `Study ${study.paperCode} was included by consensus and mapped to this research question`,
+        });
+      }
     } else if (resolution === "excluded_ft") {
       await tx
         .update(reviewStudies)

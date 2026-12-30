@@ -268,6 +268,12 @@ export const EXTRACTION_RECONCILIATION_DISPOSITIONS = [
   "kept_both_conditions",
 ] as const;
 export const IMPACT_REVIEW_STATUSES = ["current", "needs_review"] as const;
+export const ANSWER_CONCLUSION_STATUSES = [
+  "answered_with_evidence",
+  "insufficient_evidence",
+  "no_eligible_studies",
+] as const;
+export type AnswerConclusionStatus = (typeof ANSWER_CONCLUSION_STATUSES)[number];
 export const FINDING_SOURCE_STANCES = ["supporting", "contradictory", "contextual"] as const;
 
 // Release 7 enums & types: external manuscript versions, reporting locations & immutable evidence packages
@@ -1349,6 +1355,15 @@ export const literatureReviews = sqliteTable(
     handoffManuscriptId: text("handoff_manuscript_id"),
     prismaExceptionNote: text("prisma_exception_note"),
     prismaExceptionSignature: text("prisma_exception_signature"),
+    searchesConfirmedAt: integer("searches_confirmed_at", { mode: "timestamp" }),
+    searchesConfirmedById: text("searches_confirmed_by_id").references(() => users.id, { onDelete: "set null" }),
+    searchesConfirmedSignature: text("searches_confirmed_signature"),
+    amendmentReviewedAt: integer("amendment_reviewed_at", { mode: "timestamp" }),
+    amendmentReviewedById: text("amendment_reviewed_by_id").references(() => users.id, { onDelete: "set null" }),
+    amendmentReviewedChangeId: text("amendment_reviewed_change_id"),
+    reportingConfirmedAt: integer("reporting_confirmed_at", { mode: "timestamp" }),
+    reportingConfirmedById: text("reporting_confirmed_by_id").references(() => users.id, { onDelete: "set null" }),
+    reportingConfirmedSignature: text("reporting_confirmed_signature"),
     title: text("title").notNull(),
     topic: text("topic").notNull(),
     titleStyle: text("title_style", { enum: REVIEW_TITLE_STYLES }).notNull().default("descriptive"),
@@ -2406,6 +2421,9 @@ export const reviewAnswers = sqliteTable("review_answers", {
   questionId: text("question_id").notNull().references(() => reviewQuestions.id, { onDelete: "cascade" }),
   answer: text("answer").notNull(),
   studyIds: text("study_ids",{mode:"json"}).$type<string[]>().notNull(),
+  conclusionStatus: text("conclusion_status", { enum: ANSWER_CONCLUSION_STATUSES })
+    .notNull()
+    .default("answered_with_evidence"),
   certainty: text("certainty").notNull(),
   rationale: text("rationale").notNull(),
   impactStatus: text("impact_status", { enum: IMPACT_REVIEW_STATUSES }).notNull().default("current"),

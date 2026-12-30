@@ -26,6 +26,13 @@ import { Card, Button } from "@/components/ui";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
 import { saveEvidence } from "./evidence-actions";
+import { RqAnswerForm, type ConclusionStatus } from "./rq-answer-form";
+
+const CONCLUSION_STATUS_LABELS: Record<ConclusionStatus, string> = {
+  answered_with_evidence: "Answered with evidence",
+  insufficient_evidence: "Insufficient evidence",
+  no_eligible_studies: "No eligible studies",
+};
 import {
   AddFindingForm,
   FindingCard,
@@ -473,70 +480,63 @@ export async function Answers(s: Scope) {
               )}
               {a && (
                 <div className="rounded bg-slate-50 p-2.5 text-sm">
-                  <p>
-                    {a.answer} [
-                    {a.studyIds
-                      .map((id) => eligible.find((st) => st.id === id)?.paperCode ?? "Check removed evidence")
-                      .join(", ")}
-                    ]
-                  </p>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    {a.certainty} · {a.rationale}
+                  <div className="mb-1 flex flex-wrap items-center gap-2 text-xs">
+                    <span
+                      className={
+                        a.conclusionStatus === "answered_with_evidence"
+                          ? "rounded-full bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-800"
+                          : "rounded-full bg-amber-50 px-2 py-0.5 font-semibold text-amber-900"
+                      }
+                    >
+                      {CONCLUSION_STATUS_LABELS[a.conclusionStatus]}
+                    </span>
+                    {a.certainty && <span className="font-medium text-slate-700">{a.certainty}</span>}
                     {a.impactStatus === "needs_review" && (
-                      <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
                         Needs impact review
                       </span>
                     )}
+                  </div>
+                  <p>
+                    {a.answer}
+                    {a.studyIds.length > 0 && (
+                      <>
+                        {" "}
+                        [
+                        {a.studyIds
+                          .map((id) => eligible.find((st) => st.id === id)?.paperCode ?? "Check removed evidence")
+                          .join(", ")}
+                        ]
+                      </>
+                    )}
                   </p>
+                  <p className="mt-0.5 text-xs text-slate-600">{a.rationale}</p>
+                  {a.impactStatus === "needs_review" && a.impactReason && (
+                    <p className="mt-1 text-xs font-medium text-amber-900">Reason: {a.impactReason}</p>
+                  )}
                 </div>
               )}
-              {!eligible.length ? (
-                <p>Map included studies to {q.code} in screening first.</p>
-              ) : (
-                s.canContribute && (
-                  <DraftForm name={`answer:${q.id}`} action={saveEvidence} className="space-y-2">
-                    {ids(s, "answer")}
-                    <input type="hidden" name="questionId" value={q.id} />
-                    <input type="hidden" name="revision" value={a?.revision ?? 0} />
-                    {eligible.map((st) => (
-                      <label className="mr-3" key={st.id}>
-                        <input type="checkbox" value={st.id} name="studyIds" defaultChecked={a?.studyIds.includes(st.id)} />{" "}
-                        {st.paperCode}
-                      </label>
-                    ))}
-                    <textarea
-                      aria-label={"Answer " + q.code}
-                      className={input}
-                      name="answer"
-                      defaultValue={a?.answer}
-                      required
-                    />
-                    <select
-                      aria-label="Certainty"
-                      name="certainty"
-                      className={input}
-                      required
-                      defaultValue={a?.certainty ?? ""}
-                    >
-                      <option value="">Select certainty</option>
-                      {["GRADE", "CERQual"].flatMap((m) =>
-                        ["High", "Moderate", "Low", "Very low"].map((l) => (
-                          <option key={m + l}>
-                            {m} · {l}
-                          </option>
-                        )),
-                      )}
-                    </select>
-                    <textarea
-                      className={input}
-                      name="rationale"
-                      placeholder="Reasons for certainty and limitations"
-                      defaultValue={a?.rationale}
-                      required
-                    />
-                    <Button type="submit">Save answer</Button>
-                  </DraftForm>
-                )
+              {s.canContribute && (
+                <RqAnswerForm
+                  key={`${q.id}-${a?.revision ?? 0}-${eligible.length}`}
+                  tenantSlug={s.tenantSlug}
+                  reviewId={s.reviewId}
+                  questionId={q.id}
+                  questionCode={q.code}
+                  eligibleStudies={eligible.map((st) => ({ id: st.id, paperCode: st.paperCode }))}
+                  initial={
+                    a
+                      ? {
+                          revision: a.revision,
+                          conclusionStatus: a.conclusionStatus,
+                          answer: a.answer,
+                          certainty: a.certainty,
+                          rationale: a.rationale,
+                          studyIds: a.studyIds,
+                        }
+                      : undefined
+                  }
+                />
               )}
             </section>
           );

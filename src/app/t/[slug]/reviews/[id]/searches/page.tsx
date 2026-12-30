@@ -20,6 +20,7 @@ import {
 import { fullDateTime } from "@/lib/dates";
 import { parsePlannedDatabases } from "@/lib/dedup";
 import { DISCOVERY_METHOD_LABELS } from "@/lib/prisma";
+import { loadReviewPipelineProgress } from "@/lib/review-progress-server";
 import { resolveReviewFeatures } from "@/lib/review-templates";
 import { getTenantReviewAccess } from "@/lib/reviews";
 import { requireTenantAccess } from "@/lib/tenant";
@@ -29,7 +30,9 @@ import { ConfirmButton } from "@/components/confirm-button";
 import { SubmitButton } from "@/components/submit-button";
 import { Card, EmptyState, FilterLinks, cn, formatDate } from "@/components/ui";
 import { ReviewHeader } from "../review-header";
+import { StageFooter } from "../stage-footer";
 import {
+  confirmSearchesComplete,
   deleteReviewSearch,
   changePool,
   editSearch,
@@ -56,7 +59,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
   const sectionParam = textParam(searchParams.section);
   const activeSection = ["all", "plan", "builder", "history", "imports"].includes(sectionParam) ? sectionParam : "all";
 
-  const [searches, studies, importBatches, studySources, [linkedProject], [approver], [locker]] = await Promise.all([
+  const [searches, studies, importBatches, studySources, [linkedProject], [approver], [locker], pipeline] = await Promise.all([
     db
       .select({
         runNumber: reviewSearches.runNumber,
@@ -133,6 +136,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
     review.protocolLockedById
       ? db.select({ name: users.name }).from(users).where(eq(users.id, review.protocolLockedById))
       : Promise.resolve([]),
+    loadReviewPipelineProgress(ctx.tenant.id, review.id, ctx.user.id),
   ]);
 
   const linkedRefIds = studies.map((s) => s.referenceId);
@@ -362,6 +366,97 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
             </div>
           </Card>
         </div>
+
+        {/* ---------- Search completion confirmation ---------- */}
+        {review.protocolLockedAt && (
+          <div id="search-confirmation" className="scroll-mt-4">
+          <Card
+            className={cn(
+              "flex flex-wrap items-center justify-between gap-3",
+              pipeline?.summary.stepMap.searches.status === "complete"
+                ? "border-emerald-200 bg-emerald-50/40"
+                : pipeline?.summary.searchesConfirmationInvalidated
+                  ? "border-amber-300 bg-amber-50/60"
+                  : "border-slate-200",
+            )}
+          >
+            <div className="min-w-0 flex-1 text-xs">
+              <div className="font-semibold text-slate-900">
+                {pipeline?.summary.stepMap.searches.status === "complete"
+                  ? "✓ Planned searches confirmed complete"
+                  : pipeline?.summary.searchesConfirmationInvalidated
+                    ? "⚠ Searches changed since last confirmation"
+                    : "Confirm planned search completion"}
+              </div>
+              <p className="mt-0.5 text-slate-600">
+                {pipeline?.summary.stepMap.searches.status === "complete" ? (
+                  <>
+                    Confirmed{pipeline.searchesConfirmedByName ? ` by ${pipeline.searchesConfirmedByName}` : ""}
+                    {review.searchesConfirmedAt ? ` on ${formatDate(review.searchesConfirmedAt)}` : ""}.{" "}
+                    {totalRetrieved === 0
+                      ? "Legitimate 0-hit review documented across logged formal searches."
+                      : pipeline.searchBalance.expectedDbScreened === 0
+                        ? `${formalSearches.length} formal search run${formalSearches.length === 1 ? "" : "s"} (${totalRetrieved} retrieved, ${pipeline.searchBalance.dbRemovedPreScreening} removed pre-screening, 0 to screen).`
+                        : `${formalSearches.length} formal search run${formalSearches.length === 1 ? "" : "s"} (${totalRetrieved} records retrieved).`}
+                  </>
+                ) : pipeline?.searchBalance && !pipeline.searchBalance.dbIdentificationBalanced ? (
+                  pipeline.searchBalance.dbRecordsScreened === 0 && pipeline.searchBalance.expectedDbScreened > 0 ? (
+                    <>
+                      <strong>Import required:</strong> {pipeline.searchBalance.expectedDbScreened} formal database record
+                      {pipeline.searchBalance.expectedDbScreened === 1 ? "" : "s"} expected for screening (
+                      {pipeline.searchBalance.detail}), but 0 have been imported into the formal pool yet. Import search
+                      results before confirming completion.
+                    </>
+                  ) : (
+                    <>
+                      <strong>Reconciliation required:</strong> {pipeline.searchBalance.detail}. Update search counts,
+                      import remaining records, or reconcile pre-screening removals before confirming completion.
+                    </>
+                  )
+                ) : pipeline?.searchBalance &&
+                  pipeline.searchBalance.expectedDbScreened === 0 &&
+                  totalRetrieved > 0 ? (
+                  <>
+                    All {totalRetrieved} retrieved record{totalRetrieved === 1 ? "" : "s"} were removed pre-screening (
+                    {pipeline.searchBalance.dbRemovedPreScreening} removed, 0 to screen). Confirm below once all planned
+                    sources are logged and draft import batches are released.
+                  </>
+                ) : (
+                  <>
+                    Because planned databases may use varying names, explicitly confirm once all planned sources are
+                    searched (including legitimate 0-hit searches) and all draft import batches are released.
+                  </>
+                )}
+              </p>
+            </div>
+            {canContribute && pipeline?.summary.stepMap.searches.status !== "complete" && (
+              <ActionForm action={confirmSearchesComplete} success="Planned searches confirmed complete">
+                <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
+                <input type="hidden" name="reviewId" value={review.id} />
+                <SubmitButton
+                  variant={
+                    formalSearches.length > 0 &&
+                    draftBatches.length === 0 &&
+                    (pipeline?.searchBalance.dbIdentificationBalanced ?? true)
+                      ? "primary"
+                      : "secondary"
+                  }
+                  disabled={
+                    formalSearches.length === 0 ||
+                    draftBatches.length > 0 ||
+                    !(pipeline?.searchBalance.dbIdentificationBalanced ?? true)
+                  }
+                  className="px-3.5 py-2 text-xs"
+                >
+                  {pipeline?.summary.searchesConfirmationInvalidated
+                    ? "Re-confirm all planned sources searched"
+                    : "Confirm all planned sources searched"}
+                </SubmitButton>
+              </ActionForm>
+            )}
+          </Card>
+          </div>
+        )}
 
         {/* ---------- Search plan ---------- */}
         {showPlan && searchPlanRows.length > 0 && (
@@ -887,6 +982,7 @@ export default async function ReviewSearchesPage(props: PageProps<"/t/[slug]/rev
             </ul>
           )}
         </Card>
+        <StageFooter step="searches" />
       </div>
     </>
   );

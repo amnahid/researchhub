@@ -89,6 +89,24 @@ describe("Release 7 — PRISMA reconciliation", () => {
     assert.equal(dbBal?.passed, true);
     assert.equal(res.reconciled, false); // totalIncluded === 0
   });
+
+  it("explains excess imported database records when formal searches report zero hits", () => {
+    const res = reconcilePrismaCounts(
+      basePrismaCounts({
+        dbRecordsIdentified: 1,
+        dbDuplicatesRemoved: 0,
+        automationRemoved: 0,
+        otherRemoved: 0,
+        dbRecordsScreened: 1,
+      }),
+      [{ recordsRetrieved: 0, duplicatesRemoved: 0, automationRemoved: 0, otherRemoved: 0 }],
+    );
+    const dbBal = res.checks.find((c) => c.key === "db_identification_balance");
+    assert.equal(dbBal?.passed, false);
+    assert.match(dbBal?.detail ?? "", /0 retrieved in formal searches/);
+    assert.match(dbBal?.detail ?? "", /1 more than logged/);
+    assert.doesNotMatch(dbBal?.detail ?? "", /1 identified/);
+  });
 });
 
 describe("Release 7 — Comprehensive final-export readiness", () => {
