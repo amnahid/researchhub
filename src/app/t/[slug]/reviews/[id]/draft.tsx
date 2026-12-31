@@ -78,23 +78,23 @@ export function DraftStatus({ name, reserveSpace = false }: { name: string; rese
   const marker = useRef<HTMLDivElement>(null);
   const base = useRef<Draft["base"]>({});
   const editing = useRef(false);
+  const restoring = useRef(false);
   const [needsReview, setRecover] = useState(
     () => !!(store.pending.has(name) ? store.pending.get(name) : store.saved.get(name)),
   );
   const draft = store.pending.has(name) ? store.pending.get(name) : store.saved.get(name);
   const recover = needsReview && !!draft;
+  const recoverRef = useRef(recover);
   const status = store.statuses.get(name);
+  useEffect(() => {
+    recoverRef.current = recover;
+  }, [recover]);
   useEffect(() => {
     const form = marker.current!.closest("form")!;
     if (!editing.current) base.current = snapshot(form);
-    const locked = recover
-      ? Array.from(form.children).filter(
-          (node): node is HTMLElement => node instanceof HTMLElement && node !== marker.current && !node.inert,
-        )
-      : [];
-    for (const node of locked) node.inert = true;
     function edit() {
-      if (recover) return;
+      if (restoring.current) return;
+      recoverRef.current = false;
       setRecover(false);
       editing.current = true;
       const current = snapshot(form);
@@ -103,21 +103,24 @@ export function DraftStatus({ name, reserveSpace = false }: { name: string; rese
       );
       const path = location.pathname.slice(root.length) + location.search;
       const changed = Object.keys(edits);
-      const original = Object.fromEntries(changed.map(key => [key, base.current[key] ?? []]));
+      const original = Object.fromEntries(changed.map((key) => [key, base.current[key] ?? []]));
       store.stage(name, changed.length ? { base: original, edits, path } : null);
     }
     function submit(event: Event) {
-      if (recover || store.statuses.get(name)?.startsWith("Draft changed")) {
+      if (recoverRef.current || store.statuses.get(name)?.startsWith("Draft changed")) {
         event.preventDefault();
         event.stopPropagation();
+        marker.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
         marker.current?.focus();
       }
     }
     function reset() {
       if (editing.current) {
         editing.current = false;
-        if (store.pending.has(name) ? store.pending.get(name) : store.saved.get(name)) setRecover(true);
-        else
+        if (store.pending.has(name) ? store.pending.get(name) : store.saved.get(name)) {
+          recoverRef.current = true;
+          setRecover(true);
+        } else
           queueMicrotask(() => {
             base.current = snapshot(form);
           });
@@ -128,66 +131,79 @@ export function DraftStatus({ name, reserveSpace = false }: { name: string; rese
     form.addEventListener("submit", submit);
     form.addEventListener("reset", reset);
     return () => {
-      for (const node of locked) node.inert = false;
       form.removeEventListener("input", edit);
       form.removeEventListener("change", edit);
       form.removeEventListener("submit", submit);
       form.removeEventListener("reset", reset);
       if (store.pending.has(name)) void store.flush(name);
     };
-  }, [name, store, root, recover]);
+  }, [name, store, root]);
   return (
     <div
       id={"draft-" + name}
       ref={marker}
       tabIndex={-1}
-      className={`col-span-full text-xs text-slate-600 ${reserveSpace ? "min-h-4" : "empty:hidden"}`}
+      className={
+        recover && draft
+          ? "sticky top-2 z-10 col-span-full rounded-md border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-900 shadow-xs"
+          : `col-span-full text-xs text-slate-600 ${reserveSpace ? "min-h-4" : "empty:hidden"}`
+      }
       role="status"
     >
       {recover && draft ? (
         <>
-          <strong>Private draft available</strong> · Restore or discard before submitting.
-          <pre className="whitespace-pre-wrap">
+          <strong>Private draft available</strong> · Restore, discard, or edit any field below to replace it.
+          <pre className="mt-1.5 max-h-32 overflow-y-auto whitespace-pre-wrap rounded border border-amber-200 bg-surface/80 p-2 text-[11px] text-slate-700">
             {Object.entries(draft.edits)
               .map(([k, v]) => k + " · " + v.join(", "))
               .join("\n")}
           </pre>
-          <button
-            type="button"
-            className="mr-4 py-2 text-indigo-700"
-            onClick={() => {
-              const form = marker.current!.closest("form")!;
-              const current = snapshot(form);
-              if (Object.keys(draft.edits).some((k) => JSON.stringify(current[k]) !== JSON.stringify(draft.base[k]))) {
-                if (
-                  !window.confirm(
-                    "The form changed since this draft began. Review your edits above. Apply those fields over the current values?",
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-700"
+              onClick={() => {
+                const form = marker.current!.closest("form")!;
+                const current = snapshot(form);
+                if (Object.keys(draft.edits).some((k) => JSON.stringify(current[k]) !== JSON.stringify(draft.base[k]))) {
+                  if (
+                    !window.confirm(
+                      "The form changed since this draft began. Review your edits above. Apply those fields over the current values?",
+                    )
                   )
-                )
+                    return;
+                }
+                if (Object.keys(draft.edits).some((k) => !(k in current))) {
+                  window.alert(
+                    "Some draft fields are unavailable. Open the matching fields or copy the draft text before discarding it.",
+                  );
                   return;
-              }
-              if (Object.keys(draft.edits).some((k) => !(k in current))) {
-                window.alert(
-                  "Some draft fields are unavailable. Open the matching fields or copy the draft text before discarding it.",
-                );
-                return;
-              }
-              restore(form, draft.edits);
-              editing.current = true;
-              setRecover(false);
-            }}
-          >
-            Restore draft
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              store.stage(name, null);
-              setRecover(false);
-            }}
-          >
-            Discard draft
-          </button>
+                }
+                restoring.current = true;
+                try {
+                  restore(form, draft.edits);
+                } finally {
+                  restoring.current = false;
+                }
+                editing.current = true;
+                recoverRef.current = false;
+                setRecover(false);
+              }}
+            >
+              Restore draft
+            </button>
+            <button
+              type="button"
+              className="rounded-md border border-amber-300 bg-surface px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100"
+              onClick={() => {
+                store.stage(name, null);
+                recoverRef.current = false;
+                setRecover(false);
+              }}
+            >
+              Discard draft
+            </button>
+          </div>
         </>
       ) : (
         status

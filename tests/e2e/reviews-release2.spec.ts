@@ -147,3 +147,54 @@ test("an old workspace cannot save a draft under another collaborator's session"
   expect(response.status()).toBe(403);
   expect(await dbQuery("SELECT * FROM review_workspace_state WHERE key LIKE 'draft:%'")).toHaveLength(0);
 });
+
+test("scope and framework fields remain editable with an unrecovered private draft", async ({ page }) => {
+  await page.goto(tPath(review + "/protocol"), { waitUntil: "networkidle" });
+  const topicField = page.getByLabel("Core research problem / topic");
+  const contributionField = page.getByLabel(/Intended contribution \(§4\)/);
+  const draftBanner = page.locator("#draft-scope");
+  const saveButton = page.getByRole("button", { name: "Save scope & framework" });
+
+  await topicField.fill("Draft topic before reload");
+  await expect(draftBanner).toContainText("Saved privately");
+
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(draftBanner).toContainText("Private draft available");
+
+  const inertCount = await draftBanner.evaluate((el) => el.closest("form")!.querySelectorAll("[inert]").length);
+  expect(inertCount).toBe(0);
+
+  // Bypass HTML5 required check on the locked-protocol rationale field so the submit event reaches DraftStatus.
+  await draftBanner.evaluate((el) => {
+    el.closest("form")!.noValidate = true;
+  });
+  await saveButton.click();
+  await expect(draftBanner).toBeFocused();
+  await draftBanner.evaluate((el) => {
+    el.closest("form")!.noValidate = false;
+  });
+
+  await contributionField.fill("Clarifying benchmark trade-offs for MCU platforms.");
+  await topicField.fill("Updated scope topic directly edited");
+  await expect(contributionField).toHaveValue("Clarifying benchmark trade-offs for MCU platforms.");
+  await expect(topicField).toHaveValue("Updated scope topic directly edited");
+  await expect(draftBanner).not.toContainText("Private draft available");
+  await expect(draftBanner).toContainText("Saved privately");
+
+  await page.locator("form").filter({ has: draftBanner }).locator('[name="changeRationale"]').fill("Refining scope directly");
+  await saveButton.click();
+  await expect
+    .poll(async () => {
+      const [row] = await dbQuery("SELECT topic, intended_contribution FROM literature_reviews WHERE id = ?", [
+        "review-uav-vio",
+      ]);
+      return row;
+    })
+    .toMatchObject({
+      topic: "Updated scope topic directly edited",
+      intended_contribution: "Clarifying benchmark trade-offs for MCU platforms.",
+    });
+  await expect
+    .poll(async () => (await dbQuery("SELECT * FROM review_workspace_state WHERE key = 'draft:scope'")).length)
+    .toBe(0);
+});
