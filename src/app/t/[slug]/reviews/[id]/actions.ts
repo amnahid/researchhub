@@ -588,6 +588,8 @@ export async function updateResearchQuestion(formData: FormData): Promise<FormSt
   const question = String(formData.get("question") ?? "").trim();
   const hasEvidencePlan = formData.has("evidencePlan");
   const evidencePlan = String(formData.get("evidencePlan") ?? "").trim().slice(0, 1000);
+  const hasGapIds = formData.has("updateGapIds");
+  const rawGapIds = hasGapIds ? formData.getAll("gapIds").map((v) => String(v).trim()).filter(Boolean) : [];
   const changeRationale = String(formData.get("changeRationale") ?? "").trim().slice(0, 500);
 
   if (question.length < 5 || question.length > 500) {
@@ -608,12 +610,23 @@ export async function updateResearchQuestion(formData: FormData): Promise<FormSt
     .where(and(eq(reviewQuestions.id, questionId), eq(reviewQuestions.reviewId, review.id)));
   if (!existing) return { message: "Research question not found." };
 
+  let gapIds: string[] | undefined;
+  if (hasGapIds) {
+    const validGapRows = await db
+      .select({ id: reviewGaps.id })
+      .from(reviewGaps)
+      .where(and(eq(reviewGaps.reviewId, review.id), eq(reviewGaps.tenantId, ctx.tenant.id)));
+    const validSet = new Set(validGapRows.map((g) => g.id));
+    gapIds = [...new Set(rawGapIds.filter((id) => validSet.has(id)))];
+  }
+
   await db.transaction(async (tx) => {
     await tx
       .update(reviewQuestions)
       .set({
         question,
         ...(hasEvidencePlan ? { evidencePlan: evidencePlan || null } : {}),
+        ...(hasGapIds ? { gapIds } : {}),
       })
       .where(and(eq(reviewQuestions.id, existing.id), eq(reviewQuestions.reviewId, review.id)));
     await tx
@@ -621,10 +634,13 @@ export async function updateResearchQuestion(formData: FormData): Promise<FormSt
       .set({ updatedAt: new Date() })
       .where(and(eq(literatureReviews.id, review.id), eq(literatureReviews.tenantId, ctx.tenant.id)));
     if (review.protocolLockedAt) {
+      const evidenceChanged = hasEvidencePlan && (evidencePlan || null) !== existing.evidencePlan;
       await tx.insert(reviewProtocolChanges).values({
         reviewId: review.id,
         section: "Research questions",
-        whatChanged: `Updated ${existing.code}: ${question}`,
+        whatChanged: evidenceChanged
+          ? `Updated ${existing.code}: ${question} (evidence plan: ${evidencePlan || "cleared"})`
+          : `Updated ${existing.code}: ${question}`,
         rationale: changeRationale,
         changedById: ctx.user.id,
       });

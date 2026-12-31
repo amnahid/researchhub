@@ -36,10 +36,20 @@ test.describe("SLR CRUD completeness & Dark-Mode CSS", () => {
     await expect(page.getByText("Updated RO1")).toBeVisible();
     await expect(page.getByText("Characterize embedded VIO accuracy, latency, and power trade-offs.")).toBeVisible();
 
-    await page.locator("summary", { hasText: "Edit question" }).first().click();
-    await page.getByLabel("Edit question text for RQ1").fill("What VIO approaches are used on resource-constrained UAVs?");
+    const rqEditSummary = page.locator("summary", { hasText: "Edit question" }).first();
+    const rqDetails = rqEditSummary.locator("..");
+    await rqEditSummary.click();
+    const rqQuestionBox = page.getByLabel("Edit question text for RQ1");
+    const rqEvidenceBox = page.getByLabel("Evidence plan for RQ1");
+    expect((await rqQuestionBox.boundingBox())!.width).toBeGreaterThanOrEqual(400);
+    expect((await rqEvidenceBox.boundingBox())!.width).toBeGreaterThanOrEqual(400);
+    await rqQuestionBox.fill("What VIO approaches are used on resource-constrained UAVs?");
+    await rqEvidenceBox.fill("Extract algorithm family, latency, memory footprint, and power measurements.");
     await page.getByRole("button", { name: "Save question" }).first().click();
     await expect(page.getByText("Updated RQ1")).toBeVisible();
+    await expect(page.getByText("What VIO approaches are used on resource-constrained UAVs?")).toBeVisible();
+    await expect(page.getByText("Extract algorithm family, latency, memory footprint, and power measurements.")).toBeVisible();
+    await expect(rqDetails).not.toHaveAttribute("open", "");
 
     await page.locator("summary", { hasText: "Edit IC1" }).click();
     await page.getByLabel("Description for IC1").fill("Peer-reviewed journal or conference papers evaluating VIO on UAVs.");

@@ -488,9 +488,10 @@ export function AddResearchQuestionForm({
             <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-semibold text-indigo-700">{nextCode}</span>
           </span>
         </div>
-        <input
+        <textarea
           id="rq-question"
           name="question"
+          rows={2}
           required
           aria-invalid={!!state?.errors?.question?.length}
           aria-describedby={state?.errors?.question?.length ? "rq-question-error" : undefined}
@@ -508,12 +509,13 @@ export function AddResearchQuestionForm({
         <label htmlFor="rq-evidence-plan" className="block text-xs font-medium text-slate-700">
           Evidence plan (required before protocol lock)
         </label>
-        <input
+        <textarea
           id="rq-evidence-plan"
           name="evidencePlan"
+          rows={2}
           placeholder="What data, metrics, or study characteristics will answer this RQ?"
           defaultValue={state?.values?.evidencePlan ?? ""}
-          className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-1.5 text-xs text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+          className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
         />
       </div>
       {gaps.length > 0 && (
@@ -531,6 +533,7 @@ export function AddResearchQuestionForm({
       )}
       {isLocked && (
         <Field
+          id="rq-new-changeRationale"
           label="Amendment rationale (required — protocol is locked)"
           name="changeRationale"
           defaultValue={state?.values?.changeRationale ?? ""}

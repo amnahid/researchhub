@@ -30,6 +30,7 @@ import { EXTRACTION_VERIFICATION_LABELS, SCREENING_MODE_LABELS, nextSequenceCode
 import { textParam } from "@/lib/url";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
+import { EditDisclosure } from "@/components/edit-disclosure";
 import { PrintButton } from "@/components/print-button";
 import { SubmitButton } from "@/components/submit-button";
 import { Card, EmptyState, FilterLinks, cn, formatDate } from "@/components/ui";
@@ -42,7 +43,6 @@ import {
   updateCriterion,
   updateResearchObjective,
   updateResearchQuestion,
-  updateResearchQuestionEvidencePlan,
 } from "../actions";
 import { ReviewHeader } from "../review-header";
 import { StageFooter } from "../stage-footer";
@@ -390,13 +390,15 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
                       <EmptyState>No specific research objectives yet. Add ROs to pair with your research questions.</EmptyState>
                     </div>
                   ) : (
-                    <ul className="my-3 divide-y divide-slate-100 text-sm" aria-label="Research objectives">
+                    <ul className="my-3 space-y-2.5 text-sm" aria-label="Research objectives">
                       {ros.map((ro) => (
-                        <li key={ro.id} className="space-y-2 py-2.5">
+                        <li key={ro.id} className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/40 p-3.5">
                           <div className="flex flex-wrap items-start justify-between gap-2">
                             <div className="min-w-0 flex-1">
-                              <span className="mr-2 font-semibold text-indigo-700">{ro.code}:</span>
-                              <span className="text-slate-800">{ro.objective}</span>
+                              <span className="mr-2 inline-flex rounded bg-indigo-50 px-1.5 py-0.5 text-xs font-semibold text-indigo-700">
+                                {ro.code}:
+                              </span>
+                              <span className="leading-relaxed text-slate-800">{ro.objective}</span>
                             </div>
                             {activeView === "builder" && canEditProtocol && (
                               <ActionForm action={deleteResearchObjective} className="flex flex-wrap items-center gap-2 print:hidden">
@@ -415,7 +417,7 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
                                 )}
                                 <ConfirmButton
                                   variant="ghost"
-                                  className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                                  className="px-2 py-1 text-xs !text-rose-600 hover:!bg-rose-50 hover:!text-rose-700"
                                   message={`Remove ${ro.code}?`}
                                 >
                                   Remove
@@ -424,33 +426,54 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
                             )}
                           </div>
                           {activeView === "builder" && canEditProtocol && (
-                            <details className="text-xs print:hidden">
-                              <summary className="cursor-pointer font-medium text-indigo-700">Edit {ro.code}</summary>
-                              <ActionForm action={updateResearchObjective} className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
+                            <EditDisclosure
+                              label={`Edit ${ro.code}`}
+                              className="group text-xs print:hidden"
+                              summaryClassName="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 group-open:border-indigo-300 group-open:bg-indigo-50 group-open:text-indigo-700 [&::-webkit-details-marker]:hidden"
+                            >
+                              <ActionForm
+                                key={ro.objective}
+                                action={updateResearchObjective}
+                                closeDetails
+                                className="mt-2.5 space-y-3 rounded-lg border border-slate-200 bg-surface p-3.5 shadow-xs"
+                              >
                                 <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                                 <input type="hidden" name="reviewId" value={review.id} />
                                 <input type="hidden" name="objectiveId" value={ro.id} />
-                                <input
-                                  name="objective"
-                                  required
-                                  defaultValue={ro.objective}
-                                  aria-label={`Edit ${ro.code} objective`}
-                                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                                />
-                                {isLocked && (
-                                  <input
-                                    name="changeRationale"
+                                <div>
+                                  <label htmlFor={`ro-edit-${ro.id}`} className="mb-1 block text-xs font-medium text-slate-700">
+                                    Objective text
+                                  </label>
+                                  <textarea
+                                    id={`ro-edit-${ro.id}`}
+                                    name="objective"
+                                    rows={2}
                                     required
-                                    placeholder="Amendment rationale (protocol is locked)"
-                                    aria-label={`Rationale to edit ${ro.code}`}
-                                    className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                                    defaultValue={ro.objective}
+                                    aria-label={`Edit ${ro.code} objective`}
+                                    className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
                                   />
+                                </div>
+                                {isLocked && (
+                                  <div>
+                                    <label htmlFor={`ro-rat-${ro.id}`} className="mb-1 block text-xs font-medium text-slate-700">
+                                      Amendment rationale (required — protocol is locked)
+                                    </label>
+                                    <input
+                                      id={`ro-rat-${ro.id}`}
+                                      name="changeRationale"
+                                      required
+                                      placeholder="Explain why this objective is changing after lock."
+                                      aria-label={`Rationale to edit ${ro.code}`}
+                                      className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+                                    />
+                                  </div>
                                 )}
-                                <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                                <SubmitButton className="px-3 py-1.5 text-xs" pendingText="Saving...">
                                   Save {ro.code}
                                 </SubmitButton>
                               </ActionForm>
-                            </details>
+                            </EditDisclosure>
                           )}
                         </li>
                       ))}
@@ -482,98 +505,132 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
                 {rqs.length === 0 ? (
                   <EmptyState>No research questions yet. Add at least 1 RQ below.</EmptyState>
                 ) : (
-                  <ul className="divide-y divide-slate-100 text-sm" aria-label="Research questions">
-                    {rqs.map((rq) => (
-                      <li key={rq.id} className="space-y-2 py-3">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="min-w-0 flex-1">
-                            <span className="mr-2 font-semibold text-indigo-700">{rq.code}:</span>
-                            <span className="text-slate-900">{rq.question}</span>
-                            {rq.evidencePlan ? (
-                              <p className="mt-1 text-xs text-emerald-800">
-                                <strong>Evidence plan:</strong> {rq.evidencePlan}
-                              </p>
-                            ) : (
-                              <p className="mt-1 text-xs text-amber-700">⚠ No evidence plan — required before locking.</p>
-                            )}
-                          </div>
-                          {activeView === "builder" && canEditProtocol && (
-                            <ActionForm action={deleteResearchQuestion} className="flex flex-wrap items-center gap-2 print:hidden">
-                              <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
-                              <input type="hidden" name="reviewId" value={review.id} />
-                              <input type="hidden" name="questionId" value={rq.id} />
-                              {isLocked && (
-                                <input
-                                  type="text"
-                                  name="changeRationale"
-                                  required
-                                  placeholder="Rationale"
-                                  aria-label={`Rationale to remove ${rq.code}`}
-                                  className="w-32 rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
-                                />
+                  <ul className="space-y-3" aria-label="Research questions">
+                    {rqs.map((rq) => {
+                      const linkedGaps = gaps.filter((g) => (rq.gapIds ?? []).includes(g.id));
+                      return (
+                        <li key={rq.id} className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/40 p-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="inline-flex rounded bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">
+                                {rq.code}:
+                              </span>
+                              {rq.evidencePlan ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                                  ✓ Evidence plan
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                                  ⚠ No evidence plan
+                                </span>
                               )}
-                              <ConfirmButton
-                                variant="ghost"
-                                className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
-                                message={`Remove ${rq.code}?`}
-                              >
-                                Remove
-                              </ConfirmButton>
-                            </ActionForm>
-                          )}
-                        </div>
-                        {activeView === "builder" && canEditProtocol && (
-                          <div className="flex flex-wrap items-start gap-4 print:hidden">
-                            <details className="text-xs">
-                              <summary className="cursor-pointer font-medium text-indigo-700">
-                                Edit question
-                              </summary>
-                              <ActionForm action={updateResearchQuestion} className="mt-2 min-w-72 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
+                            </div>
+                            {activeView === "builder" && canEditProtocol && (
+                              <ActionForm action={deleteResearchQuestion} className="flex flex-wrap items-center gap-2 print:hidden">
                                 <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                                 <input type="hidden" name="reviewId" value={review.id} />
                                 <input type="hidden" name="questionId" value={rq.id} />
-                                <input
-                                  name="question"
-                                  required
-                                  aria-label={`Edit question text for ${rq.code}`}
-                                  defaultValue={rq.question}
-                                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                                />
                                 {isLocked && (
                                   <input
+                                    type="text"
                                     name="changeRationale"
                                     required
-                                    placeholder="Amendment rationale (protocol is locked)"
-                                    aria-label={`Rationale to edit question ${rq.code}`}
-                                    className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs text-slate-900"
+                                    placeholder="Rationale"
+                                    aria-label={`Rationale to remove ${rq.code}`}
+                                    className="w-32 rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
                                   />
                                 )}
-                                <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
-                                  Save question
-                                </SubmitButton>
+                                <ConfirmButton
+                                  variant="ghost"
+                                  className="px-2 py-1 text-xs !text-rose-600 hover:!bg-rose-50 hover:!text-rose-700"
+                                  message={`Remove ${rq.code}?`}
+                                >
+                                  Remove
+                                </ConfirmButton>
                               </ActionForm>
-                            </details>
-                            <details className="text-xs">
-                              <summary className="cursor-pointer font-medium text-indigo-700">
-                                {rq.evidencePlan ? "Edit evidence plan" : "Add evidence plan"}
-                              </summary>
-                              <ActionForm action={updateResearchQuestionEvidencePlan} className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
+                            )}
+                          </div>
+
+                          <p className="text-sm leading-relaxed font-medium text-slate-900">{rq.question}</p>
+
+                          {rq.evidencePlan ? (
+                            <div className="rounded-md border border-emerald-200/70 bg-emerald-50/50 px-3 py-2 text-xs text-slate-800">
+                              <span className="font-semibold text-emerald-800">Evidence plan:</span>{" "}
+                              <span className="whitespace-pre-wrap">{rq.evidencePlan}</span>
+                            </div>
+                          ) : (
+                            <p className="text-xs text-slate-500">
+                              Required before locking — describe the data, metrics, or study characteristics that will answer {rq.code}.
+                            </p>
+                          )}
+
+                          {linkedGaps.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] font-medium text-slate-500">Linked gaps:</span>
+                              {linkedGaps.map((g) => (
+                                <span
+                                  key={g.id}
+                                  className="inline-flex max-w-64 truncate rounded-full border border-slate-200 bg-surface px-2 py-0.5 text-[11px] text-slate-700"
+                                >
+                                  {g.title}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {activeView === "builder" && canEditProtocol && (
+                            <EditDisclosure
+                              label={rq.evidencePlan ? "Edit question & evidence plan" : "Edit question / Add evidence plan"}
+                              className="group print:hidden"
+                              summaryClassName="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 group-open:border-indigo-300 group-open:bg-indigo-50 group-open:text-indigo-700 [&::-webkit-details-marker]:hidden"
+                            >
+                              <ActionForm
+                                key={`${rq.question}:${rq.evidencePlan ?? ""}:${(rq.gapIds ?? []).join(",")}`}
+                                action={updateResearchQuestion}
+                                closeDetails
+                                className="mt-3 space-y-3 rounded-lg border border-slate-200 bg-surface p-4 shadow-xs"
+                              >
                                 <input type="hidden" name="tenantSlug" value={ctx.tenant.slug} />
                                 <input type="hidden" name="reviewId" value={review.id} />
                                 <input type="hidden" name="questionId" value={rq.id} />
-                                <input
-                                  name="evidencePlan"
-                                  aria-label={`Evidence plan for ${rq.code}`}
-                                  defaultValue={rq.evidencePlan ?? ""}
-                                  placeholder="What evidence and metrics will answer this RQ?"
-                                  className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs"
-                                />
+                                {gaps.length > 0 && <input type="hidden" name="updateGapIds" value="1" />}
+                                <div>
+                                  <label htmlFor={`rq-edit-${rq.id}`} className="mb-1 block text-xs font-medium text-slate-700">
+                                    Research question
+                                  </label>
+                                  <textarea
+                                    id={`rq-edit-${rq.id}`}
+                                    name="question"
+                                    rows={2}
+                                    required
+                                    aria-label={`Edit question text for ${rq.code}`}
+                                    defaultValue={rq.question}
+                                    className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+                                  />
+                                </div>
+                                <div>
+                                  <label htmlFor={`rq-ep-${rq.id}`} className="mb-1 block text-xs font-medium text-slate-700">
+                                    Evidence plan <span className="font-normal text-slate-500">(required before locking)</span>
+                                  </label>
+                                  <textarea
+                                    id={`rq-ep-${rq.id}`}
+                                    name="evidencePlan"
+                                    rows={3}
+                                    aria-label={`Evidence plan for ${rq.code}`}
+                                    defaultValue={rq.evidencePlan ?? ""}
+                                    placeholder="What data, metrics, or study characteristics will answer this RQ?"
+                                    className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+                                  />
+                                </div>
                                 {gaps.length > 0 && (
-                                  <fieldset className="space-y-1">
-                                    <legend className="font-medium text-slate-700">Linked gaps</legend>
+                                  <fieldset className="space-y-1.5">
+                                    <legend className="text-xs font-medium text-slate-700">Linked research gaps</legend>
                                     <div className="flex flex-wrap gap-2">
                                       {gaps.map((g) => (
-                                        <label key={g.id} className="inline-flex items-center gap-1 rounded border border-slate-200 bg-surface px-2 py-0.5 text-[11px]">
+                                        <label
+                                          key={g.id}
+                                          className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700"
+                                        >
                                           <input
                                             type="checkbox"
                                             name="gapIds"
@@ -581,29 +638,36 @@ export default async function ReviewProtocolPage(props: PageProps<"/t/[slug]/rev
                                             defaultChecked={(rq.gapIds ?? []).includes(g.id)}
                                             className="size-3.5 accent-indigo-600"
                                           />
-                                          <span className="max-w-52 truncate">{g.title}</span>
+                                          <span className="max-w-60 truncate">{g.title}</span>
                                         </label>
                                       ))}
                                     </div>
                                   </fieldset>
                                 )}
                                 {isLocked && (
-                                  <input
-                                    name="changeRationale"
-                                    required
-                                    placeholder="Amendment rationale (protocol is locked)"
-                                    className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1 text-xs"
-                                  />
+                                  <div>
+                                    <label htmlFor={`rq-rat-${rq.id}`} className="mb-1 block text-xs font-medium text-slate-700">
+                                      Amendment rationale (required — protocol is locked)
+                                    </label>
+                                    <input
+                                      id={`rq-rat-${rq.id}`}
+                                      name="changeRationale"
+                                      required
+                                      placeholder="Explain why this RQ or evidence plan is changing after lock."
+                                      aria-label={`Rationale to edit question ${rq.code}`}
+                                      className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+                                    />
+                                  </div>
                                 )}
-                                <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
-                                  Save evidence plan
+                                <SubmitButton className="px-3 py-1.5 text-xs" pendingText="Saving...">
+                                  Save question
                                 </SubmitButton>
                               </ActionForm>
-                            </details>
-                          </div>
-                        )}
-                      </li>
-                    ))}
+                            </EditDisclosure>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
                 {gaps.length > 0 && (
@@ -805,9 +869,9 @@ function CriteriaCard({
           <EmptyState>No {kind} criteria yet.</EmptyState>
         </div>
       ) : (
-        <ul className="my-3 divide-y divide-slate-100" aria-label={title}>
+        <ul className="my-3 space-y-2.5" aria-label={title}>
           {items.map((c) => (
-            <li key={c.id} className="space-y-2 py-2.5 text-sm">
+            <li key={c.id} className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/40 p-3.5 text-sm">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
                   <span
@@ -819,7 +883,7 @@ function CriteriaCard({
                   >
                     {c.code}
                   </span>
-                  <span className="text-slate-800">{c.description}</span>
+                  <span className="leading-relaxed text-slate-800">{c.description}</span>
                   <p className="mt-1 text-xs text-slate-500">{[c.domain, c.applicability].filter(Boolean).join(" · ")}</p>
                 </div>
                 {canEdit && (
@@ -839,7 +903,7 @@ function CriteriaCard({
                     )}
                     <ConfirmButton
                       variant="ghost"
-                      className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                      className="px-2 py-1 text-xs !text-rose-600 hover:!bg-rose-50 hover:!text-rose-700"
                       message={`Remove ${c.code}?`}
                     >
                       Remove
@@ -848,32 +912,47 @@ function CriteriaCard({
                 )}
               </div>
               {canEdit && (
-                <details className="text-xs print:hidden">
-                  <summary className="cursor-pointer font-medium text-indigo-700">Edit {c.code}</summary>
-                  <ActionForm action={updateCriterion} className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50/50 p-2.5">
+                <EditDisclosure
+                  label={`Edit ${c.code}`}
+                  className="group text-xs print:hidden"
+                  summaryClassName="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 group-open:border-indigo-300 group-open:bg-indigo-50 group-open:text-indigo-700 [&::-webkit-details-marker]:hidden"
+                >
+                  <ActionForm
+                    key={`${c.description}:${c.domain ?? ""}:${c.applicability ?? ""}`}
+                    action={updateCriterion}
+                    closeDetails
+                    className="mt-2.5 space-y-3 rounded-lg border border-slate-200 bg-surface p-3.5 shadow-xs"
+                  >
                     <input type="hidden" name="tenantSlug" value={tenantSlug} />
                     <input type="hidden" name="reviewId" value={reviewId} />
                     <input type="hidden" name="criterionId" value={c.id} />
-                    <input
-                      name="description"
-                      required
-                      defaultValue={c.description}
-                      aria-label={`Description for ${c.code}`}
-                      className="block w-full rounded border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900"
-                    />
+                    <div>
+                      <label htmlFor={`crit-desc-${c.id}`} className="mb-1 block text-xs font-medium text-slate-700">
+                        Criterion description
+                      </label>
+                      <textarea
+                        id={`crit-desc-${c.id}`}
+                        name="description"
+                        rows={2}
+                        required
+                        defaultValue={c.description}
+                        aria-label={`Description for ${c.code}`}
+                        className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+                      />
+                    </div>
                     <div className="flex flex-wrap gap-2">
                       <input
                         name="domain"
                         defaultValue={c.domain ?? ""}
                         placeholder="Domain (optional)"
                         aria-label={`Domain for ${c.code}`}
-                        className="min-w-36 flex-1 rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                        className="min-w-36 flex-1 rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900 shadow-xs focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
                       />
                       <select
                         name="applicability"
                         defaultValue={c.applicability ?? "Both stages"}
                         aria-label={`Stage for ${c.code}`}
-                        className="rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
+                        className="rounded-md border border-slate-300 bg-surface px-2.5 py-1.5 text-xs text-slate-900 shadow-xs focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
                       >
                         <option value="Both stages">Both stages</option>
                         <option value="Title and abstract">Title and abstract</option>
@@ -881,19 +960,25 @@ function CriteriaCard({
                       </select>
                     </div>
                     {isLocked && (
-                      <input
-                        name="changeRationale"
-                        required
-                        placeholder="Amendment rationale (protocol is locked)"
-                        aria-label={`Rationale to edit ${c.code}`}
-                        className="block w-full rounded border border-slate-300 bg-surface px-2 py-1 text-xs text-slate-900"
-                      />
+                      <div>
+                        <label htmlFor={`crit-rat-${c.id}`} className="mb-1 block text-xs font-medium text-slate-700">
+                          Amendment rationale (required — protocol is locked)
+                        </label>
+                        <input
+                          id={`crit-rat-${c.id}`}
+                          name="changeRationale"
+                          required
+                          placeholder="Explain why this criterion is changing after lock."
+                          aria-label={`Rationale to edit ${c.code}`}
+                          className="block w-full rounded-md border border-slate-300 bg-surface px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-400 focus:outline-2 focus:-outline-offset-1 focus:outline-indigo-600"
+                        />
+                      </div>
                     )}
-                    <SubmitButton variant="secondary" className="px-2.5 py-1 text-xs">
+                    <SubmitButton className="px-3 py-1.5 text-xs" pendingText="Saving...">
                       Save {c.code}
                     </SubmitButton>
                   </ActionForm>
-                </details>
+                </EditDisclosure>
               )}
             </li>
           ))}
